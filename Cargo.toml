@@ -30,11 +30,11 @@ memchr = { default-features = false, version = "^2" }
 markdown = { default-features = false, version = "^1" }
 miette = { default-features = false, version = "^7" }
 minijinja = { default-features = false, version = "^3" }
-notify = { default-features = false, version = "^8" }
+notify = { default-features = false, version = "^9" }
 owo-colors = { default-features = false, version = "^4" }
 predicates = { default-features = false, version = "^3" }
 rmcp = { default-features = false, version = "3.11.0" }
-rstest = { default-features = false, version = "^0.28" }
+rstest = { default-features = false, version = "^0.29" }
 serde = { default-features = false, version = "^1" }
 serde-saphyr = { default-features = false, version = "^2" }
 serde_ini = { default-features = false, version = "^0.2" }
