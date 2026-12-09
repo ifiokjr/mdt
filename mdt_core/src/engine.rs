@@ -1674,12 +1674,9 @@ fn interpolate_formatter_command(command: &str) -> Result<String, String> {
 		return Ok(command.to_string());
 	}
 
-	let mut env = template_environment();
-	env.add_template("__formatter_command__", command)
-		.map_err(|error| format!("invalid formatter command template: {error}"))?;
-
+	let env = template_environment();
 	let template = env
-		.get_template("__formatter_command__")
+		.template_from_str(command)
 		.map_err(|error| format!("invalid formatter command template: {error}"))?;
 
 	template

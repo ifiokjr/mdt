@@ -47,7 +47,6 @@ use mdt_core::project::resolve_root as resolve_root_path;
 use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::write_updates;
-use owo_colors::OwoColorize;
 
 static USE_STDOUT_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static USE_STDERR_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -85,70 +84,70 @@ fn detect_color(stream: supports_color::Stream) -> bool {
 macro_rules! styled {
 	(stdout, $text:expr,bold) => {
 		if color_enabled(ColorStream::Stdout) {
-			format!("{}", $text.bold())
+			format!("\x1b[1m{}\x1b[0m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stdout, $text:expr,red_bold) => {
 		if color_enabled(ColorStream::Stdout) {
-			format!("{}", $text.red().bold())
+			format!("\x1b[1;31m{}\x1b[0m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stdout, $text:expr,green_bold) => {
 		if color_enabled(ColorStream::Stdout) {
-			format!("{}", $text.green().bold())
+			format!("\x1b[1;32m{}\x1b[0m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stdout, $text:expr,yellow_bold) => {
 		if color_enabled(ColorStream::Stdout) {
-			format!("{}", $text.yellow().bold())
+			format!("\x1b[1;33m{}\x1b[0m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stderr, $text:expr,red) => {
 		if color_enabled(ColorStream::Stderr) {
-			format!("{}", $text.red())
+			format!("\x1b[31m{}\x1b[39m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stderr, $text:expr,green) => {
 		if color_enabled(ColorStream::Stderr) {
-			format!("{}", $text.green())
+			format!("\x1b[32m{}\x1b[39m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stderr, $text:expr,yellow) => {
 		if color_enabled(ColorStream::Stderr) {
-			format!("{}", $text.yellow())
+			format!("\x1b[33m{}\x1b[39m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stderr, $text:expr,cyan) => {
 		if color_enabled(ColorStream::Stderr) {
-			format!("{}", $text.cyan())
+			format!("\x1b[36m{}\x1b[39m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stderr, $text:expr,red_bold) => {
 		if color_enabled(ColorStream::Stderr) {
-			format!("{}", $text.red().bold())
+			format!("\x1b[1;31m{}\x1b[0m", $text)
 		} else {
 			format!("{}", $text)
 		}
 	};
 	(stderr, $text:expr,yellow_bold) => {
 		if color_enabled(ColorStream::Stderr) {
-			format!("{}", $text.yellow().bold())
+			format!("\x1b[1;33m{}\x1b[0m", $text)
 		} else {
 			format!("{}", $text)
 		}
@@ -156,6 +155,19 @@ macro_rules! styled {
 }
 
 fn main() {
+	// Fast-path `mdt --version` / `mdt -V` before building the clap command
+	// tree across all 12 subcommands.
+	{
+		let mut raw_args = std::env::args_os();
+		let _bin = raw_args.next();
+		if let Some(first) = raw_args.next() {
+			if raw_args.next().is_none() && (first == "--version" || first == "-V") {
+				println!(concat!("mdt ", env!("CARGO_PKG_VERSION")));
+				return;
+			}
+		}
+	}
+
 	let args = MdtCli::parse();
 
 	let stdout_color = !args.no_color && detect_color(supports_color::Stream::Stdout);

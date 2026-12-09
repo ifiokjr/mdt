@@ -24,7 +24,6 @@ memchr = { default-features = false, version = "^2" }
 miette = { default-features = false, version = "^7" }
 minijinja = { default-features = false, version = "^3" }
 notify = { default-features = false, version = "^8" }
-owo-colors = { default-features = false, version = "^4" }
 predicates = { default-features = false, version = "^3" }
 rstest = { default-features = false, version = "^0.28" }
 serde = { default-features = false, version = "^1" }

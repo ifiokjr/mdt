@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use mdt_core::MdtError;
 use mdt_core::doctor::diagnostic_help;
 use mdt_core::project::ProjectDiagnostic;
-use owo_colors::OwoColorize;
 
 const WRAP_WIDTH: usize = 80;
 
@@ -84,13 +83,13 @@ fn format_report(
 		if use_color {
 			match severity {
 				Severity::Error => {
-					let _ = writeln!(out, "{}", code.red());
+					let _ = writeln!(out, "\x1b[31m{code}\x1b[39m");
 				}
 				Severity::Warning => {
-					let _ = writeln!(out, "{}", code.yellow());
+					let _ = writeln!(out, "\x1b[33m{code}\x1b[39m");
 				}
 				Severity::Advice => {
-					let _ = writeln!(out, "{}", code.cyan());
+					let _ = writeln!(out, "\x1b[36m{code}\x1b[39m");
 				}
 			}
 		} else {
@@ -101,21 +100,21 @@ fn format_report(
 
 	let (first_prefix, first_prefix_width) = if use_color {
 		match severity {
-			Severity::Error => (format!("  {} ", "×".red()), 4),
-			Severity::Warning => (format!("  {} ", "⚠".yellow()), 4),
-			Severity::Advice => (format!("  {} ", "☞".cyan()), 4),
+			Severity::Error => ("  \x1b[31m×\x1b[39m ", 4),
+			Severity::Warning => ("  \x1b[33m⚠\x1b[39m ", 4),
+			Severity::Advice => ("  \x1b[36m☞\x1b[39m ", 4),
 		}
 	} else {
 		match severity {
-			Severity::Error => ("  x ".to_string(), 4),
-			Severity::Warning => ("  ! ".to_string(), 4),
-			Severity::Advice => ("  * ".to_string(), 4),
+			Severity::Error => ("  x ", 4),
+			Severity::Warning => ("  ! ", 4),
+			Severity::Advice => ("  * ", 4),
 		}
 	};
 
 	write_wrapped(
 		&mut out,
-		&first_prefix,
+		first_prefix,
 		first_prefix_width,
 		"    ",
 		4,
@@ -124,11 +123,11 @@ fn format_report(
 
 	if let Some(help) = help {
 		let help_prefix = if use_color {
-			format!("  {} ", "help:".cyan())
+			"  \x1b[36mhelp:\x1b[39m "
 		} else {
-			"  help: ".to_string()
+			"  help: "
 		};
-		write_wrapped(&mut out, &help_prefix, 8, "        ", 8, help);
+		write_wrapped(&mut out, help_prefix, 8, "        ", 8, help);
 	}
 
 	out
