@@ -69,6 +69,7 @@
 pub use config::*;
 pub use engine::*;
 pub use error::*;
+pub use markdown_scanner::HtmlNode;
 pub use parser::*;
 pub use position::*;
 pub use project::*;
@@ -84,6 +85,7 @@ mod index_cache;
 pub mod info;
 pub mod init;
 pub(crate) mod lexer;
+mod markdown_scanner;
 
 mod parser;
 pub(crate) mod patterns;
