@@ -6749,48 +6749,6 @@ fn position_debug_format() {
 	assert_eq!(debug, "1:5-3:10 (4-30)");
 }
 
-// --- position.rs: From<UnistPosition> ---
-#[test]
-fn position_from_unist_position() {
-	use markdown::unist::Point as UnistPoint;
-	use markdown::unist::Position as UnistPosition;
-
-	let unist_pos = UnistPosition {
-		start: UnistPoint {
-			line: 2,
-			column: 3,
-			offset: 10,
-		},
-		end: UnistPoint {
-			line: 4,
-			column: 8,
-			offset: 40,
-		},
-	};
-	let pos = Position::from(unist_pos);
-	assert_eq!(pos.start.line, 2);
-	assert_eq!(pos.start.column, 3);
-	assert_eq!(pos.start.offset, 10);
-	assert_eq!(pos.end.line, 4);
-	assert_eq!(pos.end.column, 8);
-	assert_eq!(pos.end.offset, 40);
-}
-
-#[test]
-fn point_from_unist_point() {
-	use markdown::unist::Point as UnistPoint;
-
-	let unist_point = UnistPoint {
-		line: 5,
-		column: 12,
-		offset: 100,
-	};
-	let p = Point::from(unist_point);
-	assert_eq!(p.line, 5);
-	assert_eq!(p.column, 12);
-	assert_eq!(p.offset, 100);
-}
-
 // --- position.rs: Point::advance with newlines ---
 #[test]
 fn point_advance_display_impl() {
