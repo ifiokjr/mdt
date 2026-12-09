@@ -14,16 +14,13 @@ description = "MCP server for mdt — AI assistant integration for markdown temp
 
 [dependencies]
 mdt_core = { workspace = true }
-miette = { workspace = true, default-features = true }
-rmcp = { workspace = true, features = ["server", "transport-io", "macros"] }
+miette = { workspace = true, default-features = false }
 serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = { workspace = true, default-features = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"], default-features = true }
 tracing = { workspace = true, default-features = true }
 
 [dev-dependencies]
 tempfile = { workspace = true, default-features = true }
-tokio = { workspace = true, features = ["io-util", "time"], default-features = true }
 
 [lints]
 workspace = true

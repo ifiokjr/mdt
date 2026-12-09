@@ -219,7 +219,10 @@ fn main() {
 			Commands::Completions { shell } => run_completions(shell),
 			Commands::Hook { command } => run_hook(root_ref(), command),
 			Commands::Lsp => run_lsp(),
-			Commands::Mcp => run_mcp(root_ref()),
+			Commands::Mcp => {
+				run_mcp(root_ref());
+				Ok(())
+			}
 		}
 	});
 
@@ -2054,10 +2057,8 @@ fn run_lsp() -> Result<(), Box<dyn std::error::Error>> {
 	Ok(())
 }
 
-fn run_mcp(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-	let rt = tokio::runtime::Runtime::new()?;
-	rt.block_on(mdt_mcp::run_server_in(root.to_path_buf()));
-	Ok(())
+fn run_mcp(root: &Path) {
+	mdt_mcp::run_server_in(root.to_path_buf());
 }
 
 fn assistant_id(assistant: Assistant) -> &'static str {
