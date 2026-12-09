@@ -8,8 +8,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use tracing::debug;
 use tracing::instrument;
@@ -1714,81 +1712,33 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 	warnings
 }
 
-static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Write the updated contents back to disk.
+///
+/// Writes run sequentially rather than in parallel because concurrent
+/// temp-file creation and `rename` calls in the same directory contend on the
+/// parent directory inode lock (`i_rwsem`) and filesystem journal, slowing
+/// large same-directory updates.
 #[instrument(skip(updates), fields(file_count = updates.updated_files.len()))]
 pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
-	let file_count = updates.updated_files.len();
-	let worker_count = if file_count < 8 {
-		1
-	} else {
-		std::thread::available_parallelism()
-			.map_or(1, std::num::NonZeroUsize::get)
-			.min(file_count)
-	};
-
-	if worker_count <= 1 {
-		for (path, content) in &updates.updated_files {
-			trace!(path = %path.display(), "writing updated file");
-			write_file_atomically(path, content)?;
-		}
-		return Ok(());
+	let pid = std::process::id();
+	for (path, content) in &updates.updated_files {
+		trace!(path = %path.display(), "writing updated file");
+		write_file_atomically(path, content, pid)?;
 	}
 
-	let entries: Vec<(&Path, &str)> = updates
-		.updated_files
-		.iter()
-		.map(|(path, content)| (path.as_path(), content.as_str()))
-		.collect();
-	let chunk_size = entries.len().div_ceil(worker_count);
-
-	std::thread::scope(|scope| {
-		let handles: Vec<_> = entries
-			.chunks(chunk_size)
-			.map(|chunk| {
-				scope.spawn(move || -> MdtResult<()> {
-					for &(path, content) in chunk {
-						trace!(path = %path.display(), "writing updated file");
-						write_file_atomically(path, content)?;
-					}
-					Ok(())
-				})
-			})
-			.collect();
-
-		let mut first_err: Option<MdtError> = None;
-		for handle in handles {
-			match handle
-				.join()
-				.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-			{
-				Ok(()) => {}
-				Err(err) => {
-					if first_err.is_none() {
-						first_err = Some(err);
-					}
-				}
-			}
-		}
-
-		match first_err {
-			Some(err) => Err(err),
-			None => Ok(()),
-		}
-	})
+	Ok(())
 }
 
 /// Replace `path` with `content` without ever leaving a truncated file.
 ///
 /// The content goes to a hidden sibling temporary file (named with the process
-/// id and sequence number so concurrent runs and parallel writes cannot
-/// collide) which then atomically replaces the original via rename. An
-/// interrupted update — a crash, a signal, a full disk mid-write — leaves the
-/// original file untouched instead of a half-written one; the rename itself is
-/// atomic on every supported platform. A writer whose destination is a symlink
-/// writes through to the resolved file, matching `fs::write` semantics.
-fn write_file_atomically(path: &Path, content: &str) -> MdtResult<()> {
+/// id so concurrent mdt runs cannot collide) which then atomically replaces
+/// the original via rename. An interrupted update — a crash, a signal, a full
+/// disk mid-write — leaves the original file untouched instead of a
+/// half-written one; the rename itself is atomic on every supported platform.
+/// A writer whose destination is a symlink writes through to the resolved
+/// file, matching `fs::write` semantics.
+fn write_file_atomically(path: &Path, content: &str, pid: u32) -> MdtResult<()> {
 	// One `lstat` decides the destination and preserves permissions: a
 	// symlink writes through to the resolved file (matching `fs::write`), a
 	// regular file reuses the same metadata for the permission carry-over,
@@ -1807,11 +1757,7 @@ fn write_file_atomically(path: &Path, content: &str) -> MdtResult<()> {
 		.file_name()
 		.unwrap_or_default()
 		.to_string_lossy();
-	let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-	let temporary = destination.with_file_name(format!(
-		".{file_name}.{}.{seq}.tmp",
-		std::process::id()
-	));
+	let temporary = destination.with_file_name(format!(".{file_name}.{pid}.tmp"));
 
 	// Created with the original's permission bits where the platform
 	// supports it, so an executable or read-only file keeps its mode without
