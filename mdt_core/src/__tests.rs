@@ -13511,3 +13511,99 @@ fn scan_results_are_identical_across_cold_parallel_scans() -> MdtResult<()> {
 
 	Ok(())
 }
+
+mod markdown_scanner_tests {
+	use crate::Position;
+	use crate::markdown_scanner::scan_markdown_comments;
+
+	fn collect_comments(md: &str) -> Vec<(String, Position)> {
+		let mut out = Vec::new();
+		scan_markdown_comments(md, |slice, pos| out.push((slice.to_string(), pos)));
+		out
+	}
+
+	#[test]
+	fn skips_fenced_and_indented_code_blocks() {
+		let md = "\
+```markdown
+<!-- {=inFence} -->
+```
+
+~~~
+<!-- {=inTilde} -->
+~~~
+
+    <!-- {=inIndented} -->
+
+<!-- {=real} -->
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=real} -->");
+		assert_eq!(comments[0].1.start.line, 11);
+		assert_eq!(comments[0].1.start.column, 1);
+	}
+
+	#[test]
+	fn handles_nested_blockquotes_and_fences_in_blockquotes() {
+		let md = "\
+> > ```md
+> > <!-- {=quotedFence} -->
+> > ```
+> > <!-- {=quotedReal} -->
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=quotedReal} -->");
+		assert_eq!(comments[0].1.start.line, 4);
+		assert_eq!(comments[0].1.start.column, 5);
+	}
+
+	#[test]
+	fn handles_list_indented_comments_and_fences() {
+		let md = "\
+- item
+  ```
+  <!-- {=listFence} -->
+  ```
+  <!-- {=listReal} -->
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=listReal} -->");
+	}
+
+	#[test]
+	fn skips_multiline_code_spans_and_escapes() {
+		let md = "\
+Here is ``code with
+<!-- {=inSpan} -->
+inside`` and \\<!-- {=escaped} --> and <!-- {=real} -->.
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=real} -->");
+		assert_eq!(comments[0].1.start.line, 3);
+	}
+
+	#[test]
+	fn handles_short_commonmark_comments() {
+		let md = "<!--> <!-- {=afterShort1} --> <!---> <!-- {=afterShort2} -->\n";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 4);
+		assert_eq!(comments[0].0, "<!-->");
+		assert_eq!(comments[1].0, "<!-- {=afterShort1} -->");
+		assert_eq!(comments[2].0, "<!--->");
+		assert_eq!(comments[3].0, "<!-- {=afterShort2} -->");
+	}
+
+	#[test]
+	fn handles_multiple_comments_on_block_html_line() {
+		let md = "<!-- {=a} -->x<!-- {/a} -->\n";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 2);
+		assert_eq!(comments[0].0, "<!-- {=a} -->");
+		assert_eq!(comments[1].0, "<!-- {/a} -->");
+		assert_eq!(comments[1].1.start.offset, 14);
+	}
+}

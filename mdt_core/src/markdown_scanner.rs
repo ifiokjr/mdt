@@ -394,7 +394,8 @@ fn find_code_span_end(bytes: &[u8], start: usize, tick_len: usize) -> Option<usi
 		if bytes[idx] == b'\n' {
 			// Check whether the next line is blank (ends paragraph).
 			let mut next = idx + 1;
-			while next < len && (bytes[next] == b' ' || bytes[next] == b'\t' || bytes[next] == b'\r')
+			while next < len
+				&& (bytes[next] == b' ' || bytes[next] == b'\t' || bytes[next] == b'\r')
 			{
 				next += 1;
 			}
@@ -472,9 +473,7 @@ fn count_indent(slice: &[u8], start_col: usize) -> (usize, usize) {
 
 #[inline]
 fn is_blank_line(slice: &[u8]) -> bool {
-	slice
-		.iter()
-		.all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+	slice.iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r')
 }
 
 /// Parse a `CommonMark` fenced code block opener (` ``` ` or `~~~`).
@@ -552,8 +551,7 @@ fn is_non_paragraph_line(trimmed: &[u8]) -> bool {
 	if first == b'#' {
 		let hashes = trimmed.iter().take_while(|&&b| b == b'#').count();
 		if hashes <= 6
-			&& (hashes == trimmed.len()
-				|| matches!(trimmed[hashes], b' ' | b'\t' | b'\r'))
+			&& (hashes == trimmed.len() || matches!(trimmed[hashes], b' ' | b'\t' | b'\r'))
 		{
 			return true;
 		}
@@ -583,100 +581,3 @@ fn is_ascii_punctuation(b: u8) -> bool {
 		b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~'
 	)
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn collect_comments(md: &str) -> Vec<(String, Position)> {
-		let mut out = Vec::new();
-		scan_markdown_comments(md, |slice, pos| out.push((slice.to_string(), pos)));
-		out
-	}
-
-	#[test]
-	fn skips_fenced_and_indented_code_blocks() {
-		let md = "\
-```markdown
-<!-- {=inFence} -->
-```
-
-~~~
-<!-- {=inTilde} -->
-~~~
-
-    <!-- {=inIndented} -->
-
-<!-- {=real} -->
-";
-		let comments = collect_comments(md);
-		assert_eq!(comments.len(), 1);
-		assert_eq!(comments[0].0, "<!-- {=real} -->");
-		assert_eq!(comments[0].1.start.line, 11);
-		assert_eq!(comments[0].1.start.column, 1);
-	}
-
-	#[test]
-	fn handles_nested_blockquotes_and_fences_in_blockquotes() {
-		let md = "\
-> > ```md
-> > <!-- {=quotedFence} -->
-> > ```
-> > <!-- {=quotedReal} -->
-";
-		let comments = collect_comments(md);
-		assert_eq!(comments.len(), 1);
-		assert_eq!(comments[0].0, "<!-- {=quotedReal} -->");
-		assert_eq!(comments[0].1.start.line, 4);
-		assert_eq!(comments[0].1.start.column, 5);
-	}
-
-	#[test]
-	fn handles_list_indented_comments_and_fences() {
-		let md = "\
-- item
-  ```
-  <!-- {=listFence} -->
-  ```
-  <!-- {=listReal} -->
-";
-		let comments = collect_comments(md);
-		assert_eq!(comments.len(), 1);
-		assert_eq!(comments[0].0, "<!-- {=listReal} -->");
-	}
-
-	#[test]
-	fn skips_multiline_code_spans_and_escapes() {
-		let md = "\
-Here is ``code with
-<!-- {=inSpan} -->
-inside`` and \\<!-- {=escaped} --> and <!-- {=real} -->.
-";
-		let comments = collect_comments(md);
-		assert_eq!(comments.len(), 1);
-		assert_eq!(comments[0].0, "<!-- {=real} -->");
-		assert_eq!(comments[0].1.start.line, 3);
-	}
-
-	#[test]
-	fn handles_short_commonmark_comments() {
-		let md = "<!--> <!-- {=afterShort1} --> <!---> <!-- {=afterShort2} -->\n";
-		let comments = collect_comments(md);
-		assert_eq!(comments.len(), 4);
-		assert_eq!(comments[0].0, "<!-->");
-		assert_eq!(comments[1].0, "<!-- {=afterShort1} -->");
-		assert_eq!(comments[2].0, "<!--->");
-		assert_eq!(comments[3].0, "<!-- {=afterShort2} -->");
-	}
-
-	#[test]
-	fn handles_multiple_comments_on_block_html_line() {
-		let md = "<!-- {=a} -->x<!-- {/a} -->\n";
-		let comments = collect_comments(md);
-		assert_eq!(comments.len(), 2);
-		assert_eq!(comments[0].0, "<!-- {=a} -->");
-		assert_eq!(comments[1].0, "<!-- {/a} -->");
-		assert_eq!(comments[1].1.start.offset, 14);
-	}
-}
-
