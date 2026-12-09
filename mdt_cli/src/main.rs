@@ -218,7 +218,10 @@ fn main() {
 			Commands::Skill { reference, install } => run_skill(reference, install.as_deref()),
 			Commands::Completions { shell } => run_completions(shell),
 			Commands::Hook { command } => run_hook(root_ref(), command),
-			Commands::Lsp => run_lsp(),
+			Commands::Lsp => {
+				run_lsp();
+				Ok(())
+			}
 			Commands::Mcp => {
 				run_mcp(root_ref());
 				Ok(())
@@ -2051,10 +2054,8 @@ fn run_doctor(
 	if report.ok { Ok(()) } else { process::exit(1) }
 }
 
-fn run_lsp() -> Result<(), Box<dyn std::error::Error>> {
-	let rt = tokio::runtime::Runtime::new()?;
-	rt.block_on(mdt_lsp::run_server());
-	Ok(())
+fn run_lsp() {
+	mdt_lsp::run_server();
 }
 
 fn run_mcp(root: &Path) {

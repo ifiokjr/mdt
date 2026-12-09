@@ -33,9 +33,7 @@ similar-asserts = { default-features = false, version = "2.0.0" }
 supports-color = { default-features = false, version = "^3" }
 tempfile = { default-features = false, version = "^3" }
 thiserror = { default-features = false, version = "^2" }
-tokio = { default-features = false, version = "^1" }
 toml = { default-features = false, version = "^1" }
-tower-lsp-server = { default-features = false, version = "^0.23" }
 tracing = { default-features = false, version = "^0.1", features = ["attributes"] }
 tracing-test = { default-features = false, version = "^0.2" }
 unicode-width = { default-features = false, version = "^0.2" }
