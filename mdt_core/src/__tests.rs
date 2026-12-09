@@ -11412,23 +11412,21 @@ fn scan_project_returns_cached_project_when_files_unchanged() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	template_entry.data.providers[0].content = "CACHED SENTINEL".to_string();
+	index_cache::save(tmp.path(), &cache);
 
-	cache_json["project"]["providers"]["greeting"]["content"] =
-		serde_json::Value::String("CACHED SENTINEL".to_string());
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
-
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert_eq!(
 		project.providers["greeting"].content, "CACHED SENTINEL",
 		"unchanged project should have returned cached project content"
@@ -11452,20 +11450,19 @@ fn scan_project_invalidates_cache_after_file_change() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
-	cache_json["project"]["providers"]["greeting"]["content"] =
-		serde_json::Value::String("STALE CACHED CONTENT".to_string());
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	template_entry.data.providers[0].content = "STALE CACHED CONTENT".to_string();
+	index_cache::save(tmp.path(), &cache);
 
 	std::fs::write(
 		&template_path,
@@ -11473,7 +11470,7 @@ fn scan_project_invalidates_cache_after_file_change() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("rewrite provider: {e}"));
 
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert!(
 		project.providers["greeting"]
 			.content
@@ -11510,22 +11507,29 @@ fn scan_project_reuses_unchanged_files_when_other_files_change() -> MdtResult<()
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
-	cache_json["file_data"]["alpha.t.md"]["providers"][0]["content"] =
-		serde_json::Value::String("CACHED ALPHA".to_string());
-	cache_json["file_data"]["beta.t.md"]["providers"][0]["content"] =
-		serde_json::Value::String("STALE BETA FROM CACHE".to_string());
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "alpha.t.md")
+		.unwrap_or_else(|| panic!("expected alpha.t.md cache entry"))
+		.data
+		.providers[0]
+		.content = "CACHED ALPHA".to_string();
+	cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "beta.t.md")
+		.unwrap_or_else(|| panic!("expected beta.t.md cache entry"))
+		.data
+		.providers[0]
+		.content = "STALE BETA FROM CACHE".to_string();
+	index_cache::save(tmp.path(), &cache);
 
 	std::fs::write(
 		&beta_template,
@@ -11533,7 +11537,7 @@ fn scan_project_reuses_unchanged_files_when_other_files_change() -> MdtResult<()
 	)
 	.unwrap_or_else(|e| panic!("rewrite beta provider: {e}"));
 
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert_eq!(
 		project.providers["alpha"].content, "CACHED ALPHA",
 		"unchanged file should be reused from cache"
@@ -11567,26 +11571,24 @@ fn scan_project_removes_deleted_files_from_cache() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 	std::fs::remove_file(&alpha_template).unwrap_or_else(|e| panic!("remove provider: {e}"));
 
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert!(
 		!project.providers.contains_key("alpha"),
 		"deleted provider file should not remain in project providers"
 	);
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
 	assert!(
-		cache_json["files"].get("alpha.t.md").is_none(),
-		"deleted file fingerprint should be removed from cache"
-	);
-	assert!(
-		cache_json["file_data"].get("alpha.t.md").is_none(),
+		!cache
+			.entries
+			.iter()
+			.any(|entry| entry.rel_key == "alpha.t.md"),
 		"deleted file entry should be removed from cache"
 	);
 
@@ -11613,17 +11615,25 @@ fn scan_project_cache_stores_content_hash_when_enabled() -> MdtResult<()> {
 	};
 	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	let readme_entry = cache
+		.entries
+		.iter()
+		.find(|entry| entry.rel_key == "readme.md")
+		.unwrap_or_else(|| panic!("expected readme.md cache entry"));
 	assert!(
-		cache_json["files"]["template.t.md"]["content_hash"].is_number(),
+		template_entry.fingerprint.content_hash.is_some(),
 		"expected content hash for template fingerprint when hash mode is enabled"
 	);
 	assert!(
-		cache_json["files"]["readme.md"]["content_hash"].is_number(),
+		readme_entry.fingerprint.content_hash.is_some(),
 		"expected content hash for consumer fingerprint when hash mode is enabled"
 	);
 
@@ -11650,19 +11660,17 @@ fn scan_project_hash_mismatch_invalidates_cache() -> MdtResult<()> {
 	};
 	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
-	cache_json["project"]["providers"]["greeting"]["content"] =
-		serde_json::Value::String("STALE CACHED CONTENT".to_string());
-	cache_json["files"]["template.t.md"]["content_hash"] = serde_json::Value::Null;
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	template_entry.data.providers[0].content = "STALE CACHED CONTENT".to_string();
+	template_entry.fingerprint.content_hash = None;
+	index_cache::save(tmp.path(), &cache);
 
 	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert_ne!(

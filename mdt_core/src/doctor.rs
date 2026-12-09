@@ -16,12 +16,12 @@ use crate::MdtConfig;
 use crate::check_project;
 use crate::project::ConsumerEntry;
 use crate::project::DiagnosticKind;
+use crate::project::ProjectContext;
 use crate::project::ProviderEntry;
 use crate::project::ScanOptions;
 use crate::project::ValidationOptions;
 use crate::project::inspect_project_cache;
 use crate::project::relative_display_path;
-use crate::project::scan_project_with_config;
 use crate::project::scan_project_with_options;
 use crate::project::suggest_similar_provider_names;
 
@@ -245,7 +245,11 @@ pub fn diagnostic_help(kind: &DiagnosticKind) -> String {
 pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 	let mut checks = Vec::new();
 
-	let config_path = MdtConfig::resolve_path(root);
+	let (config_path, config, config_error) = match MdtConfig::load_with_path(root) {
+		Ok(Some((path, config))) => (Some(path), Some(config), None),
+		Ok(None) => (None, None, None),
+		Err(error) => (MdtConfig::resolve_path(root), None, Some(error)),
+	};
 
 	if let Some(path) = &config_path {
 		add_doctor_check(
@@ -271,25 +275,20 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 		);
 	}
 
-	let config = match MdtConfig::load(root) {
-		Ok(config) => config,
-		Err(error) => {
-			add_doctor_check(
-				&mut checks,
-				"config_parse",
-				"Config Parse",
-				DoctorStatus::Fail,
-				format!("failed to parse config: {error}"),
-				Some(
-					"fix TOML syntax and section structure in the discovered config file"
-						.to_string(),
-				),
-			);
-			None
-		}
-	};
+	if let Some(error) = &config_error {
+		add_doctor_check(
+			&mut checks,
+			"config_parse",
+			"Config Parse",
+			DoctorStatus::Fail,
+			format!("failed to parse config: {error}"),
+			Some(
+				"fix TOML syntax and section structure in the discovered config file".to_string(),
+			),
+		);
+	}
 
-	match &config {
+	let loaded_data: Result<HashMap<String, serde_json::Value>, String> = match &config {
 		Some(config) if config.data.is_empty() => {
 			add_doctor_check(
 				&mut checks,
@@ -299,6 +298,7 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 				"no data namespaces configured".to_string(),
 				None,
 			);
+			Ok(HashMap::new())
 		}
 
 		Some(config) => {
@@ -312,20 +312,23 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 						format!("loaded {} namespace(s) successfully", loaded_data.len()),
 						None,
 					);
+					Ok(loaded_data)
 				}
 				Err(error) => {
+					let err_text = error.to_string();
 					add_doctor_check(
 						&mut checks,
 						"data_sources",
 						"Data Sources",
 						DoctorStatus::Fail,
-						format!("failed to load configured data sources: {error}"),
+						format!("failed to load configured data sources: {err_text}"),
 						Some(
 							"verify data file paths, script commands, formats, and parse validity \
 							 for each [data] namespace"
 								.to_string(),
 						),
 					);
+					Err(err_text)
 				}
 			}
 		}
@@ -338,8 +341,9 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 				"skipped because no valid config was loaded".to_string(),
 				Some("add a config file to enable explicit data source validation".to_string()),
 			);
+			Ok(HashMap::new())
 		}
-	}
+	};
 
 	let template_paths: Vec<PathBuf> = config
 		.as_ref()
@@ -404,9 +408,13 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 	let scan_options = ScanOptions::from_config(config.as_ref());
 	// Block checks scan without loading `[data]`, so a broken data file does
 	// not hide unrelated block problems.
-	match scan_project_with_options(root, &scan_options) {
-		Ok(project) => add_block_checks(&mut checks, &project, root, options),
+	let scanned_project = match scan_project_with_options(root, &scan_options) {
+		Ok(project) => {
+			add_block_checks(&mut checks, &project, root, options);
+			Ok(project)
+		}
 		Err(error) => {
+			let err_text = error.to_string();
 			match error {
 				crate::MdtError::DuplicateProvider {
 					name,
@@ -454,10 +462,42 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 					None,
 				);
 			}
-		}
-	}
 
-	add_sync_check(&mut checks, root);
+			Err(err_text)
+		}
+	};
+
+	let sync_context = match (config_error, scanned_project, loaded_data) {
+		(Some(err), _, _) => Err(err.to_string()),
+		(None, Err(err), _) | (None, Ok(_), Err(err)) => Err(err),
+		(None, Ok(project), Ok(data)) => {
+			let padding = config.as_ref().and_then(|c| c.padding.clone());
+			let format = config
+				.as_ref()
+				.map_or_else(crate::config::ResolvedFormatRules::default, |c| {
+					c.format.resolved()
+				});
+			let formatters = config
+				.as_ref()
+				.map_or_else(Vec::new, |c| c.formatters.clone());
+			let comparison = config
+				.as_ref()
+				.map_or_else(Default::default, |c| c.check.comparison.clone());
+
+			Ok(ProjectContext {
+				root: root.to_path_buf(),
+				project,
+				data,
+				padding,
+				format,
+				formatters,
+				markdown_codeblocks: scan_options.markdown_codeblocks.clone(),
+				comparison,
+			})
+		}
+	};
+
+	add_sync_check(&mut checks, root, sync_context);
 
 	let cache = inspect_project_cache(root, &scan_options);
 
@@ -795,8 +835,12 @@ fn add_block_checks(
 
 /// Render every consumer (with `[data]`) to catch template errors and
 /// report whether the project is in sync.
-fn add_sync_check(checks: &mut Vec<DoctorCheck>, root: &Path) {
-	let result = scan_project_with_config(root).and_then(|ctx| check_project(&ctx));
+fn add_sync_check(
+	checks: &mut Vec<DoctorCheck>,
+	root: &Path,
+	ctx_result: Result<ProjectContext, String>,
+) {
+	let result = ctx_result.and_then(|ctx| check_project(&ctx).map_err(|e| e.to_string()));
 
 	let result = match result {
 		Ok(result) => result,
