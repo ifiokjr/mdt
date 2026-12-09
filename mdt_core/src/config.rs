@@ -968,31 +968,9 @@ fn parse_data_file(
 			})?;
 			toml_to_json(toml_value, path_display)
 		}
-		"yaml" | "yml" => {
-			serde_saphyr::from_str(content).map_err(|e| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})
-		}
-		"kdl" => {
-			let doc: kdl::KdlDocument = content.parse().map_err(|e: kdl::KdlError| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})?;
-			kdl_document_to_value(&doc, path_display)
-		}
-		"ini" => {
-			serde_ini::from_str(content).map_err(|e| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})
-		}
+		"yaml" | "yml" => crate::data_parsers::parse_yaml(content, path_display),
+		"kdl" => crate::data_parsers::parse_kdl(content, path_display),
+		"ini" => crate::data_parsers::parse_ini(content, path_display),
 		other => Err(MdtError::UnsupportedDataFormat(other.to_string())),
 	}
 }
@@ -1030,109 +1008,4 @@ fn toml_to_json(value: toml::Value, path_display: &str) -> MdtResult<serde_json:
 	};
 
 	Ok(json)
-}
-
-/// Convert a KDL document to a `serde_json::Value`.
-fn kdl_document_to_value(
-	doc: &kdl::KdlDocument,
-	path_display: &str,
-) -> MdtResult<serde_json::Value> {
-	let mut map = serde_json::Map::new();
-	let mut repeated_names = std::collections::HashSet::new();
-
-	for node in doc.nodes() {
-		let value = kdl_node_to_value(node, path_display)?;
-		// Repeated sibling nodes (`dep "a"`, `dep "b"`) collect into an array
-		// instead of the last one silently winning.
-		match map.entry(node.name().to_string()) {
-			serde_json::map::Entry::Vacant(entry) => {
-				entry.insert(value);
-			}
-			serde_json::map::Entry::Occupied(mut entry) => {
-				if repeated_names.insert(entry.key().clone()) {
-					let first = entry.get_mut().take();
-					entry.insert(serde_json::Value::Array(vec![first, value]));
-				} else if let serde_json::Value::Array(items) = entry.get_mut() {
-					items.push(value);
-				}
-			}
-		}
-	}
-
-	Ok(serde_json::Value::Object(map))
-}
-
-/// Convert a KDL node to a `serde_json::Value`.
-fn kdl_node_to_value(node: &kdl::KdlNode, path_display: &str) -> MdtResult<serde_json::Value> {
-	// If the node has children, treat it as an object
-	if let Some(children) = node.children() {
-		return kdl_document_to_value(children, path_display);
-	}
-
-	// If the node has entries, collect them
-	let entries: Vec<&kdl::KdlEntry> = node.entries().iter().collect();
-
-	if entries.is_empty() {
-		return Ok(serde_json::Value::Null);
-	}
-
-	// If there's exactly one positional argument with no name, return it directly
-	if entries.len() == 1 && entries[0].name().is_none() {
-		return kdl_entry_value_to_json(entries[0].value(), path_display);
-	}
-
-	// If all entries are named, create an object
-	let all_named = entries.iter().all(|e| e.name().is_some());
-
-	if all_named {
-		let mut map = serde_json::Map::new();
-
-		for entry in &entries {
-			if let Some(name) = entry.name() {
-				map.insert(
-					name.to_string(),
-					kdl_entry_value_to_json(entry.value(), path_display)?,
-				);
-			}
-		}
-
-		return Ok(serde_json::Value::Object(map));
-	}
-
-	// Mixed or multiple positional: return an array
-	let values: MdtResult<Vec<serde_json::Value>> = entries
-		.iter()
-		.map(|e| kdl_entry_value_to_json(e.value(), path_display))
-		.collect();
-	Ok(serde_json::Value::Array(values?))
-}
-
-/// Convert a KDL entry value to a `serde_json::Value`.
-fn kdl_entry_value_to_json(
-	value: &kdl::KdlValue,
-	path_display: &str,
-) -> MdtResult<serde_json::Value> {
-	match value {
-		kdl::KdlValue::String(s) => Ok(serde_json::Value::String(s.clone())),
-		kdl::KdlValue::Integer(i) => {
-			// KDL integers are 128-bit; keep the rare value that JSON numbers
-			// cannot hold exactly as its decimal string rather than rounding.
-			Ok(serde_json::Number::from_i128(*i).map_or_else(
-				|| serde_json::Value::String(i.to_string()),
-				serde_json::Value::Number,
-			))
-		}
-		kdl::KdlValue::Float(f) => {
-			Ok(serde_json::Value::Number(
-				serde_json::Number::from_f64(*f).ok_or_else(|| {
-					MdtError::UnconvertibleFloat {
-						path: path_display.to_string(),
-						value: f.to_string(),
-					}
-				})?,
-			))
-		}
-		kdl::KdlValue::Bool(b) => Ok(serde_json::Value::Bool(*b)),
-		kdl::KdlValue::Null => Ok(serde_json::Value::Null),
-	}
 }

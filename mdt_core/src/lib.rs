@@ -81,6 +81,7 @@ pub use project::*;
 pub use source_scanner::*;
 
 pub mod config;
+mod data_parsers;
 mod default_mdt_toml;
 pub mod doctor;
 mod engine;

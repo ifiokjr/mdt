@@ -20,7 +20,6 @@ clap = { default-features = false, version = "^4" }
 clap_complete = { default-features = false, version = "^4" }
 insta = { default-features = false, version = "^1" }
 insta-cmd = { default-features = false, version = "0.7.0" }
-kdl = { default-features = false, version = "^6" }
 memchr = { default-features = false, version = "^2" }
 miette = { default-features = false, version = "^7" }
 minijinja = { default-features = false, version = "^3" }
@@ -30,8 +29,6 @@ predicates = { default-features = false, version = "^3" }
 rmcp = { default-features = false, version = "3.11.0" }
 rstest = { default-features = false, version = "^0.28" }
 serde = { default-features = false, version = "^1" }
-serde-saphyr = { default-features = false, version = "^2" }
-serde_ini = { default-features = false, version = "^0.2" }
 serde_json = { default-features = false, version = "^1" }
 similar-asserts = { default-features = false, version = "2.0.0" }
 supports-color = { default-features = false, version = "^3" }
