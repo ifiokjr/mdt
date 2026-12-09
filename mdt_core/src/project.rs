@@ -8,11 +8,6 @@ use std::hash::Hasher;
 use std::path::Path;
 use std::path::PathBuf;
 
-use globset::Glob;
-use globset::GlobSet;
-use globset::GlobSetBuilder;
-use ignore::gitignore::Gitignore;
-use ignore::gitignore::GitignoreBuilder;
 use serde::Deserialize;
 use serde::Serialize;
 use tracing::debug;
@@ -28,6 +23,12 @@ use crate::config::FormatterConfig;
 use crate::config::MdtConfig;
 use crate::config::PaddingConfig;
 use crate::engine::validate_transformers;
+use crate::glob::Gitignore;
+use crate::glob::GitignoreBuilder;
+use crate::glob::Glob;
+use crate::glob::GlobSet;
+use crate::glob::GlobSetBuilder;
+use crate::glob::IgnoreMatch;
 use crate::index_cache;
 use crate::index_cache::CachedFileEntry;
 use crate::index_cache::FileFingerprint;
@@ -1316,14 +1317,12 @@ fn build_exclude_matcher(root: &Path, patterns: &[String]) -> MdtResult<Gitignor
 	let mut builder = GitignoreBuilder::new(root);
 
 	for pattern in patterns {
-		builder.add_line(None, pattern).map_err(|e| {
+		builder.add_line(pattern).map_err(|e| {
 			MdtError::ConfigParse(format!("invalid exclude pattern `{pattern}`: {e}"))
 		})?;
 	}
 
-	builder
-		.build()
-		.map_err(|e| MdtError::ConfigParse(format!("failed to build exclude rules: {e}")))
+	Ok(builder.build())
 }
 
 /// Collect every file the scan should parse: markdown and supported source
@@ -1468,15 +1467,9 @@ impl IgnoreRules {
 
 		let mut builder = GitignoreBuilder::new(dir);
 		// A malformed line only disables that line, as in git.
-		let _ = builder.add(file);
-
-		match builder.build() {
-			Ok(matcher) => {
-				self.stack.push(matcher);
-				true
-			}
-			Err(_) => false,
-		}
+		builder.add(file);
+		self.stack.push(builder.build());
+		true
 	}
 
 	/// Deeper rules win, and a `!` whitelist re-includes a path that an
@@ -1484,9 +1477,9 @@ impl IgnoreRules {
 	fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
 		for matcher in self.stack.iter().rev() {
 			match matcher.matched(path, is_dir) {
-				ignore::Match::Ignore(_) => return true,
-				ignore::Match::Whitelist(_) => return false,
-				ignore::Match::None => {}
+				IgnoreMatch::Ignore => return true,
+				IgnoreMatch::Whitelist => return false,
+				IgnoreMatch::None => {}
 			}
 		}
 

@@ -55,8 +55,6 @@ use tower_lsp_server::Client;
 use tower_lsp_server::LanguageServer;
 use tower_lsp_server::jsonrpc::Result as LspResult;
 use tower_lsp_server::ls_types::*;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt;
 
 /// State for a single open document.
 #[derive(Debug, Clone)]
@@ -1825,13 +1823,7 @@ fn compute_rename(
 /// `mdt lsp` runs inside the CLI, which may already have installed a global
 /// subscriber (for example with `MDT_LOG=info mdt lsp`); that one is kept.
 fn init_tracing() {
-	let filter = EnvFilter::try_from_env("MDT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-	let installed = fmt::Subscriber::builder()
-		.with_env_filter(filter)
-		.with_writer(std::io::stderr)
-		.try_init();
-
-	if installed.is_err() {
+	if !mdt_core::logging::init_env_logging("MDT_LOG", Some("info")) {
 		tracing::debug!("keeping the tracing subscriber that is already installed");
 	}
 }

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-use globset::Glob;
+use crate::glob::Glob;
+use crate::glob::GlobError;
+use crate::glob::GlobMatcher;
 use serde::Deserialize;
 use serde::Serialize;
 use tracing::debug;
@@ -409,7 +411,7 @@ impl FormatterConfig {
 /// matchers across every file instead.
 #[derive(Debug, Clone, Default)]
 pub struct FormatterRuleSet {
-	matchers: Vec<(globset::GlobMatcher, bool)>,
+	matchers: Vec<(GlobMatcher, bool)>,
 }
 
 impl FormatterRuleSet {
@@ -580,7 +582,7 @@ fn validate_formatters(formatters: &[FormatterConfig]) -> MdtResult<()> {
 	Ok(())
 }
 
-fn validate_formatter_pattern(pattern: &str) -> Result<(), globset::Error> {
+fn validate_formatter_pattern(pattern: &str) -> Result<(), GlobError> {
 	let glob_pattern = pattern.strip_prefix('!').unwrap_or(pattern);
 	Glob::new(glob_pattern).map(|_| ())
 }

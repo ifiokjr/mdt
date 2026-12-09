@@ -71,8 +71,6 @@ use rmcp::tool_handler;
 use rmcp::tool_router;
 use rmcp::transport::IntoTransport;
 use serde::Deserialize;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt;
 
 use crate::confine::RootRequirement;
 use crate::confine::confine_root;
@@ -600,13 +598,7 @@ where
 /// That subscriber keeps receiving the server's events, so finding one
 /// already installed is expected, not an error.
 fn init_tracing() {
-	let filter = EnvFilter::try_from_env("MDT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-	let installed = fmt::Subscriber::builder()
-		.with_env_filter(filter)
-		.with_writer(std::io::stderr)
-		.try_init();
-
-	if let Err(error) = installed {
-		tracing::debug!("keeping the existing tracing subscriber: {error}");
+	if !mdt_core::logging::init_env_logging("MDT_LOG", Some("info")) {
+		tracing::debug!("keeping the existing tracing subscriber");
 	}
 }

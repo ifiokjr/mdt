@@ -13,8 +13,6 @@ rust-version = { workspace = true }
 description = "Core engine for mdt — lexer, parser, scanner, and template engine for markdown synchronization"
 
 [dependencies]
-globset = { workspace = true, default-features = true }
-ignore = { workspace = true, default-features = true }
 kdl = { workspace = true, default-features = true }
 memchr = { workspace = true, default-features = true }
 miette = { workspace = true, default-features = true }

@@ -69,6 +69,11 @@
 pub use config::*;
 pub use engine::*;
 pub use error::*;
+pub use glob::Glob;
+pub use glob::GlobError;
+pub use glob::GlobMatcher;
+pub use glob::GlobSet;
+pub use glob::GlobSetBuilder;
 pub use markdown_scanner::HtmlNode;
 pub use parser::*;
 pub use position::*;
@@ -81,10 +86,12 @@ pub mod doctor;
 mod engine;
 mod error;
 pub(crate) mod format;
+pub mod glob;
 mod index_cache;
 pub mod info;
 pub mod init;
 pub(crate) mod lexer;
+pub mod logging;
 mod markdown_scanner;
 
 mod parser;

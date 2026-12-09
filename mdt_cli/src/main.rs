@@ -48,8 +48,6 @@ use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::write_updates;
 use owo_colors::OwoColorize;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt;
 
 static USE_STDOUT_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static USE_STDERR_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -165,12 +163,7 @@ fn main() {
 	USE_STDOUT_COLOR.store(stdout_color, std::sync::atomic::Ordering::Relaxed);
 	USE_STDERR_COLOR.store(stderr_color, std::sync::atomic::Ordering::Relaxed);
 
-	if let Ok(filter) = EnvFilter::try_from_env("MDT_LOG") {
-		fmt::Subscriber::builder()
-			.with_env_filter(filter)
-			.with_writer(std::io::stderr)
-			.init();
-	}
+	mdt_core::logging::init_env_logging("MDT_LOG", None);
 
 	let root = match args.command {
 		Commands::Init

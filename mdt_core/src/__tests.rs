@@ -1984,8 +1984,8 @@ fn scan_project_terminates_on_symlink_cycle() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 	std::os::unix::fs::symlink("..", tmp.path().join("docs/loop"))
 		.unwrap_or_else(|e| panic!("symlink: {e}"));
-	let include_set = globset::GlobSetBuilder::new()
-		.add(globset::Glob::new("**/*.txt").unwrap_or_else(|e| panic!("glob: {e}")))
+	let include_set = GlobSetBuilder::new()
+		.add(Glob::new("**/*.txt").unwrap_or_else(|e| panic!("glob: {e}")))
 		.build()
 		.unwrap_or_else(|e| panic!("build: {e}"));
 
@@ -2131,9 +2131,9 @@ fn check_project_fails_on_orphan_consumers_with_suggestions() -> MdtResult<()> {
 	Ok(())
 }
 
-fn include_set(pattern: &str) -> globset::GlobSet {
-	globset::GlobSetBuilder::new()
-		.add(globset::Glob::new(pattern).unwrap_or_else(|e| panic!("glob: {e}")))
+fn include_set(pattern: &str) -> GlobSet {
+	GlobSetBuilder::new()
+		.add(Glob::new(pattern).unwrap_or_else(|e| panic!("glob: {e}")))
 		.build()
 		.unwrap_or_else(|e| panic!("build: {e}"))
 }
@@ -6822,8 +6822,8 @@ fn scan_with_include_patterns() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	// Build include set that matches extra/**/*.rs
-	let include_glob = globset::Glob::new("extra/**/*.rs").unwrap_or_else(|e| panic!("glob: {e}"));
-	let include_set = globset::GlobSetBuilder::new()
+	let include_glob = Glob::new("extra/**/*.rs").unwrap_or_else(|e| panic!("glob: {e}"));
+	let include_set = GlobSetBuilder::new()
 		.add(include_glob)
 		.build()
 		.unwrap_or_else(|e| panic!("build: {e}"));

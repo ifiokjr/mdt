@@ -3639,7 +3639,7 @@ fn regression_tool_schemas_and_annotations() {
 #[test]
 fn init_tracing_tolerates_an_existing_global_subscriber() {
 	// `MDT_LOG=info mdt mcp`: the CLI installs its subscriber first.
-	let _cli_subscriber = fmt().with_writer(std::io::sink).try_init();
+	let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new());
 
 	init_tracing();
 }
