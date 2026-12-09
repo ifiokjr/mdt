@@ -725,10 +725,10 @@ impl MdtConfig {
 			.find(|path| path.is_file())
 	}
 
-	/// Load the config from the first discovered config file at `root`.
-	/// Returns `None` if the file does not exist.
+	/// Load the config from the first discovered config file at `root`, returning
+	/// both the resolved config path and the parsed [`MdtConfig`].
 	#[instrument]
-	pub fn load(root: &Path) -> MdtResult<Option<MdtConfig>> {
+	pub(crate) fn load_with_path(root: &Path) -> MdtResult<Option<(PathBuf, MdtConfig)>> {
 		let Some(config_path) = Self::resolve_path(root) else {
 			trace!("no config file found");
 
@@ -751,26 +751,34 @@ impl MdtConfig {
 			})?;
 		}
 
-		Ok(Some(config))
+		Ok(Some((config_path, config)))
+	}
+
+	/// Load the config from the first discovered config file at `root`.
+	/// Returns `None` if the file does not exist.
+	pub fn load(root: &Path) -> MdtResult<Option<MdtConfig>> {
+		Ok(Self::load_with_path(root)?.map(|(_, config)| config))
 	}
 
 	/// Read each data file and parse it into a `serde_json::Value` keyed by
 	/// namespace.
 	#[instrument(skip(self), fields(data_sources = self.data.len()))]
 	pub fn load_data(&self, root: &Path) -> MdtResult<HashMap<String, serde_json::Value>> {
-		let mut data = HashMap::new();
-		let mut script_cache = load_script_cache(root);
-		script_cache.schema_version = DATA_CACHE_SCHEMA_VERSION;
-		let mut touched_script_cache = false;
+		if self.data.is_empty() {
+			return Ok(HashMap::new());
+		}
 
-		let mut namespaces: Vec<_> = self.data.keys().cloned().collect();
-		namespaces.sort();
+		let mut data = HashMap::with_capacity(self.data.len());
+		let mut script_cache: Option<DataScriptCache> = None;
+
+		let mut namespaces: Vec<&str> = self.data.keys().map(String::as_str).collect();
+		namespaces.sort_unstable();
 
 		for namespace in namespaces {
 			trace!(namespace = %namespace, "loading data namespace");
 			let source = self
 				.data
-				.get(&namespace)
+				.get(namespace)
 				.unwrap_or_else(|| panic!("missing namespace `{namespace}`"));
 
 			let value = match source {
@@ -802,16 +810,20 @@ impl MdtConfig {
 					parse_data_file(&content, format.as_str(), &rel_path.display().to_string())?
 				}
 				DataSource::Script(script) => {
-					touched_script_cache = true;
-					load_script_data_source(root, &namespace, script, &mut script_cache)?
+					let cache = script_cache.get_or_insert_with(|| {
+						let mut loaded = load_script_cache(root);
+						loaded.schema_version = DATA_CACHE_SCHEMA_VERSION;
+						loaded
+					});
+					load_script_data_source(root, namespace, script, cache)?
 				}
 			};
 
-			data.insert(namespace, value);
+			data.insert(namespace.to_string(), value);
 		}
 
-		if touched_script_cache {
-			save_script_cache(root, &script_cache);
+		if let Some(cache) = script_cache {
+			save_script_cache(root, &cache);
 		}
 
 		debug!(namespaces_loaded = data.len(), "data loading complete");

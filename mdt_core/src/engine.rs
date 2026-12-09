@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -7,6 +8,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use tracing::debug;
 use tracing::instrument;
@@ -28,8 +31,10 @@ use crate::project::ProviderEntry;
 use crate::project::extract_content_between_tags;
 use crate::project::is_markdown_path;
 use crate::project::normalize_line_endings;
+use crate::project::normalize_line_endings_cow;
 use crate::project::restore_line_endings;
 use crate::project::suggest_similar_provider_names;
+use crate::source_scanner::extract_comment_prefix;
 use crate::source_scanner::extract_line_comment_prefix;
 use crate::source_scanner::parse_source_with_diagnostics;
 
@@ -292,6 +297,24 @@ fn template_environment() -> minijinja::Environment<'static> {
 	env
 }
 
+/// Render provider content through minijinja using a reusable environment and
+/// context.
+fn render_with_env(
+	env: &mut Option<minijinja::Environment<'static>>,
+	content: &str,
+	ctx: &minijinja::Value,
+) -> MdtResult<String> {
+	let env = env.get_or_insert_with(|| {
+		let mut e = template_environment();
+		e.set_undefined_behavior(minijinja::UndefinedBehavior::Chainable);
+		e
+	});
+	let template = env
+		.template_from_str(content)
+		.map_err(template_render_error)?;
+	template.render(ctx).map_err(template_render_error)
+}
+
 /// Render provider content through minijinja using the given data context.
 /// If data is empty or the content has no template syntax, returns the
 /// content unchanged.
@@ -307,17 +330,9 @@ pub fn render_template(
 		return Ok(content.to_string());
 	}
 
-	let mut env = template_environment();
-	env.set_undefined_behavior(minijinja::UndefinedBehavior::Chainable);
-	env.add_template("__inline__", content)
-		.map_err(template_render_error)?;
-
-	let template = env
-		.get_template("__inline__")
-		.map_err(template_render_error)?;
-
+	let mut env = None;
 	let ctx = minijinja::Value::from(minijinja::value::Serde(data));
-	template.render(ctx).map_err(template_render_error)
+	render_with_env(&mut env, content, &ctx)
 }
 
 /// Describe a minijinja failure by kind, detail, and line within the
@@ -351,7 +366,8 @@ pub fn find_undefined_variables(
 		return Vec::new();
 	}
 
-	undeclared_variables(content)
+	let mut env = None;
+	undeclared_variables_with_env(&mut env, content)
 		.into_iter()
 		// A variable is truly undefined if its top-level namespace is not
 		// present in the data context.
@@ -362,18 +378,16 @@ pub fn find_undefined_variables(
 /// Every variable a template reads without defining it, with nested access
 /// (`pkg.version`), sorted. Minijinja builtins such as `loop` are left out;
 /// unparsable templates yield nothing (rendering reports those).
-fn undeclared_variables(content: &str) -> Vec<String> {
+fn undeclared_variables_with_env(
+	env: &mut Option<minijinja::Environment<'static>>,
+	content: &str,
+) -> Vec<String> {
 	if !has_template_syntax(content) {
 		return Vec::new();
 	}
 
-	let mut env = template_environment();
-	// We only need the template for static analysis, undefined behavior
-	// doesn't affect undeclared_variables.
-	let Ok(()) = env.add_template("__inline__", content) else {
-		return Vec::new();
-	};
-	let Ok(template) = env.get_template("__inline__") else {
+	let env = env.get_or_insert_with(template_environment);
+	let Ok(template) = env.template_from_str(content) else {
 		return Vec::new();
 	};
 
@@ -449,14 +463,22 @@ pub fn content_matches(
 }
 
 /// Check whether content contains minijinja template syntax.
+#[inline]
 fn has_template_syntax(content: &str) -> bool {
-	content.contains("{{") || content.contains("{%") || content.contains("{#")
+	let bytes = content.as_bytes();
+	let mut scan = 0usize;
+	while let Some(rel) = memchr::memchr(b'{', &bytes[scan..]) {
+		let idx = scan + rel;
+		if let Some(&next) = bytes.get(idx + 1) {
+			if matches!(next, b'{' | b'%' | b'#') {
+				return true;
+			}
+		}
+		scan = idx + 1;
+	}
+	false
 }
 
-/// Build a data context that merges base project data with block-specific
-/// positional arguments. Consumer argument values are bound to the provider's
-/// declared parameter names, with block args taking precedence over data
-/// variables.
 /// Build a data context that merges base project data with block-specific
 /// positional arguments. Returns `None` if the argument count doesn't match.
 pub fn build_render_context<S: BuildHasher + Clone>(
@@ -488,73 +510,186 @@ pub fn build_render_context<S: BuildHasher + Clone>(
 	Some(data)
 }
 
-/// A provider rendered for one consumer.
-struct RenderedForConsumer<'a> {
-	/// The rendered content, or the render error message.
-	rendered: Result<String, String>,
-	/// Data context for data-aware transformers (e.g. `if`).
-	data: std::borrow::Cow<'a, HashMap<String, serde_json::Value>>,
-}
+type PaddedConsumerEntry<'a> = (String, &'a [Transformer], String);
 
-/// Caches rendered provider content across consumers within a single run.
-///
-/// Providers without parameters render identically for every consumer, so
-/// the minijinja environment, template compile, and render run once per
-/// provider instead of once per consumer — and the base data map is no
-/// longer deep-cloned per consumer.
+/// Caches compiled template environment, converted base context, normalized
+/// provider renders, and final transformed+padded consumer outputs across a
+/// single check/update run.
 struct RenderCache<'a> {
 	data: &'a HashMap<String, serde_json::Value>,
-	rendered: HashMap<String, Result<String, String>>,
+	format: crate::config::ResolvedFormatRules,
+	padding: &'a PaddingConfig,
+	env: Option<minijinja::Environment<'static>>,
+	base_ctx: Option<minijinja::Value>,
+	/// Normalized rendered content per non-parameterized provider name.
+	normalized_providers: HashMap<&'a str, Result<String, String>>,
+	/// Final transformed + padded output for non-parameterized consumers,
+	/// bucketed by `provider_name` and matched on `(closing_prefix, transformers)`.
+	padded_consumers: HashMap<&'a str, Vec<PaddedConsumerEntry<'a>>>,
 }
 
 impl<'a> RenderCache<'a> {
-	fn new(data: &'a HashMap<String, serde_json::Value>) -> Self {
+	fn new(ctx: &'a ProjectContext) -> Self {
 		Self {
-			data,
-			rendered: HashMap::new(),
+			data: &ctx.data,
+			format: ctx.format,
+			padding: effective_padding(ctx),
+			env: None,
+			base_ctx: None,
+			normalized_providers: HashMap::new(),
+			padded_consumers: HashMap::new(),
 		}
 	}
 
-	/// Render `provider` content for `consumer`.
-	///
-	/// Returns `None` when the consumer's argument count does not match the
-	/// provider's parameter count. Parameterized providers render per
-	/// consumer with their argument values; providers without parameters use
-	/// the shared cache.
-	fn render(
+	fn render_with_base_data(&mut self, content: &str) -> Result<String, String> {
+		if self.data.is_empty() || !has_template_syntax(content) {
+			return Ok(content.to_string());
+		}
+		let data = self.data;
+		let base_ctx = self
+			.base_ctx
+			.get_or_insert_with(|| minijinja::Value::from(minijinja::value::Serde(data)));
+		render_with_env(&mut self.env, content, base_ctx).map_err(render_error_message)
+	}
+
+	fn render_with_custom_data(
 		&mut self,
-		provider: &ProviderEntry,
-		consumer: &ConsumerEntry,
-	) -> Option<RenderedForConsumer<'_>> {
-		let param_count = provider.block.arguments.len();
-		let arg_count = consumer.block.arguments.len();
-
-		if param_count != arg_count && (param_count > 0 || arg_count > 0) {
-			return None;
+		content: &str,
+		data: &HashMap<String, serde_json::Value>,
+	) -> Result<String, String> {
+		if data.is_empty() || !has_template_syntax(content) {
+			return Ok(content.to_string());
 		}
-
-		if provider.block.arguments.is_empty() {
-			let rendered = self
-				.rendered
-				.entry(provider.block.name.clone())
-				.or_insert_with(|| {
-					render_template(&provider.content, self.data).map_err(render_error_message)
-				})
-				.clone();
-			return Some(RenderedForConsumer {
-				rendered,
-				data: std::borrow::Cow::Borrowed(self.data),
-			});
-		}
-
-		let render_data = build_render_context(self.data, provider, consumer)?;
-		let rendered =
-			render_template(&provider.content, &render_data).map_err(render_error_message);
-		Some(RenderedForConsumer {
-			rendered,
-			data: std::borrow::Cow::Owned(render_data),
-		})
+		let ctx = minijinja::Value::from(minijinja::value::Serde(data));
+		render_with_env(&mut self.env, content, &ctx).map_err(render_error_message)
 	}
+
+	/// Compute expected content for `consumer` given `closing_prefix`,
+	/// returning a borrowed `&str` on cache hits for non-parameterized
+	/// consumers (zero heap allocation on repeated consumers!).
+	fn expected_content<'b>(
+		&'b mut self,
+		ctx: &'a ProjectContext,
+		consumer: &'a ConsumerEntry,
+		closing_prefix: &str,
+	) -> ExpectedContentCow<'b> {
+		match consumer.block.r#type {
+			BlockType::Consumer => {
+				let Some(provider) = ctx.project.providers.get(&consumer.block.name) else {
+					return ExpectedContentCow::NoProvider;
+				};
+				let param_count = provider.block.arguments.len();
+				let arg_count = consumer.block.arguments.len();
+
+				if param_count != arg_count && (param_count > 0 || arg_count > 0) {
+					return ExpectedContentCow::RenderFailed(format!(
+						"argument count mismatch: provider `{}` declares {} parameter(s), but \
+						 consumer passes {}",
+						consumer.block.name, param_count, arg_count,
+					));
+				}
+
+				if provider.block.arguments.is_empty() {
+					let provider_name = provider.block.name.as_str();
+					let transformers = consumer.block.transformers.as_slice();
+
+					// Fast cache lookup for identical (provider, prefix, transformers) with
+					// zero heap allocations.
+					let hit_idx = self.padded_consumers.get(provider_name).and_then(|bucket| {
+						bucket
+							.iter()
+							.position(|(p, t, _)| p == closing_prefix && *t == transformers)
+					});
+					if let Some(idx) = hit_idx {
+						return ExpectedContentCow::Rendered(Cow::Borrowed(
+							self.padded_consumers[provider_name][idx].2.as_str(),
+						));
+					}
+
+					// Ensure normalized rendered provider exists in cache.
+					if !self.normalized_providers.contains_key(provider_name) {
+						let rendered = self.render_with_base_data(&provider.content).map(|s| {
+							match crate::format::normalize_cow(&s, self.format) {
+								Cow::Borrowed(_) => s,
+								Cow::Owned(norm) => norm,
+							}
+						});
+						self.normalized_providers.insert(provider_name, rendered);
+					}
+
+					let normalized = match &self.normalized_providers[provider_name] {
+						Ok(s) => s.as_str(),
+						Err(message) => {
+							return ExpectedContentCow::RenderFailed(message.clone());
+						}
+					};
+
+					let transformed = apply_transformers_cow(
+						normalized,
+						transformers,
+						Some(self.data),
+					);
+					let padded =
+						pad_content_with_config(&transformed, closing_prefix, self.padding);
+
+					let bucket = self.padded_consumers.entry(provider_name).or_default();
+					bucket.push((closing_prefix.to_string(), transformers, padded));
+					let stored = &bucket[bucket.len() - 1].2;
+					return ExpectedContentCow::Rendered(Cow::Borrowed(stored.as_str()));
+				}
+
+				let Some(render_data) = build_render_context(self.data, provider, consumer) else {
+					return ExpectedContentCow::RenderFailed(format!(
+						"argument count mismatch: provider `{}` declares {} parameter(s), but \
+						 consumer passes {}",
+						consumer.block.name, param_count, arg_count,
+					));
+				};
+				let rendered = match self.render_with_custom_data(&provider.content, &render_data) {
+					Ok(s) => s,
+					Err(message) => return ExpectedContentCow::RenderFailed(message),
+				};
+				let normalized = crate::format::normalize_cow(&rendered, self.format);
+				let transformed = apply_transformers_cow(
+					&normalized,
+					&consumer.block.transformers,
+					Some(&render_data),
+				);
+				ExpectedContentCow::Rendered(Cow::Owned(pad_content_with_config(
+					&transformed,
+					closing_prefix,
+					self.padding,
+				)))
+			}
+			BlockType::Inline => {
+				let Some(template) = consumer.block.arguments.first() else {
+					return ExpectedContentCow::RenderFailed(
+						"inline block requires one template argument, e.g. <!-- {~name:\"{{ \
+						 pkg.version }}\"} -->"
+							.to_string(),
+					);
+				};
+				match self.render_with_base_data(template) {
+					Ok(rendered) => {
+						let transformed = apply_transformers_cow(
+							&rendered,
+							&consumer.block.transformers,
+							Some(self.data),
+						);
+						ExpectedContentCow::Rendered(Cow::Owned(transformed.into_owned()))
+					}
+					Err(message) => ExpectedContentCow::RenderFailed(message),
+				}
+			}
+			BlockType::Provider => ExpectedContentCow::NoProvider,
+		}
+	}
+}
+
+enum ExpectedContentCow<'a> {
+	Rendered(Cow<'a, str>),
+	NoProvider,
+	RenderFailed(String),
 }
 
 /// The content `mdt update` writes between one consumer's tags, before any
@@ -582,71 +717,12 @@ pub fn expected_consumer_content(
 	consumer: &ConsumerEntry,
 	source: &str,
 ) -> ExpectedContent {
-	expected_content(ctx, &mut RenderCache::new(&ctx.data), consumer, source)
-}
-
-fn expected_content(
-	ctx: &ProjectContext,
-	render_cache: &mut RenderCache<'_>,
-	consumer: &ConsumerEntry,
-	source: &str,
-) -> ExpectedContent {
-	match consumer.block.r#type {
-		BlockType::Consumer => {
-			let Some(provider) = ctx.project.providers.get(&consumer.block.name) else {
-				return ExpectedContent::NoProvider;
-			};
-			let Some(rendered) = render_cache.render(provider, consumer) else {
-				return ExpectedContent::RenderFailed(format!(
-					"argument count mismatch: provider `{}` declares {} parameter(s), but \
-					 consumer passes {}",
-					consumer.block.name,
-					provider.block.arguments.len(),
-					consumer.block.arguments.len(),
-				));
-			};
-			let rendered_content = match rendered.rendered {
-				Ok(rendered_content) => rendered_content,
-				Err(message) => return ExpectedContent::RenderFailed(message),
-			};
-
-			// Internal formatting runs before transformers so consumers that
-			// wrap content in comment prefixes or code fences receive the
-			// same bytes a markdown formatter would produce.
-			let rendered_content = crate::format::normalize(&rendered_content, ctx.format);
-
-			let transformed = apply_transformers_with_data(
-				&rendered_content,
-				&consumer.block.transformers,
-				Some(&rendered.data),
-			);
-			ExpectedContent::Rendered(pad_content_with_config(
-				&transformed,
-				closing_tag_prefix(consumer, source),
-				effective_padding(ctx),
-			))
-		}
-		BlockType::Inline => {
-			let Some(template) = consumer.block.arguments.first() else {
-				return ExpectedContent::RenderFailed(
-					"inline block requires one template argument, e.g. <!-- {~name:\"{{ \
-					 pkg.version }}\"} -->"
-						.to_string(),
-				);
-			};
-			match render_template(template, &ctx.data) {
-				Ok(rendered) => {
-					ExpectedContent::Rendered(apply_transformers_with_data(
-						&rendered,
-						&consumer.block.transformers,
-						Some(&ctx.data),
-					))
-				}
-				Err(error) => ExpectedContent::RenderFailed(render_error_message(error)),
-			}
-		}
-		// Scanning never records providers as consumers.
-		BlockType::Provider => ExpectedContent::NoProvider,
+	let mut render_cache = RenderCache::new(ctx);
+	let prefix = closing_tag_prefix(consumer, source);
+	match render_cache.expected_content(ctx, consumer, prefix) {
+		ExpectedContentCow::Rendered(content) => ExpectedContent::Rendered(content.into_owned()),
+		ExpectedContentCow::NoProvider => ExpectedContent::NoProvider,
+		ExpectedContentCow::RenderFailed(message) => ExpectedContent::RenderFailed(message),
 	}
 }
 
@@ -672,6 +748,64 @@ fn closing_tag_prefix<'a>(consumer: &ConsumerEntry, source: &'a str) -> &'a str 
 	} else {
 		prefix
 	}
+}
+
+/// Resolve the closing-tag prefix for `consumer` without touching disk
+/// whenever possible.
+///
+/// Because `consumer.content` spans `opening.end.offset..closing.start.offset`,
+/// any `\n` inside `consumer.content` guarantees that the closing tag's line
+/// starts inside `consumer.content`, so the prefix can be extracted directly
+/// from memory. Markdown single-line blocks and column-1 source blocks also
+/// have a statically known empty prefix. Only single-line source blocks
+/// preceded by a comment leader fall back to lazily reading `consumer.file`.
+fn resolve_closing_prefix<'a>(
+	consumer: &'a ConsumerEntry,
+	file_cache: &'a mut HashMap<PathBuf, String>,
+) -> MdtResult<&'a str> {
+	if consumer.block.r#type != BlockType::Consumer {
+		return Ok("");
+	}
+
+	let offsets_match = consumer.content.len()
+		== consumer
+			.block
+			.closing
+			.start
+			.offset
+			.saturating_sub(consumer.block.opening.end.offset);
+
+	if offsets_match {
+		if let Some(nl) = memchr::memrchr(b'\n', consumer.content.as_bytes()) {
+			let raw_prefix = extract_comment_prefix(&consumer.content[nl + 1..]);
+			return Ok(
+				if is_markdown_path(&consumer.file) && !raw_prefix.trim().is_empty() {
+					""
+				} else {
+					raw_prefix
+				},
+			);
+		}
+
+		if is_markdown_path(&consumer.file) {
+			return Ok("");
+		}
+
+		if consumer.block.opening.start.line == consumer.block.opening.end.line
+			&& consumer.block.opening.start.column == 1
+		{
+			return Ok("");
+		}
+	}
+
+	let source = match file_cache.entry(consumer.file.clone()) {
+		std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+		std::collections::hash_map::Entry::Vacant(entry) => {
+			let raw = std::fs::read_to_string(&consumer.file)?;
+			entry.insert(normalize_line_endings(&raw))
+		}
+	};
+	Ok(closing_tag_prefix(consumer, source))
 }
 
 /// The template engine's explanation of a render failure, without the
@@ -739,7 +873,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	}
 
 	let formatter_pipeline = FormatterPipeline::compile(&ctx.formatters);
-	let mut render_cache = RenderCache::new(&ctx.data);
+	let mut render_cache = RenderCache::new(ctx);
 	let mut stale = Vec::new();
 	let mut stale_files = Vec::new();
 	let mut render_errors = Vec::new();
@@ -751,20 +885,21 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 
 	for (file, consumers) in consumers_by_file {
 		trace!(file = %file.display(), consumers = consumers.len(), "checking file");
-		let original = normalize_line_endings(&std::fs::read_to_string(&file)?);
+		let original = normalize_line_endings(&std::fs::read_to_string(file)?);
 		let ordered_consumers = sort_consumers_in_file(consumers);
 		let mut candidate = original.clone();
 		let mut eligible = vec![false; ordered_consumers.len()];
 		let mut raw_expected: Vec<Option<String>> = vec![None; ordered_consumers.len()];
 
 		for (index, consumer) in ordered_consumers.iter().enumerate().rev() {
-			let expected = match expected_content(ctx, &mut render_cache, consumer, &original) {
-				ExpectedContent::Rendered(expected) => expected,
-				ExpectedContent::NoProvider => {
+			let prefix = closing_tag_prefix(consumer, &original);
+			let expected = match render_cache.expected_content(ctx, consumer, prefix) {
+				ExpectedContentCow::Rendered(expected) => expected.into_owned(),
+				ExpectedContentCow::NoProvider => {
 					orphans.push(orphan_consumer(ctx, consumer));
 					continue;
 				}
-				ExpectedContent::RenderFailed(message) => {
+				ExpectedContentCow::RenderFailed(message) => {
 					warn!(
 						file = %consumer.file.display(),
 						block = consumer.block.name,
@@ -786,7 +921,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 		}
 
 		let (candidate, formatter_commands) =
-			apply_formatter_pipeline(&formatter_pipeline, ctx, &file, &candidate)?;
+			apply_formatter_pipeline(&formatter_pipeline, ctx, file, &candidate)?;
 
 		if formatter_commands.is_empty() {
 			for (index, consumer) in ordered_consumers.iter().enumerate() {
@@ -808,7 +943,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 
 		let final_contents = parse_candidate_consumer_contents(
 			ctx,
-			&file,
+			file,
 			&candidate,
 			&ordered_consumers,
 			&formatter_commands,
@@ -831,7 +966,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 
 		if file_stale_count == 0 {
 			stale_files.push(StaleFileEntry {
-				file: file.clone(),
+				file: file.to_path_buf(),
 				current_content: original,
 				expected_content: candidate,
 			});
@@ -886,7 +1021,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 	}
 
 	let formatter_pipeline = FormatterPipeline::compile(&ctx.formatters);
-	let mut render_cache = RenderCache::new(&ctx.data);
+	let mut render_cache = RenderCache::new(ctx);
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
 	let mut updated_count = 0;
 	let mut render_errors = Vec::new();
@@ -906,7 +1041,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 		}
 
 		trace!(file = %file.display(), "processing file for updates");
-		let raw = std::fs::read_to_string(&file)?;
+		let raw = std::fs::read_to_string(file)?;
 		let original = normalize_line_endings(&raw);
 		let ordered_consumers = sort_consumers_in_file(scoped_consumers);
 		let mut candidate = original.clone();
@@ -914,10 +1049,11 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 		let mut raw_expected: Vec<Option<String>> = vec![None; ordered_consumers.len()];
 
 		for (index, consumer) in ordered_consumers.iter().enumerate().rev() {
-			let new_content = match expected_content(ctx, &mut render_cache, consumer, &original) {
-				ExpectedContent::Rendered(new_content) => new_content,
-				ExpectedContent::NoProvider => continue,
-				ExpectedContent::RenderFailed(message) => {
+			let prefix = closing_tag_prefix(consumer, &original);
+			let new_content = match render_cache.expected_content(ctx, consumer, prefix) {
+				ExpectedContentCow::Rendered(new_content) => new_content.into_owned(),
+				ExpectedContentCow::NoProvider => continue,
+				ExpectedContentCow::RenderFailed(message) => {
 					render_errors.push(render_error(consumer, message));
 					continue;
 				}
@@ -933,7 +1069,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 		}
 
 		let (candidate, formatter_commands) =
-			apply_formatter_pipeline(&formatter_pipeline, ctx, &file, &candidate)?;
+			apply_formatter_pipeline(&formatter_pipeline, ctx, file, &candidate)?;
 
 		if candidate == original {
 			continue;
@@ -952,7 +1088,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 		} else {
 			let final_contents = parse_candidate_consumer_contents(
 				ctx,
-				&file,
+				file,
 				&candidate,
 				&ordered_consumers,
 				&formatter_commands,
@@ -966,7 +1102,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 				.count();
 		}
 
-		file_contents.insert(file.clone(), restore_line_endings(&candidate, &raw));
+		file_contents.insert(file.to_path_buf(), restore_line_endings(&candidate, &raw));
 	}
 
 	debug!(
@@ -990,29 +1126,22 @@ fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResu
 	let mut orphans = Vec::new();
 	let warnings = collect_template_warnings(ctx, &UpdateScope::all());
 
-	// Cache file contents so the closing-tag comment prefix can be recovered
-	// from the source when padding is enabled.
+	// Lazily populated only for rare single-line commented source blocks where
+	// the closing-tag prefix precedes the opening tag on the same line.
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
-	let mut render_cache = RenderCache::new(&ctx.data);
+	let mut render_cache = RenderCache::new(ctx);
 
 	for consumer in &ctx.project.consumers {
-		if !file_contents.contains_key(&consumer.file) {
-			file_contents.insert(
-				consumer.file.clone(),
-				normalize_line_endings(&std::fs::read_to_string(&consumer.file)?),
-			);
-		}
+		let prefix = resolve_closing_prefix(consumer, &mut file_contents)?;
 
-		let source = &file_contents[&consumer.file];
-
-		match expected_content(ctx, &mut render_cache, consumer, source) {
-			ExpectedContent::Rendered(expected) => {
+		match render_cache.expected_content(ctx, consumer, prefix) {
+			ExpectedContentCow::Rendered(expected) => {
 				if !content_matches(&consumer.content, &expected, &ctx.comparison) {
-					stale.push(stale_entry(consumer, expected));
+					stale.push(stale_entry(consumer, expected.into_owned()));
 				}
 			}
-			ExpectedContent::NoProvider => orphans.push(orphan_consumer(ctx, consumer)),
-			ExpectedContent::RenderFailed(message) => {
+			ExpectedContentCow::NoProvider => orphans.push(orphan_consumer(ctx, consumer)),
+			ExpectedContentCow::RenderFailed(message) => {
 				render_errors.push(render_error(consumer, message));
 			}
 		}
@@ -1038,51 +1167,79 @@ fn compute_updates_without_formatters(
 	let mut render_errors = Vec::new();
 	let warnings = collect_template_warnings(ctx, scope);
 	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
-	let mut render_cache = RenderCache::new(&ctx.data);
+	let mut render_cache = RenderCache::new(ctx);
+	let mut lazy_file_cache: HashMap<PathBuf, String> = HashMap::new();
 
-	for (file, consumers) in &consumers_by_file {
-		let raw = std::fs::read_to_string(file)?;
-		let original = normalize_line_endings(&raw);
+	for (file, consumers) in consumers_by_file {
+		let mut pending_edits: Vec<(&ConsumerEntry, String)> = Vec::new();
 
-		let mut result = original.clone();
-		let mut had_update = false;
-		let mut sorted_consumers: Vec<&&ConsumerEntry> = consumers.iter().collect();
-		sorted_consumers.sort_by_key(|b| Reverse(b.block.opening.end.offset));
-
-		for consumer in sorted_consumers {
+		for consumer in consumers {
 			if !scope.matches(consumer) {
 				continue;
 			}
 
-			let new_content = match expected_content(ctx, &mut render_cache, consumer, &original) {
-				ExpectedContent::Rendered(new_content) => new_content,
-				ExpectedContent::NoProvider => continue,
-				ExpectedContent::RenderFailed(message) => {
+			let prefix = resolve_closing_prefix(consumer, &mut lazy_file_cache)?;
+
+			let expected = match render_cache.expected_content(ctx, consumer, prefix) {
+				ExpectedContentCow::Rendered(expected) => expected,
+				ExpectedContentCow::NoProvider => continue,
+				ExpectedContentCow::RenderFailed(message) => {
 					render_errors.push(render_error(consumer, message));
 					continue;
 				}
 			};
 
-			if consumer.content != new_content {
-				let start = consumer.block.opening.end.offset;
-				let end = consumer.block.closing.start.offset;
+			if consumer.content != *expected {
+				pending_edits.push((consumer, expected.into_owned()));
+			}
+		}
 
-				if start <= end && end <= result.len() {
-					let mut buf =
-						String::with_capacity(result.len() - (end - start) + new_content.len());
-					buf.push_str(&result[..start]);
-					buf.push_str(&new_content);
-					buf.push_str(&result[end..]);
-					result = buf;
-					had_update = true;
+		// Clean files need zero disk reads and zero allocations.
+		if pending_edits.is_empty() {
+			continue;
+		}
 
-					updated_count += 1;
-				}
+		let raw = std::fs::read_to_string(file)?;
+		let original = normalize_line_endings_cow(&raw);
+		pending_edits.sort_by_key(|(c, _)| c.block.opening.end.offset);
+
+		let delta_est: isize = pending_edits
+			.iter()
+			.map(|(c, new_c)| {
+				new_c.len() as isize
+					- c.block
+						.closing
+						.start
+						.offset
+						.saturating_sub(c.block.opening.end.offset) as isize
+			})
+			.sum();
+		let cap = (original.len() as isize + delta_est).max(0) as usize;
+		let mut out = String::with_capacity(cap);
+		let mut cursor = 0usize;
+		let mut had_update = false;
+
+		for (consumer, new_content) in pending_edits {
+			let start = consumer.block.opening.end.offset;
+			let end = consumer.block.closing.start.offset;
+
+			if start >= cursor && start <= end && end <= original.len() {
+				out.push_str(&original[cursor..start]);
+				out.push_str(&new_content);
+				cursor = end;
+				had_update = true;
+				updated_count += 1;
 			}
 		}
 
 		if had_update {
-			file_contents.insert(file.clone(), restore_line_endings(&result, &raw));
+			out.push_str(&original[cursor..]);
+			let final_content = if memchr::memchr(b'\r', raw.as_bytes()).is_some() {
+				restore_line_endings(&out, &raw)
+			} else {
+				out
+			};
+			file_contents.insert(file.to_path_buf(), final_content);
 		}
 	}
 
@@ -1096,12 +1253,12 @@ fn compute_updates_without_formatters(
 	})
 }
 
-fn group_consumers_by_file(consumers: &[ConsumerEntry]) -> HashMap<PathBuf, Vec<&ConsumerEntry>> {
-	let mut grouped: HashMap<PathBuf, Vec<&ConsumerEntry>> = HashMap::new();
+fn group_consumers_by_file(consumers: &[ConsumerEntry]) -> HashMap<&Path, Vec<&ConsumerEntry>> {
+	let mut grouped: HashMap<&Path, Vec<&ConsumerEntry>> = HashMap::new();
 
 	for consumer in consumers {
 		grouped
-			.entry(consumer.file.clone())
+			.entry(consumer.file.as_path())
 			.or_default()
 			.push(consumer);
 	}
@@ -1151,8 +1308,12 @@ fn unnormalized_providers(ctx: &ProjectContext) -> Vec<(&ProviderEntry, String)>
 		.providers
 		.values()
 		.filter_map(|provider| {
-			let normalized = crate::format::normalize(&provider.content, ctx.format);
-			(normalized != provider.content).then_some((provider, normalized))
+			match crate::format::normalize_cow(&provider.content, ctx.format) {
+				Cow::Owned(normalized) if normalized != provider.content => {
+					Some((provider, normalized))
+				}
+				Cow::Borrowed(_) | Cow::Owned(_) => None,
+			}
 		})
 		.collect()
 }
@@ -1491,7 +1652,8 @@ fn parse_candidate_consumer_contents(
 /// [`UpdateScope::all`] so they keep reporting on the whole project.
 fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<TemplateWarning> {
 	let mut warnings = Vec::new();
-	let mut checked_providers: HashSet<String> = HashSet::new();
+	let mut checked_providers: HashSet<&str> = HashSet::new();
+	let mut env: Option<minijinja::Environment<'static>> = None;
 
 	// Only check providers that are actually referenced by consumers.
 	for consumer in &ctx.project.consumers {
@@ -1499,42 +1661,41 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 			continue;
 		}
 
-		let name = &consumer.block.name;
+		let name = consumer.block.name.as_str();
 
-		if checked_providers.contains(name) {
+		if !checked_providers.insert(name) {
 			continue;
 		}
-
-		checked_providers.insert(name.clone());
 
 		let Some(provider) = ctx.project.providers.get(name) else {
 			continue;
 		};
 
-		// Provider params are known variables — add them to the data context
-		// so they don't trigger false undefined-variable warnings.
-		let data_with_params = if provider.block.arguments.is_empty() {
-			std::borrow::Cow::Borrowed(&ctx.data)
+		if !has_template_syntax(&provider.content) {
+			continue;
+		}
+
+		let undeclared = undeclared_variables_with_env(&mut env, &provider.content);
+		if undeclared.is_empty() {
+			continue;
+		}
+
+		let template_rendered = !ctx.data.is_empty() || !provider.block.arguments.is_empty();
+		let undefined: Vec<String> = if template_rendered {
+			undeclared
+				.into_iter()
+				.filter(|var| {
+					let root_var = var.split('.').next().unwrap_or(var);
+					!ctx.data.contains_key(root_var)
+						&& !provider
+							.block
+							.arguments
+							.iter()
+							.any(|param| param == root_var)
+				})
+				.collect()
 		} else {
-			let mut data = ctx.data.clone();
-
-			for param in &provider.block.arguments {
-				data.entry(param.clone())
-					.or_insert(serde_json::Value::String(String::new()));
-			}
-
-			std::borrow::Cow::Owned(data)
-		};
-
-		// Without data the provider is copied verbatim. Namespaced
-		// variables (`pkg.version`) are almost certainly meant to render —
-		// typically a sub-project reusing shared providers without its own
-		// `[data]` — so point them out instead of copying them silently.
-		let template_rendered = !data_with_params.is_empty();
-		let undefined = if template_rendered {
-			find_undefined_variables(&provider.content, &data_with_params)
-		} else {
-			undeclared_variables(&provider.content)
+			undeclared
 				.into_iter()
 				.filter(|variable| variable.contains('.'))
 				.collect()
@@ -1543,7 +1704,7 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 		if !undefined.is_empty() {
 			warnings.push(TemplateWarning {
 				provider_file: provider.file.clone(),
-				block_name: name.clone(),
+				block_name: name.to_string(),
 				undefined_variables: undefined,
 				template_rendered,
 			});
@@ -1553,26 +1714,80 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 	warnings
 }
 
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Write the updated contents back to disk.
 #[instrument(skip(updates), fields(file_count = updates.updated_files.len()))]
 pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
-	for (path, content) in &updates.updated_files {
-		trace!(path = %path.display(), "writing updated file");
-		write_file_atomically(path, content)?;
+	let file_count = updates.updated_files.len();
+	let worker_count = if file_count < 8 {
+		1
+	} else {
+		std::thread::available_parallelism()
+			.map_or(1, std::num::NonZeroUsize::get)
+			.min(file_count)
+	};
+
+	if worker_count <= 1 {
+		for (path, content) in &updates.updated_files {
+			trace!(path = %path.display(), "writing updated file");
+			write_file_atomically(path, content)?;
+		}
+		return Ok(());
 	}
 
-	Ok(())
+	let entries: Vec<(&Path, &str)> = updates
+		.updated_files
+		.iter()
+		.map(|(path, content)| (path.as_path(), content.as_str()))
+		.collect();
+	let chunk_size = entries.len().div_ceil(worker_count);
+
+	std::thread::scope(|scope| {
+		let handles: Vec<_> = entries
+			.chunks(chunk_size)
+			.map(|chunk| {
+				scope.spawn(move || -> MdtResult<()> {
+					for &(path, content) in chunk {
+						trace!(path = %path.display(), "writing updated file");
+						write_file_atomically(path, content)?;
+					}
+					Ok(())
+				})
+			})
+			.collect();
+
+		let mut first_err: Option<MdtError> = None;
+		for handle in handles {
+			match handle
+				.join()
+				.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+			{
+				Ok(()) => {}
+				Err(err) => {
+					if first_err.is_none() {
+						first_err = Some(err);
+					}
+				}
+			}
+		}
+
+		match first_err {
+			Some(err) => Err(err),
+			None => Ok(()),
+		}
+	})
 }
 
 /// Replace `path` with `content` without ever leaving a truncated file.
 ///
 /// The content goes to a hidden sibling temporary file (named with the process
-/// id so concurrent mdt runs cannot collide) which then atomically replaces
-/// the original via rename. An interrupted update — a crash, a signal, a full
-/// disk mid-write — leaves the original file untouched instead of a
-/// half-written one; the rename itself is atomic on every supported platform.
-/// A writer whose destination is a symlink writes through to the resolved
-/// file, matching `fs::write` semantics.
+/// id and sequence number so concurrent runs and parallel writes cannot
+/// collide) which then atomically replaces the original via rename. An
+/// interrupted update — a crash, a signal, a full disk mid-write — leaves the
+/// original file untouched instead of a half-written one; the rename itself is
+/// atomic on every supported platform. A writer whose destination is a symlink
+/// writes through to the resolved file, matching `fs::write` semantics.
 fn write_file_atomically(path: &Path, content: &str) -> MdtResult<()> {
 	// One `lstat` decides the destination and preserves permissions: a
 	// symlink writes through to the resolved file (matching `fs::write`), a
@@ -1592,7 +1807,11 @@ fn write_file_atomically(path: &Path, content: &str) -> MdtResult<()> {
 		.file_name()
 		.unwrap_or_default()
 		.to_string_lossy();
-	let temporary = destination.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+	let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+	let temporary = destination.with_file_name(format!(
+		".{file_name}.{}.{seq}.tmp",
+		std::process::id()
+	));
 
 	// Created with the original's permission bits where the platform
 	// supports it, so an executable or read-only file keeps its mode without
@@ -1638,6 +1857,35 @@ pub fn apply_transformers(content: &str, transformers: &[Transformer]) -> String
 	apply_transformers_with_data(content, transformers, None)
 }
 
+/// Apply a sequence of transformers without cloning when the list is empty.
+fn apply_transformers_cow<'a>(
+	content: &'a str,
+	transformers: &[Transformer],
+	data: Option<&HashMap<String, serde_json::Value>>,
+) -> Cow<'a, str> {
+	if transformers.is_empty() {
+		return Cow::Borrowed(content);
+	}
+
+	let mut current = Cow::Borrowed(content);
+
+	for transformer in transformers {
+		trace!(transformer = ?transformer.r#type, "applying transformer");
+		current = match current {
+			Cow::Borrowed(s) => apply_transformer_cow(s, transformer, data),
+			Cow::Owned(s) => {
+				match apply_transformer_cow(&s, transformer, data) {
+					Cow::Borrowed(sub) if sub.len() == s.len() => Cow::Owned(s),
+					Cow::Borrowed(sub) => Cow::Owned(sub.to_string()),
+					Cow::Owned(next) => Cow::Owned(next),
+				}
+			}
+		};
+	}
+
+	current
+}
+
 /// Apply a sequence of transformers to content with an optional data context.
 /// The data context is used by data-dependent transformers like `if`.
 #[allow(clippy::implicit_hasher)]
@@ -1647,120 +1895,167 @@ pub fn apply_transformers_with_data(
 	transformers: &[Transformer],
 	data: Option<&HashMap<String, serde_json::Value>>,
 ) -> String {
-	let mut result = content.to_string();
-
-	for transformer in transformers {
-		trace!(transformer = ?transformer.r#type, "applying transformer");
-		result = apply_transformer(&result, transformer, data);
-	}
-
-	result
+	apply_transformers_cow(content, transformers, data).into_owned()
 }
 
-fn apply_transformer(
-	content: &str,
+fn apply_transformer_cow<'a>(
+	content: &'a str,
 	transformer: &Transformer,
 	data: Option<&HashMap<String, serde_json::Value>>,
-) -> String {
+) -> Cow<'a, str> {
 	match transformer.r#type {
-		TransformerType::Trim => content.trim().to_string(),
-		TransformerType::TrimStart => content.trim_start().to_string(),
-		TransformerType::TrimEnd => content.trim_end().to_string(),
+		TransformerType::Trim => Cow::Borrowed(content.trim()),
+		TransformerType::TrimStart => Cow::Borrowed(content.trim_start()),
+		TransformerType::TrimEnd => Cow::Borrowed(content.trim_end()),
 		TransformerType::Indent => {
 			let indent_str = get_string_arg(&transformer.args, 0).unwrap_or_default();
 			let include_empty = get_bool_arg(&transformer.args, 1).unwrap_or(false);
-			content
-				.lines()
-				.map(|line| {
-					if line.is_empty() && !include_empty {
-						String::new()
-					} else {
-						format!("{indent_str}{line}")
-					}
-				})
-				.collect::<Vec<_>>()
-				.join("\n")
+			let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
+			let mut out = String::with_capacity(content.len() + line_est * indent_str.len());
+			for (i, line) in content.lines().enumerate() {
+				if i > 0 {
+					out.push('\n');
+				}
+				if !line.is_empty() || include_empty {
+					out.push_str(&indent_str);
+					out.push_str(line);
+				}
+			}
+			Cow::Owned(out)
 		}
 		TransformerType::Prefix => {
 			let prefix = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			format!("{prefix}{content}")
+			if prefix.is_empty() {
+				return Cow::Borrowed(content);
+			}
+			let mut out = String::with_capacity(prefix.len() + content.len());
+			out.push_str(&prefix);
+			out.push_str(content);
+			Cow::Owned(out)
 		}
 		TransformerType::Wrap => {
 			let wrapper = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			format!("{wrapper}{content}{wrapper}")
+			if wrapper.is_empty() {
+				return Cow::Borrowed(content);
+			}
+			let mut out = String::with_capacity(wrapper.len() * 2 + content.len());
+			out.push_str(&wrapper);
+			out.push_str(content);
+			out.push_str(&wrapper);
+			Cow::Owned(out)
 		}
 		TransformerType::CodeBlock => {
 			let lang = get_string_arg(&transformer.args, 0).unwrap_or_default();
 			// A fence closes at the first backtick run at least as long as the
 			// opener, so the fence must outrun any run inside the content.
-			let fence = "`".repeat(longest_backtick_run(content).max(2) + 1);
-			format!("{fence}{lang}\n{content}\n{fence}")
+			let fence_len = longest_backtick_run(content).max(2) + 1;
+			let mut out = String::with_capacity(fence_len * 2 + lang.len() + content.len() + 2);
+			for _ in 0..fence_len {
+				out.push('`');
+			}
+			out.push_str(&lang);
+			out.push('\n');
+			out.push_str(content);
+			out.push('\n');
+			for _ in 0..fence_len {
+				out.push('`');
+			}
+			Cow::Owned(out)
 		}
 		TransformerType::Code => {
 			// CommonMark code spans close at the first backtick run of the same
 			// length, and strip one space of padding when both ends have one.
-			let delimiter = "`".repeat(shortest_absent_backtick_run(content));
-			if content.starts_with('`') || content.ends_with('`') {
-				format!("{delimiter} {content} {delimiter}")
-			} else {
-				format!("{delimiter}{content}{delimiter}")
+			let delim_len = shortest_absent_backtick_run(content);
+			let pad_space = content.starts_with('`') || content.ends_with('`');
+			let mut out =
+				String::with_capacity(delim_len * 2 + content.len() + usize::from(pad_space) * 2);
+			for _ in 0..delim_len {
+				out.push('`');
 			}
+			if pad_space {
+				out.push(' ');
+			}
+			out.push_str(content);
+			if pad_space {
+				out.push(' ');
+			}
+			for _ in 0..delim_len {
+				out.push('`');
+			}
+			Cow::Owned(out)
 		}
 		TransformerType::Replace => {
 			let search = get_string_arg(&transformer.args, 0).unwrap_or_default();
 			if search.is_empty() {
 				// `str::replace` with an empty pattern inserts the replacement
 				// between every character, which is never what a template means.
-				return content.to_string();
+				return Cow::Borrowed(content);
 			}
 
 			let replacement = get_string_arg(&transformer.args, 1).unwrap_or_default();
-			content.replace(&search, &replacement)
+			if !content.contains(search.as_ref()) {
+				return Cow::Borrowed(content);
+			}
+			Cow::Owned(content.replace(search.as_ref(), replacement.as_ref()))
 		}
 		TransformerType::Suffix => {
 			let suffix = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			format!("{content}{suffix}")
+			if suffix.is_empty() {
+				return Cow::Borrowed(content);
+			}
+			let mut out = String::with_capacity(content.len() + suffix.len());
+			out.push_str(content);
+			out.push_str(&suffix);
+			Cow::Owned(out)
 		}
 		TransformerType::LinePrefix => {
 			let prefix = get_string_arg(&transformer.args, 0).unwrap_or_default();
 			let include_empty = get_bool_arg(&transformer.args, 1).unwrap_or(false);
-			content
-				.lines()
-				.map(|line| {
-					if line.is_empty() && !include_empty {
-						String::new()
-					} else if line.is_empty() {
-						prefix.trim_end().to_string()
-					} else {
-						format!("{prefix}{line}")
+			let trimmed_prefix = prefix.trim_end();
+			let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
+			let mut out = String::with_capacity(content.len() + line_est * prefix.len());
+			for (i, line) in content.lines().enumerate() {
+				if i > 0 {
+					out.push('\n');
+				}
+				if line.is_empty() {
+					if include_empty {
+						out.push_str(trimmed_prefix);
 					}
-				})
-				.collect::<Vec<_>>()
-				.join("\n")
+				} else {
+					out.push_str(&prefix);
+					out.push_str(line);
+				}
+			}
+			Cow::Owned(out)
 		}
 		TransformerType::LineSuffix => {
 			let suffix = get_string_arg(&transformer.args, 0).unwrap_or_default();
 			let include_empty = get_bool_arg(&transformer.args, 1).unwrap_or(false);
-			content
-				.lines()
-				.map(|line| {
-					if line.is_empty() && !include_empty {
-						String::new()
-					} else if line.is_empty() {
-						suffix.trim_start().to_string()
-					} else {
-						format!("{line}{suffix}")
+			let trimmed_suffix = suffix.trim_start();
+			let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
+			let mut out = String::with_capacity(content.len() + line_est * suffix.len());
+			for (i, line) in content.lines().enumerate() {
+				if i > 0 {
+					out.push('\n');
+				}
+				if line.is_empty() {
+					if include_empty {
+						out.push_str(trimmed_suffix);
 					}
-				})
-				.collect::<Vec<_>>()
-				.join("\n")
+				} else {
+					out.push_str(line);
+					out.push_str(&suffix);
+				}
+			}
+			Cow::Owned(out)
 		}
 		TransformerType::If => {
 			let path = get_string_arg(&transformer.args, 0).unwrap_or_default();
 			if is_data_path_truthy(data, &path) {
-				content.to_string()
+				Cow::Borrowed(content)
 			} else {
-				String::new()
+				Cow::Borrowed("")
 			}
 		}
 	}
@@ -1775,18 +2070,35 @@ fn backtick_runs(content: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 fn longest_backtick_run(content: &str) -> usize {
+	if memchr::memchr(b'`', content.as_bytes()).is_none() {
+		return 0;
+	}
 	backtick_runs(content).max().unwrap_or(0)
 }
 
 /// The shortest backtick delimiter that does not appear as a run in
 /// `content`, so a code span wrapping it cannot close early.
 fn shortest_absent_backtick_run(content: &str) -> usize {
-	let runs: HashSet<usize> = backtick_runs(content).collect();
-	// At most `runs.len()` lengths are taken, so one of the first
-	// `runs.len() + 1` is free.
-	(1..=runs.len() + 1)
-		.find(|length| !runs.contains(length))
-		.unwrap_or(1)
+	if memchr::memchr(b'`', content.as_bytes()).is_none() {
+		return 1;
+	}
+
+	let mut mask = 0u64;
+	let mut overflow: Option<HashSet<usize>> = None;
+	for len in backtick_runs(content) {
+		if len <= 64 {
+			mask |= 1u64 << (len - 1);
+		} else {
+			overflow.get_or_insert_with(HashSet::new).insert(len);
+		}
+	}
+	if mask != u64::MAX {
+		return (mask.trailing_ones() as usize) + 1;
+	}
+	let extra = overflow.unwrap_or_default();
+	(65..=65 + extra.len())
+		.find(|length| !extra.contains(length))
+		.unwrap_or(65)
 }
 
 /// Look up a dot-separated path in the data context and return whether the
@@ -1990,12 +2302,12 @@ pub(crate) fn pad_content_with_config(
 	result
 }
 
-fn get_string_arg(args: &[Argument], index: usize) -> Option<String> {
+fn get_string_arg(args: &[Argument], index: usize) -> Option<Cow<'_, str>> {
 	args.get(index).map(|arg| {
 		match arg {
-			Argument::String(s) => s.clone(),
-			Argument::Number(n) => n.to_string(),
-			Argument::Boolean(b) => b.to_string(),
+			Argument::String(s) => Cow::Borrowed(s.as_str()),
+			Argument::Number(n) => Cow::Owned(n.to_string()),
+			Argument::Boolean(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
 		}
 	})
 }
