@@ -209,12 +209,24 @@ if [[ -n "$markdown" ]]; then
 	{
 		echo "## mdt Benchmark Comparison"
 		echo
+		jq -r '
+			if .missing_count > 0 then
+				"⚠️ **Invalid comparison** — \(.missing_count) missing scenario(s)"
+			elif .regression_count > 0 then
+				"🔴 **Regressions detected** — \(.regression_count) regression(s) (latency: \(.scenario_regression_count), size: \(.size_regression_count)), \(.improvement_count) improvement(s)"
+			elif .improvement_count > 0 then
+				"🟢 **Improvements detected** — \(.improvement_count) improvement(s), 0 regressions"
+			else
+				"✅ **No regressions** — 0 regressions, 0 improvements"
+			end
+		' "$output"
+		echo
 		echo "- Baseline: \`$(jq -r '.baseline.label' "$output")\`"
 		echo "- Candidate: \`$(jq -r '.candidate.label' "$output")\`"
 		echo "- Latency thresholds: > ${relative_threshold_pct}% and > ${absolute_threshold_ms}ms"
 		echo "- Size thresholds: > ${size_relative_threshold_pct}% and > ${size_absolute_threshold_bytes} bytes"
 		echo
-		echo "### Latency"
+		echo "### ⚡ Latency"
 		echo
 		echo "| Scenario | Baseline (ms) | Candidate (ms) | Delta (ms) | Delta (%) | Status |"
 		echo "| --- | ---: | ---: | ---: | ---: | --- |"
@@ -223,12 +235,24 @@ if [[ -n "$markdown" ]]; then
 				if . == null then "-"
 				else (((. * 1000) | round) / 1000 | tostring)
 				end;
+			def fmt_signed:
+				if . == null then "-"
+				else
+					((((. * 1000) | round) / 1000) as $v
+					| if $v > 0 then ("+" + ($v | tostring)) else ($v | tostring) end)
+				end;
+			def status_badge:
+				if . == "improvement" then "🟢 improvement"
+				elif . == "regression" then "🔴 regression"
+				elif . == "missing" then "⚠️ missing"
+				else "⚪ neutral"
+				end;
 			.scenarios[]
-			| "| `\(.name)` | \((.baseline_ms | fmt)) | \((.candidate_ms | fmt)) | \((.delta_ms | fmt)) | \((.delta_pct | fmt)) | \(.status) |"
+			| "| `\(.name)` | \((.baseline_ms | fmt)) | \((.candidate_ms | fmt)) | \((.delta_ms | fmt_signed)) | \((.delta_pct | fmt_signed))% | \((.status | status_badge)) |"
 		' "$output"
 		if (($(jq '.metrics | length' "$output") > 0)); then
 			echo
-			echo "### Binary & Cache Footprint"
+			echo "### 📦 Binary & Cache Footprint"
 			echo
 			echo "| Metric | Baseline | Candidate | Delta | Delta (%) | Status |"
 			echo "| --- | ---: | ---: | ---: | ---: | --- |"
@@ -247,16 +271,22 @@ if [[ -n "$markdown" ]]; then
 					end;
 				def fmt_pct:
 					if . == null then "-"
-					else (((. * 100) | round) / 100 | tostring)
+					else
+						((((. * 100) | round) / 100) as $v
+						| if $v > 0 then ("+" + ($v | tostring)) else ($v | tostring) end)
+					end;
+				def status_badge:
+					if . == "improvement" then "🟢 improvement"
+					elif . == "regression" then "🔴 regression"
+					elif . == "missing" then "⚠️ missing"
+					else "⚪ neutral"
 					end;
 				.metrics[]
-				| "| `\(.name)` | \((.baseline_bytes | fmt_bytes)) | \((.candidate_bytes | fmt_bytes)) | \((.delta_bytes | fmt_delta_bytes)) | \((.delta_pct | fmt_pct))% | \(.status) |"
+				| "| `\(.name)` | \((.baseline_bytes | fmt_bytes)) | \((.candidate_bytes | fmt_bytes)) | \((.delta_bytes | fmt_delta_bytes)) | \((.delta_pct | fmt_pct))% | \((.status | status_badge)) |"
 			' "$output"
 		fi
 		echo
-		echo "Regressions: $(jq '.regression_count' "$output") (latency: $(jq '.scenario_regression_count' "$output"), size: $(jq '.size_regression_count' "$output"))"
-		echo "Improvements: $(jq '.improvement_count' "$output")"
-		echo "Missing scenarios: $(jq '.missing_count' "$output")"
+		echo "🔴 Regressions: $(jq '.regression_count' "$output") (latency: $(jq '.scenario_regression_count' "$output"), size: $(jq '.size_regression_count' "$output")) | 🟢 Improvements: $(jq '.improvement_count' "$output") | ⚠️ Missing: $(jq '.missing_count' "$output")"
 	} >"$markdown"
 fi
 
