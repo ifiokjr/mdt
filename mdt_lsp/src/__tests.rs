@@ -5936,16 +5936,14 @@ fn language_server_did_open_tracks_document_state() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	let content = "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string();
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: content.clone(),
-			},
-		});
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: content.clone(),
+		},
+	});
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -5962,26 +5960,24 @@ fn language_server_did_change_uses_last_change_for_untracked_documents() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_change(DidChangeTextDocumentParams {
-			text_document: VersionedTextDocumentIdentifier {
-				uri: uri.clone(),
-				version: 2,
+	service.inner().did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: vec![
+			TextDocumentContentChangeEvent {
+				range: None,
+				range_length: None,
+				text: "ignored".to_string(),
 			},
-			content_changes: vec![
-				TextDocumentContentChangeEvent {
-					range: None,
-					range_length: None,
-					text: "ignored".to_string(),
-				},
-				TextDocumentContentChangeEvent {
-					range: None,
-					range_length: None,
-					text: "<!-- {=greeting} -->\n\nupdated\n\n<!-- {/greeting} -->\n".to_string(),
-				},
-			],
-		});
+			TextDocumentContentChangeEvent {
+				range: None,
+				range_length: None,
+				text: "<!-- {=greeting} -->\n\nupdated\n\n<!-- {/greeting} -->\n".to_string(),
+			},
+		],
+	});
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -5997,29 +5993,19 @@ fn language_server_did_close_removes_document_state() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-			},
-		});
-	service
-		.inner()
-		.did_close(DidCloseTextDocumentParams {
-			text_document: TextDocumentIdentifier { uri: uri.clone() },
-		});
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+		},
+	});
+	service.inner().did_close(DidCloseTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+	});
 
-	assert!(
-		!service
-			.inner()
-			.read_state()
-			.documents
-			.contains_key(&uri)
-	);
+	assert!(!service.inner().read_state().documents.contains_key(&uri));
 }
 
 #[test]
@@ -6367,38 +6353,34 @@ fn language_server_did_change_applies_incremental_edits() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-			},
-		});
-	service
-		.inner()
-		.did_change(DidChangeTextDocumentParams {
-			text_document: VersionedTextDocumentIdentifier {
-				uri: uri.clone(),
-				version: 2,
-			},
-			content_changes: vec![TextDocumentContentChangeEvent {
-				range: Some(Range {
-					start: Position {
-						line: 2,
-						character: 0,
-					},
-					end: Position {
-						line: 2,
-						character: 5,
-					},
-				}),
-				range_length: None,
-				text: "updated".to_string(),
-			}],
-		});
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+		},
+	});
+	service.inner().did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: vec![TextDocumentContentChangeEvent {
+			range: Some(Range {
+				start: Position {
+					line: 2,
+					character: 0,
+				},
+				end: Position {
+					line: 2,
+					character: 5,
+				},
+			}),
+			range_length: None,
+			text: "updated".to_string(),
+		}],
+	});
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -6415,29 +6397,25 @@ fn language_server_did_change_full_replaces_tracked_document() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-			},
-		});
-	service
-		.inner()
-		.did_change(DidChangeTextDocumentParams {
-			text_document: VersionedTextDocumentIdentifier {
-				uri: uri.clone(),
-				version: 2,
-			},
-			content_changes: vec![TextDocumentContentChangeEvent {
-				range: None,
-				range_length: None,
-				text: "<!-- {=greeting} -->\n\nreplacement\n\n<!-- {/greeting} -->\n".to_string(),
-			}],
-		});
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+		},
+	});
+	service.inner().did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: vec![TextDocumentContentChangeEvent {
+			range: None,
+			range_length: None,
+			text: "<!-- {=greeting} -->\n\nreplacement\n\n<!-- {/greeting} -->\n".to_string(),
+		}],
+	});
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -6454,22 +6432,18 @@ fn language_server_did_save_updates_template_provider_state() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	let content = "<!-- {@greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string();
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: content,
-			},
-		});
-	service
-		.inner()
-		.did_save(DidSaveTextDocumentParams {
-			text_document: TextDocumentIdentifier { uri: uri.clone() },
-			text: None,
-		});
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: content,
+		},
+	});
+	service.inner().did_save(DidSaveTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+		text: None,
+	});
 
 	let state = service.inner().read_state();
 	assert!(state.ctx.project.providers.contains_key("greeting"));
@@ -6493,12 +6467,10 @@ fn language_server_did_save_rescans_when_config_changes() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	service.inner().write_state().root = Some(tmp.path().to_path_buf());
 
-	service
-		.inner()
-		.did_save(DidSaveTextDocumentParams {
-			text_document: TextDocumentIdentifier { uri: config_uri },
-			text: None,
-		});
+	service.inner().did_save(DidSaveTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: config_uri },
+		text: None,
+	});
 
 	let state = service.inner().read_state();
 	assert!(state.ctx.project.providers.contains_key("greeting"));
@@ -6552,13 +6524,7 @@ fn language_server_request_wrappers_delegate_to_core_handlers() {
 			},
 		)]),
 		ctx: project_context(
-			service
-				.inner()
-				.read_state()
-				.ctx
-				.project
-				.providers
-				.clone(),
+			service.inner().read_state().ctx.project.providers.clone(),
 			Vec::new(),
 			HashMap::new(),
 		),
@@ -6967,6 +6933,7 @@ fn serve_io_handles_content_length_lsp_session() {
 				.extend_from_slice(buf);
 			Ok(buf.len())
 		}
+
 		fn flush(&mut self) -> std::io::Result<()> {
 			Ok(())
 		}
@@ -7060,22 +7027,24 @@ fn serve_io_handles_content_length_lsp_session() {
 		let mut body = vec![0u8; len];
 		std::io::Read::read_exact(&mut cursor, &mut body)
 			.unwrap_or_else(|e| panic!("read body: {e}"));
-		frames.push(
-			serde_json::from_slice(&body).unwrap_or_else(|e| panic!("parse response: {e}")),
-		);
+		frames
+			.push(serde_json::from_slice(&body).unwrap_or_else(|e| panic!("parse response: {e}")));
 	}
 
 	assert!(
-		frames.iter().any(|f| f.get("id") == Some(&serde_json::json!(1))
-			&& f["result"]["serverInfo"]["name"] == "mdt-lsp"),
+		frames.iter().any(|f| {
+			f.get("id") == Some(&serde_json::json!(1))
+				&& f["result"]["serverInfo"]["name"] == "mdt-lsp"
+		}),
 		"missing initialize response: {frames:?}"
 	);
 	assert!(
-		frames.iter().any(|f| f.get("method")
-			== Some(&serde_json::json!("textDocument/publishDiagnostics"))
-			&& f["params"]["diagnostics"][0]["message"]
-				.as_str()
-				.is_some_and(|m| m.contains("out of date"))),
+		frames.iter().any(|f| {
+			f.get("method") == Some(&serde_json::json!("textDocument/publishDiagnostics"))
+				&& f["params"]["diagnostics"][0]["message"]
+					.as_str()
+					.is_some_and(|m| m.contains("out of date"))
+		}),
 		"missing stale diagnostic notification: {frames:?}"
 	);
 	assert!(

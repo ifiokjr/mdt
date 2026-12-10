@@ -679,6 +679,7 @@ impl<'a> RenderCache<'a> {
 			BlockType::Provider => ExpectedContentCow::NoProvider,
 		}
 	}
+
 	/// Compute expected content for a temporary `ConsumerEntry` (whose lifetime
 	/// may be shorter than `'a`), reusing `env`, `base_ctx`, and
 	/// `normalized_providers` across calls.
@@ -822,7 +823,8 @@ impl<'a> ConsumerEvaluator<'a> {
 	/// templates and cached renders across calls.
 	pub fn expected_content(&mut self, consumer: &ConsumerEntry, source: &str) -> ExpectedContent {
 		let prefix = closing_tag_prefix(consumer, source);
-		self.cache.expected_content_owned(self.ctx, consumer, prefix)
+		self.cache
+			.expected_content_owned(self.ctx, consumer, prefix)
 	}
 }
 

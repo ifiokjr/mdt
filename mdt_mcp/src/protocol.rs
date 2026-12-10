@@ -142,9 +142,9 @@ impl ToolRouter {
 				description: "Check that every consumer block matches its provider, exactly like \
 				              `mdt check`. Read-only. Returns JSON with `ok` (false on stale \
 				              consumers, formatter-only stale files, render errors, orphan \
-				              consumers, or validation errors), `summary`, `stale`, `stale_files`, \
-				              `render_errors`, `orphans` (with suggested provider names), \
-				              `diagnostics` (parser and validation errors and warnings), \
+				              consumers, or validation errors), `summary`, `stale`, \
+				              `stale_files`, `render_errors`, `orphans` (with suggested provider \
+				              names), `diagnostics` (parser and validation errors and warnings), \
 				              `warnings` (undefined template variables), and \
 				              `missing_provider_names`.",
 				input_schema: schema_with_validation(&[]),
@@ -166,12 +166,12 @@ impl ToolRouter {
 			Tool {
 				name: "mdt_info",
 				description: "Inspect a project the same way `mdt info` does. Read-only. Returns \
-				              JSON with `ok`, `summary`, and the report sections at the top level: \
-				              `project` (root and resolved config), `blocks` (provider, consumer, \
-				              orphan, and unused counts), `data` (namespaces and their sources), \
-				              `templates` (configured dirs, canonical hints, discovered files), \
-				              `diagnostics` (totals and missing provider names), and `cache` \
-				              (artifact state, schema compatibility, and reuse telemetry).",
+				              JSON with `ok`, `summary`, and the report sections at the top \
+				              level: `project` (root and resolved config), `blocks` (provider, \
+				              consumer, orphan, and unused counts), `data` (namespaces and their \
+				              sources), `templates` (configured dirs, canonical hints, discovered \
+				              files), `diagnostics` (totals and missing provider names), and \
+				              `cache` (artifact state, schema compatibility, and reuse telemetry).",
 				input_schema: json!({
 					"type": "object",
 					"properties": {
@@ -185,14 +185,14 @@ impl ToolRouter {
 				description: "Write the latest provider content into every stale consumer block, \
 				              exactly like `mdt update`. With `dry_run: true`, reports what would \
 				              change without writing. With `block_names`, syncs only consumers of \
-				              those blocks (the scan stays project-wide; validation still gates on \
-				              every error). Refuses to write when validation errors exist \
+				              those blocks (the scan stays project-wide; validation still gates \
+				              on every error). Refuses to write when validation errors exist \
 				              (isError, code `mdt::validation`, with `diagnostics`); an unknown \
-				              block name is isError with code `mdt::block_not_found` and suggested \
-				              provider names. Returns JSON with `ok` (false when a consumer failed \
-				              to render), `summary`, `dry_run`, `block_names`, `updated_count`, \
-				              `updated_files`, `render_errors` (consumers left unchanged), \
-				              `diagnostics`, `warnings`, and `missing_provider_names`.",
+				              block name is isError with code `mdt::block_not_found` and \
+				              suggested provider names. Returns JSON with `ok` (false when a \
+				              consumer failed to render), `summary`, `dry_run`, `block_names`, \
+				              `updated_count`, `updated_files`, `render_errors` (consumers left \
+				              unchanged), `diagnostics`, `warnings`, and `missing_provider_names`.",
 				input_schema: schema_with_validation(&[
 					(
 						"dry_run",
@@ -240,8 +240,8 @@ impl ToolRouter {
 				name: "mdt_find_reuse",
 				description: "Find existing providers to reuse before creating a new one. \
 				              Read-only. With `block_name`, ranks providers by name: exact, then \
-				              equal up to case and `-`/`_` separators, then prefix, substring, and \
-				              close spellings; unrelated providers are left out. With \
+				              equal up to case and `-`/`_` separators, then prefix, substring, \
+				              and close spellings; unrelated providers are left out. With \
 				              `content_query`, also matches providers whose body contains the \
 				              text. Without either, lists providers by consumer count. Each \
 				              candidate carries `match`, `consumer_count`, and the markdown and \
@@ -294,8 +294,8 @@ impl ToolRouter {
 			},
 			Tool {
 				name: "mdt_init",
-				description: "Initialize mdt exactly like `mdt init`, adding only what is missing: \
-				              an annotated `mdt.toml`, a sample `greeting` provider in \
+				description: "Initialize mdt exactly like `mdt init`, adding only what is \
+				              missing: an annotated `mdt.toml`, a sample `greeting` provider in \
 				              `.templates/template.t.md` (unless providers exist), a synced \
 				              `readme.md` when the project has no README, and `.mdt/` in \
 				              `.gitignore` for git repositories. Never overwrites files. Returns \
@@ -475,16 +475,20 @@ fn handle_message(server: &MdtMcpServer, message: &Value) -> Option<Value> {
 			))
 		}
 		"ping" => Some(json_rpc_ok(req_id, json!({}))),
-		"tools/list" => Some(json_rpc_ok(
-			req_id,
-			json!({ "tools": server.tool_router.list_all() }),
-		)),
+		"tools/list" => {
+			Some(json_rpc_ok(
+				req_id,
+				json!({ "tools": server.tool_router.list_all() }),
+			))
+		}
 		"tools/call" => Some(dispatch_tool_call(server, req_id, params)),
-		other => Some(json_rpc_error(
-			req_id,
-			-32601,
-			format!("method not found: `{other}`"),
-		)),
+		other => {
+			Some(json_rpc_error(
+				req_id,
+				-32601,
+				format!("method not found: `{other}`"),
+			))
+		}
 	}
 }
 
@@ -510,9 +514,7 @@ fn dispatch_tool_call(server: &MdtMcpServer, req_id: Value, params: Option<&Valu
 		"mdt_find_reuse" => {
 			parse_args::<ReuseParam>(args).map(|p| server.find_reuse(Parameters(p)))
 		}
-		"mdt_get_block" => {
-			parse_args::<BlockParam>(args).map(|p| server.get_block(Parameters(p)))
-		}
+		"mdt_get_block" => parse_args::<BlockParam>(args).map(|p| server.get_block(Parameters(p))),
 		"mdt_preview" => parse_args::<BlockParam>(args).map(|p| server.preview(Parameters(p))),
 		"mdt_init" => parse_args::<InitParam>(args).map(|p| server.init(Parameters(p))),
 		other => {
@@ -521,11 +523,13 @@ fn dispatch_tool_call(server: &MdtMcpServer, req_id: Value, params: Option<&Valu
 	};
 
 	match result {
-		Ok(call_result) => json_rpc_ok(
-			req_id,
-			serde_json::to_value(call_result)
-				.unwrap_or_else(|e| panic!("CallToolResult always serializes: {e}")),
-		),
+		Ok(call_result) => {
+			json_rpc_ok(
+				req_id,
+				serde_json::to_value(call_result)
+					.unwrap_or_else(|e| panic!("CallToolResult always serializes: {e}")),
+			)
+		}
 		Err(err_msg) => json_rpc_error(req_id, -32602, err_msg),
 	}
 }

@@ -165,10 +165,9 @@ fn init_creates_template_file() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.init(Parameters(InitParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-		}));
+	let result = server.init(Parameters(InitParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -239,10 +238,9 @@ fn init_reports_existing_template() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.init(Parameters(InitParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-		}));
+	let result = server.init(Parameters(InitParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -284,12 +282,9 @@ fn init_creates_a_missing_subdirectory_and_reports_relative_paths() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.init(Parameters(InitParam {
-				path: Some("packages/new".to_string()),
-			})),
-	);
+	let json = extract_json(&server.init(Parameters(InitParam {
+		path: Some("packages/new".to_string()),
+	})));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["root"], "packages/new");
@@ -334,10 +329,9 @@ fn init_rejects_a_path_that_is_a_file() {
 		.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.init(Parameters(InitParam {
-			path: Some("notes.md".to_string()),
-		}));
+	let result = server.init(Parameters(InitParam {
+		path: Some("notes.md".to_string()),
+	}));
 
 	assert_eq!(result.is_error, Some(true));
 	assert_eq!(
@@ -354,11 +348,10 @@ fn check_on_empty_project_reports_up_to_date() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -373,11 +366,10 @@ fn check_on_synced_project_reports_up_to_date() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -391,11 +383,10 @@ fn check_on_stale_project_reports_stale_blocks() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -414,11 +405,10 @@ fn check_reports_formatter_only_stale_files() {
 	create_formatter_only_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -450,11 +440,10 @@ fn doctor_on_synced_project_reports_the_expected_checks() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.doctor(Parameters(DoctorParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..DoctorParam::default()
-		}));
+	let result = server.doctor(Parameters(DoctorParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..DoctorParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true, "got: {json}");
@@ -498,11 +487,10 @@ fn doctor_on_stale_project_warns_on_consumer_sync() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.doctor(Parameters(DoctorParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..DoctorParam::default()
-		}));
+	let result = server.doctor(Parameters(DoctorParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..DoctorParam::default()
+	}));
 
 	let json = extract_json(&result);
 	// A stale consumer is a warning, not a failure: only failing checks set
@@ -536,11 +524,10 @@ fn doctor_on_orphan_project_fails_the_health_report() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.doctor(Parameters(DoctorParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..DoctorParam::default()
-		}));
+	let result = server.doctor(Parameters(DoctorParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..DoctorParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false, "got: {json}");
@@ -563,10 +550,9 @@ fn info_reports_block_counts_and_cache_fields() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.info(Parameters(InfoParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-		}));
+	let result = server.info(Parameters(InfoParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true, "got: {json}");
@@ -614,12 +600,11 @@ fn update_on_up_to_date_project_reports_no_changes() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -634,12 +619,11 @@ fn update_on_stale_project_applies_changes() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -670,12 +654,11 @@ fn update_formatter_only_stale_project_normalizes_file() {
 	create_formatter_only_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -698,12 +681,11 @@ fn update_dry_run_does_not_write() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: true,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: true,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -726,12 +708,11 @@ fn update_dry_run_lists_affected_files() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: true,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: true,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["updated_files"][0], "readme.md");
@@ -743,12 +724,11 @@ fn update_includes_template_warnings_in_json() {
 	create_warning_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: true,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: true,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["warnings"][0]["block_name"], "install");
@@ -791,13 +771,12 @@ fn update_with_block_names_updates_only_that_block() {
 	create_scoped_update_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			block_names: Some(vec!["alpha".to_string()]),
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		block_names: Some(vec!["alpha".to_string()]),
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true, "got: {json}");
@@ -823,13 +802,12 @@ fn update_with_block_names_dry_run_does_not_write() {
 	create_scoped_update_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: true,
-			block_names: Some(vec!["alpha".to_string()]),
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: true,
+		block_names: Some(vec!["alpha".to_string()]),
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["dry_run"], true);
@@ -847,13 +825,12 @@ fn update_with_unknown_block_name_is_error_with_suggestions() {
 	create_scoped_update_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			block_names: Some(vec!["alpga".to_string()]),
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		block_names: Some(vec!["alpga".to_string()]),
+		..UpdateParam::default()
+	}));
 
 	assert_eq!(result.is_error, Some(true));
 	let json = extract_json(&result);
@@ -879,11 +856,10 @@ fn list_on_empty_project_returns_empty() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -898,11 +874,10 @@ fn list_on_project_with_blocks_returns_provider_and_consumer() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -928,11 +903,10 @@ fn list_shows_synced_consumer_as_not_stale() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -951,11 +925,10 @@ fn list_with_multiple_blocks_returns_sorted_providers() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1012,13 +985,12 @@ Old markdown content.
 		.unwrap_or_else(|e| panic!("write source: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.find_reuse(Parameters(ReuseParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: Some("greting".to_string()),
-			limit: 5,
-			..ReuseParam::default()
-		}));
+	let result = server.find_reuse(Parameters(ReuseParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: Some("greting".to_string()),
+		limit: 5,
+		..ReuseParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1101,13 +1073,12 @@ Old changelog content.
 		.unwrap_or_else(|e| panic!("write changelog: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.find_reuse(Parameters(ReuseParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: None,
-			limit: 2,
-			..ReuseParam::default()
-		}));
+	let result = server.find_reuse(Parameters(ReuseParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: None,
+		limit: 2,
+		..ReuseParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1132,11 +1103,10 @@ fn get_block_for_provider_returns_provider_info() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1161,11 +1131,10 @@ fn get_block_for_provider_lists_consumer_files() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1205,11 +1174,10 @@ Some orphan content.
 	std::fs::write(tmp.path().join("template.t.md"), "").unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "orphan".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "orphan".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1243,11 +1211,10 @@ fn get_block_for_nonexistent_returns_error() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "nonexistent".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "nonexistent".to_string(),
+	}));
 
 	assert_eq!(
 		result.is_error,
@@ -1273,11 +1240,10 @@ fn preview_for_existing_provider_returns_rendered_content() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -1297,11 +1263,10 @@ fn preview_shows_consumer_info() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["consumers"][0]["file"], "readme.md");
@@ -1319,11 +1284,10 @@ fn preview_for_nonexistent_provider_returns_error() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "nonexistent".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "nonexistent".to_string(),
+	}));
 
 	assert_eq!(
 		result.is_error,
@@ -1356,11 +1320,10 @@ Nobody references me.
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "lonely".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "lonely".to_string(),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["provider"]["name"], "lonely");
@@ -1395,11 +1358,10 @@ placeholder
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -1412,11 +1374,10 @@ fn check_includes_template_warnings_in_json() {
 	create_warning_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["warnings"][0]["block_name"], "install");
@@ -1432,11 +1393,10 @@ fn list_shows_correct_consumer_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1463,11 +1423,10 @@ fn list_includes_summary() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1495,12 +1454,11 @@ fn update_fixes_multiple_stale_blocks() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -1529,10 +1487,9 @@ fn init_creates_file_with_provider_block() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	server
-		.init(Parameters(InitParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-		}));
+	server.init(Parameters(InitParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+	}));
 
 	let content = std::fs::read_to_string(tmp.path().join(".templates/template.t.md"))
 		.unwrap_or_else(|e| panic!("read template: {e}"));
@@ -1609,11 +1566,10 @@ placeholder
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -1630,12 +1586,11 @@ fn update_writes_files_and_reports_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -1648,12 +1603,11 @@ fn update_writes_files_and_reports_count() {
 	);
 
 	// Verify second run is a no-op
-	let result2 = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result2 = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text2 = extract_text(&result2);
 	assert!(
@@ -1671,11 +1625,10 @@ fn get_block_for_provider_shows_stale_consumers() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1704,11 +1657,10 @@ fn list_with_stale_and_synced_consumers() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1768,11 +1720,10 @@ fn check_with_template_data_interpolation() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -1811,12 +1762,11 @@ fn update_with_data_interpolation_writes_rendered_content() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -1859,11 +1809,10 @@ fn get_block_consumer_with_provider_and_data() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "ver".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "ver".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -1883,10 +1832,7 @@ fn get_block_consumer_with_provider_and_data() {
 // Missing and non-directory project paths
 // ===========================================================================
 /// Call every tool except `mdt_init` with `path`, labelled by action.
-fn call_project_tools(
-	server: &MdtMcpServer,
-	path: &str,
-) -> Vec<(&'static str, CallToolResult)> {
+fn call_project_tools(server: &MdtMcpServer, path: &str) -> Vec<(&'static str, CallToolResult)> {
 	let path = Some(path.to_string());
 	let block = || {
 		Parameters(BlockParam {
@@ -1897,54 +1843,42 @@ fn call_project_tools(
 	vec![
 		(
 			"check",
-			server
-				.check(Parameters(CheckParam {
-					path: path.clone(),
-					..CheckParam::default()
-				}))
-				,
+			server.check(Parameters(CheckParam {
+				path: path.clone(),
+				..CheckParam::default()
+			})),
 		),
 		(
 			"update",
-			server
-				.update(Parameters(UpdateParam {
-					path: path.clone(),
-					..UpdateParam::default()
-				}))
-				,
+			server.update(Parameters(UpdateParam {
+				path: path.clone(),
+				..UpdateParam::default()
+			})),
 		),
 		(
 			"list",
-			server
-				.list(Parameters(ListParam {
-					path: path.clone(),
-					..ListParam::default()
-				}))
-				,
+			server.list(Parameters(ListParam {
+				path: path.clone(),
+				..ListParam::default()
+			})),
 		),
 		(
 			"doctor",
-			server
-				.doctor(Parameters(DoctorParam {
-					path: path.clone(),
-					..DoctorParam::default()
-				}))
-				,
+			server.doctor(Parameters(DoctorParam {
+				path: path.clone(),
+				..DoctorParam::default()
+			})),
 		),
 		(
 			"info",
-			server
-				.info(Parameters(InfoParam { path: path.clone() }))
-				,
+			server.info(Parameters(InfoParam { path: path.clone() })),
 		),
 		(
 			"find_reuse",
-			server
-				.find_reuse(Parameters(ReuseParam {
-					path: path.clone(),
-					..ReuseParam::default()
-				}))
-				,
+			server.find_reuse(Parameters(ReuseParam {
+				path: path.clone(),
+				..ReuseParam::default()
+			})),
 		),
 		("get_block", server.get_block(block())),
 		("preview", server.preview(block())),
@@ -2016,11 +1950,10 @@ Hello from mdt!
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -2047,11 +1980,10 @@ Hello from mdt!
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2091,11 +2023,10 @@ Some content.
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2143,11 +2074,10 @@ Hello from mdt!
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2180,12 +2110,11 @@ fn update_dry_run_reports_block_and_file_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: true,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: true,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -2210,12 +2139,11 @@ fn update_empty_project_reports_no_changes() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -2233,12 +2161,11 @@ fn update_dry_run_synced_project_no_changes() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: true,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: true,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -2265,11 +2192,10 @@ Nobody references me.
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "lonely".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "lonely".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2312,11 +2238,10 @@ fn get_block_provider_raw_vs_rendered_content() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "install".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "install".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2367,11 +2292,10 @@ fn preview_with_data_interpolation() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "ver".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "ver".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -2410,11 +2334,10 @@ Hello from mdt!
 	std::fs::write(tmp.path().join("readme.md"), readme).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["consumers"][0]["transformers"][0], "trim");
@@ -2429,11 +2352,10 @@ fn check_stale_project_reports_block_name_and_file() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["stale"][0]["block_name"], "greeting");
@@ -2457,12 +2379,11 @@ fn update_is_idempotent() {
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
 	// First update.
-	let result1 = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result1 = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 	assert!(
 		extract_text(&result1).contains("Updated"),
 		"first update should make changes"
@@ -2473,12 +2394,11 @@ fn update_is_idempotent() {
 		.unwrap_or_else(|e| panic!("read: {e}"));
 
 	// Second update.
-	let result2 = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result2 = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 	assert!(
 		extract_text(&result2).contains("already up to date"),
 		"second update should be no-op"
@@ -2503,10 +2423,9 @@ fn init_in_nested_directory() {
 	std::fs::create_dir_all(&nested).unwrap_or_else(|e| panic!("mkdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.init(Parameters(InitParam {
-			path: Some(nested.to_string_lossy().to_string()),
-		}));
+	let result = server.init(Parameters(InitParam {
+		path: Some(nested.to_string_lossy().to_string()),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["root"], "a/b/c", "got: {json}");
@@ -2536,11 +2455,10 @@ fn check_multiple_stale_blocks_reports_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let text = extract_text(&result);
 	// multi_block_project has farewell as stale (greeting is synced).
@@ -2588,11 +2506,10 @@ Old content 2.
 	std::fs::write(tmp.path().join("docs.md"), docs).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2643,12 +2560,11 @@ Old docs content.
 	std::fs::write(tmp.path().join("docs.md"), docs).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(text.contains("Updated"), "expected update, got: {text}");
@@ -2682,11 +2598,10 @@ fn list_summary_format() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2714,12 +2629,11 @@ fn list_provider_content_is_trimmed() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			include_content: true,
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		include_content: true,
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2748,11 +2662,10 @@ fn list_uses_relative_file_paths() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.list(Parameters(ListParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..ListParam::default()
-		}));
+	let result = server.list(Parameters(ListParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..ListParam::default()
+	}));
 
 	let text = extract_text(&result);
 	let json: serde_json::Value =
@@ -2815,11 +2728,10 @@ Hello from mdt!
 	std::fs::write(tmp.path().join("docs.md"), docs).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "greeting".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "greeting".to_string(),
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -3007,11 +2919,10 @@ fn check_with_block_arguments_detects_stale() {
 	create_stale_args_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -3030,11 +2941,10 @@ fn check_reports_argument_count_mismatch() {
 	create_args_mismatch_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -3052,12 +2962,11 @@ fn update_with_block_arguments_applies_changes() {
 	create_stale_args_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			dry_run: false,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		dry_run: false,
+		..UpdateParam::default()
+	}));
 
 	let text = extract_text(&result);
 	assert!(
@@ -3091,11 +3000,10 @@ fn preview_with_block_arguments_shows_provider_template() {
 	create_stale_args_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server
-		.preview(Parameters(BlockParam {
-			path: Some(tmp.path().to_string_lossy().to_string()),
-			block_name: "badges".to_string(),
-		}));
+	let result = server.preview(Parameters(BlockParam {
+		path: Some(tmp.path().to_string_lossy().to_string()),
+		block_name: "badges".to_string(),
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["provider"]["name"], "badges");
@@ -3132,10 +3040,9 @@ fn tools_reject_paths_outside_server_root() {
 		);
 	}
 
-	let init = server
-		.init(Parameters(InitParam {
-			path: Some(outside_path),
-		}));
+	let init = server.init(Parameters(InitParam {
+		path: Some(outside_path),
+	}));
 	assert_eq!(
 		extract_json(&init)["error"]["code"],
 		"mdt::path_outside_root"
@@ -3153,10 +3060,9 @@ fn tools_reject_parent_escape_paths() {
 	std::fs::create_dir_all(&nested).unwrap_or_else(|e| panic!("mkdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(&nested);
-	let result = server
-		.init(Parameters(InitParam {
-			path: Some("../elsewhere".to_string()),
-		}));
+	let result = server.init(Parameters(InitParam {
+		path: Some("../elsewhere".to_string()),
+	}));
 
 	assert_eq!(
 		extract_json(&result)["error"]["code"],
@@ -3172,11 +3078,10 @@ fn tools_accept_parent_segments_that_stay_inside_the_root() {
 	create_synced_project(base.path());
 
 	let server = MdtMcpServer::with_base_root(base.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some("docs/../.".to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some("docs/../.".to_string()),
+		..CheckParam::default()
+	}));
 
 	assert_eq!(extract_json(&result)["ok"], true);
 }
@@ -3217,10 +3122,9 @@ fn init_rejects_a_dangling_symlink_to_a_path_outside_the_root() {
 		.unwrap_or_else(|e| panic!("symlink: {e}"));
 	let server = MdtMcpServer::with_base_root(base.path());
 
-	let result = server
-		.init(Parameters(InitParam {
-			path: Some("dangling/sub".to_string()),
-		}));
+	let result = server.init(Parameters(InitParam {
+		path: Some("dangling/sub".to_string()),
+	}));
 
 	assert_eq!(result.is_error, Some(true));
 	assert_eq!(
@@ -3241,11 +3145,10 @@ fn tools_accept_subdirectory_inside_server_root() {
 	create_synced_project(&nested);
 
 	let server = MdtMcpServer::with_base_root(base.path());
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some(nested.to_string_lossy().to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some(nested.to_string_lossy().to_string()),
+		..CheckParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -3368,10 +3271,9 @@ fn regression_init_rejects_symlink_escape_to_missing_path() {
 		.unwrap_or_else(|e| panic!("symlink: {e}"));
 	let server = MdtMcpServer::with_base_root(base.path());
 
-	let _ = server
-		.init(Parameters(InitParam {
-			path: Some("esc/sub".to_string()),
-		}));
+	let _ = server.init(Parameters(InitParam {
+		path: Some("esc/sub".to_string()),
+	}));
 
 	assert!(
 		!outside.path().join("sub").exists(),
@@ -3401,12 +3303,11 @@ fn regression_update_reports_render_errors() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.update(Parameters(UpdateParam {
-			path: None,
-			dry_run: true,
-			..UpdateParam::default()
-		}));
+	let result = server.update(Parameters(UpdateParam {
+		path: None,
+		dry_run: true,
+		..UpdateParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false, "got: {json}");
@@ -3426,11 +3327,10 @@ fn regression_get_block_consumer_lookup_returns_object() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.get_block(Parameters(BlockParam {
-			path: None,
-			block_name: "orphan".to_string(),
-		}));
+	let result = server.get_block(Parameters(BlockParam {
+		path: None,
+		block_name: "orphan".to_string(),
+	}));
 
 	assert!(
 		result
@@ -3460,11 +3360,10 @@ fn regression_missing_path_is_an_error_result() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.check(Parameters(CheckParam {
-			path: Some("does-not-exist".to_string()),
-			..CheckParam::default()
-		}));
+	let result = server.check(Parameters(CheckParam {
+		path: Some("does-not-exist".to_string()),
+		..CheckParam::default()
+	}));
 
 	assert_eq!(
 		result.is_error,
@@ -3492,13 +3391,12 @@ fn regression_find_reuse_ranks_normalized_names_and_drops_unrelated() {
 	.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server
-		.find_reuse(Parameters(ReuseParam {
-			path: None,
-			block_name: Some("install-guide".to_string()),
-			limit: 5,
-			..ReuseParam::default()
-		}));
+	let result = server.find_reuse(Parameters(ReuseParam {
+		path: None,
+		block_name: Some("install-guide".to_string()),
+		limit: 5,
+		..ReuseParam::default()
+	}));
 
 	let json = extract_json(&result);
 	assert_eq!(json["candidates"][0]["name"], "installGuide", "got: {json}");
@@ -3599,7 +3497,11 @@ fn serve_in_identifies_as_mdt_and_serves_the_given_root() {
 		})
 		.collect();
 
-	assert_eq!(responses.len(), 4, "expected 4 responses, got: {responses:?}");
+	assert_eq!(
+		responses.len(),
+		4,
+		"expected 4 responses, got: {responses:?}"
+	);
 	let server_info = &responses[0]["result"]["serverInfo"];
 	assert_eq!(server_info["name"], "mdt");
 	assert_eq!(server_info["version"], env!("CARGO_PKG_VERSION"));
@@ -3764,16 +3666,13 @@ fn check_ignore_flags_silence_diagnostics() {
 	.unwrap_or_else(|e| panic!("write notes: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.check(Parameters(CheckParam {
-				validation: ValidationParam {
-					ignore_unclosed_blocks: true,
-					..ValidationParam::default()
-				},
-				..CheckParam::default()
-			})),
-	);
+	let json = extract_json(&server.check(Parameters(CheckParam {
+		validation: ValidationParam {
+			ignore_unclosed_blocks: true,
+			..ValidationParam::default()
+		},
+		..CheckParam::default()
+	})));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["diagnostics"], serde_json::json!([]));
@@ -3791,16 +3690,13 @@ fn unused_providers_are_warnings_that_keep_check_green() {
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
 	let json = extract_json(&server.check(Parameters(CheckParam::default())));
-	let ignored = extract_json(
-		&server
-			.check(Parameters(CheckParam {
-				validation: ValidationParam {
-					ignore_unused_blocks: true,
-					..ValidationParam::default()
-				},
-				..CheckParam::default()
-			})),
-	);
+	let ignored = extract_json(&server.check(Parameters(CheckParam {
+		validation: ValidationParam {
+			ignore_unused_blocks: true,
+			..ValidationParam::default()
+		},
+		..CheckParam::default()
+	})));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["diagnostics"][0]["kind"], "unused_provider");
@@ -3838,16 +3734,13 @@ fn update_writes_when_the_validation_error_is_ignored() {
 	create_unclosed_block_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.update(Parameters(UpdateParam {
-				validation: ValidationParam {
-					ignore_unclosed_blocks: true,
-					..ValidationParam::default()
-				},
-				..UpdateParam::default()
-			})),
-	);
+	let json = extract_json(&server.update(Parameters(UpdateParam {
+		validation: ValidationParam {
+			ignore_unclosed_blocks: true,
+			..ValidationParam::default()
+		},
+		..UpdateParam::default()
+	})));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["updated_files"], serde_json::json!(["readme.md"]));
@@ -3930,13 +3823,10 @@ fn get_block_reports_a_provider_that_fails_to_render() {
 	create_render_error_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.get_block(Parameters(BlockParam {
-				path: None,
-				block_name: "broken".to_string(),
-			})),
-	);
+	let json = extract_json(&server.get_block(Parameters(BlockParam {
+		path: None,
+		block_name: "broken".to_string(),
+	})));
 
 	assert_eq!(json["ok"], false, "got: {json}");
 	assert!(json["provider"]["rendered_with_project_data"].is_null());
@@ -3951,13 +3841,10 @@ fn preview_reports_a_provider_that_fails_to_render() {
 	create_render_error_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.preview(Parameters(BlockParam {
-				path: None,
-				block_name: "broken".to_string(),
-			})),
-	);
+	let json = extract_json(&server.preview(Parameters(BlockParam {
+		path: None,
+		block_name: "broken".to_string(),
+	})));
 
 	assert_eq!(json["ok"], false, "got: {json}");
 	assert!(json["provider"]["render_error"].is_string(), "got: {json}");
@@ -4075,14 +3962,11 @@ fn find_reuse_ranks_by_match_kind() {
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.find_reuse(Parameters(ReuseParam {
-				block_name: Some("install-guide".to_string()),
-				limit: 20,
-				..ReuseParam::default()
-			})),
-	);
+	let json = extract_json(&server.find_reuse(Parameters(ReuseParam {
+		block_name: Some("install-guide".to_string()),
+		limit: 20,
+		..ReuseParam::default()
+	})));
 
 	assert_eq!(
 		provider_names(&json),
@@ -4119,13 +4003,10 @@ fn find_reuse_matches_provider_content() {
 	.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.find_reuse(Parameters(ReuseParam {
-				content_query: Some("NPM INSTALL".to_string()),
-				..ReuseParam::default()
-			})),
-	);
+	let json = extract_json(&server.find_reuse(Parameters(ReuseParam {
+		content_query: Some("NPM INSTALL".to_string()),
+		..ReuseParam::default()
+	})));
 
 	assert_eq!(provider_names(&json), ["setup"]);
 	assert_eq!(json["candidates"][0]["match"], "content");
@@ -4138,13 +4019,10 @@ fn find_reuse_without_a_match_suggests_a_new_provider() {
 	create_synced_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(
-		&server
-			.find_reuse(Parameters(ReuseParam {
-				block_name: Some("changelogFooter".to_string()),
-				..ReuseParam::default()
-			})),
-	);
+	let json = extract_json(&server.find_reuse(Parameters(ReuseParam {
+		block_name: Some("changelogFooter".to_string()),
+		..ReuseParam::default()
+	})));
 
 	assert_eq!(json["candidates"], serde_json::json!([]));
 	assert!(

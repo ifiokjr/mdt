@@ -385,7 +385,8 @@ impl MdtLanguageServer {
 			compute_diagnostics(&state, uri)
 		};
 
-		self.client.publish_diagnostics(uri.clone(), diagnostics, None);
+		self.client
+			.publish_diagnostics(uri.clone(), diagnostics, None);
 	}
 
 	/// Handle a document being opened or changed — parse it and publish

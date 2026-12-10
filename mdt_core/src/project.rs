@@ -917,8 +917,7 @@ fn parse_file_for_scan(
 		});
 	}
 
-	let raw_content =
-		std::str::from_utf8(bytes).map_err(|error| read_error(error.to_string()))?;
+	let raw_content = std::str::from_utf8(bytes).map_err(|error| read_error(error.to_string()))?;
 	let content = normalize_line_endings_cow(raw_content);
 	let (blocks, parse_diagnostics) = if is_markdown_file(file) {
 		parse_with_diagnostics(&content)?
@@ -1072,9 +1071,7 @@ fn parse_files_parallel(
 		(0..files.len()).map(|_| None).collect();
 
 	std::thread::scope(|scope| {
-		let handles: Vec<_> = (1..worker_count)
-			.map(|_| scope.spawn(run_worker))
-			.collect();
+		let handles: Vec<_> = (1..worker_count).map(|_| scope.spawn(run_worker)).collect();
 
 		let main_local = run_worker();
 		for (idx, result) in main_local {
@@ -1534,11 +1531,7 @@ struct IgnoreChain {
 }
 
 impl IgnoreChain {
-	fn push_file(
-		parent: Option<Arc<Self>>,
-		dir: &Path,
-		file: &Path,
-	) -> Option<Arc<Self>> {
+	fn push_file(parent: Option<Arc<Self>>, dir: &Path, file: &Path) -> Option<Arc<Self>> {
 		if !file.is_file() {
 			return parent;
 		}
@@ -1717,7 +1710,9 @@ fn walk_tree(
 			let mut local_subdirs = Vec::new();
 			loop {
 				let task = {
-					let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+					let mut q = queue
+						.lock()
+						.unwrap_or_else(std::sync::PoisonError::into_inner);
 					loop {
 						if shared.aborted.load(Ordering::Relaxed) {
 							cvar.notify_all();
@@ -1741,15 +1736,12 @@ fn walk_tree(
 					break;
 				};
 
-				let res = walk_single_dir(
-					task,
-					config,
-					&shared,
-					&mut local_files,
-					&mut local_subdirs,
-				);
+				let res =
+					walk_single_dir(task, config, &shared, &mut local_files, &mut local_subdirs);
 
-				let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				let mut q = queue
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
 				q.active -= 1;
 				if let Err(err) = res {
 					let mut err_slot = shared
@@ -1774,9 +1766,7 @@ fn walk_tree(
 		};
 
 		std::thread::scope(|scope| {
-			let handles: Vec<_> = (1..worker_count)
-				.map(|_| scope.spawn(run_worker))
-				.collect();
+			let handles: Vec<_> = (1..worker_count).map(|_| scope.spawn(run_worker)).collect();
 
 			let main_files = run_worker();
 			files.extend(main_files);

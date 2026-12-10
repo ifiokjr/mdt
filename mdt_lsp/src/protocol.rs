@@ -87,7 +87,10 @@ impl Uri {
 	pub fn path(&self) -> UriPath<'_> {
 		let s = self.0.as_str();
 		let after_scheme = s.split_once(':').map_or(s, |(_, rest)| rest);
-		let without_frag = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+		let without_frag = after_scheme
+			.split(['?', '#'])
+			.next()
+			.unwrap_or(after_scheme);
 		let path_part = if let Some(after_slashes) = without_frag.strip_prefix("//") {
 			after_slashes
 				.find('/')
@@ -158,7 +161,25 @@ impl Uri {
 }
 
 fn is_uri_path_unreserved(b: u8) -> bool {
-	b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'@')
+	b.is_ascii_alphanumeric()
+		|| matches!(
+			b,
+			b'-' | b'.'
+				| b'_'
+				| b'~'
+				| b'!'
+				| b'$'
+				| b'&'
+				| b'\''
+				| b'('
+				| b')'
+				| b'*'
+				| b'+'
+				| b','
+				| b';'
+				| b'='
+				| b'@'
+		)
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -246,9 +267,9 @@ pub struct DiagnosticSeverity(u32);
 
 impl DiagnosticSeverity {
 	pub const ERROR: Self = Self(1);
-	pub const WARNING: Self = Self(2);
-	pub const INFORMATION: Self = Self(3);
 	pub const HINT: Self = Self(4);
+	pub const INFORMATION: Self = Self(3);
+	pub const WARNING: Self = Self(2);
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,9 +429,14 @@ pub type CodeActionResponse = Vec<CodeActionOrCommand>;
 #[serde(untagged)]
 pub enum PrepareRenameResponse {
 	Range(Range),
-	RangeWithPlaceholder { range: Range, placeholder: String },
+	RangeWithPlaceholder {
+		range: Range,
+		placeholder: String,
+	},
 	#[serde(rename_all = "camelCase")]
-	DefaultBehavior { default_behavior: bool },
+	DefaultBehavior {
+		default_behavior: bool,
+	},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,9 +445,9 @@ pub struct MessageType(u32);
 
 impl MessageType {
 	pub const ERROR: Self = Self(1);
-	pub const WARNING: Self = Self(2);
 	pub const INFO: Self = Self(3);
 	pub const LOG: Self = Self(4);
+	pub const WARNING: Self = Self(2);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,9 +462,9 @@ pub enum OneOf<A, B> {
 pub struct TextDocumentSyncKind(u32);
 
 impl TextDocumentSyncKind {
-	pub const NONE: Self = Self(0);
 	pub const FULL: Self = Self(1);
 	pub const INCREMENTAL: Self = Self(2);
+	pub const NONE: Self = Self(0);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -872,9 +898,7 @@ where
 						Err(err) => rpc_error(req_id, err.code, err.message),
 					}
 				}
-				_ if shutdown_requested => {
-					rpc_error(req_id, -32600, "server is shutting down")
-				}
+				_ if shutdown_requested => rpc_error(req_id, -32600, "server is shutting down"),
 				"textDocument/hover" => dispatch_request(req_id, params, |p| server.hover(p)),
 				"textDocument/completion" => {
 					dispatch_request(req_id, params, |p| server.completion(p))
@@ -939,10 +963,7 @@ where
 		Err(err) => return rpc_error(id, -32602, format!("invalid params: {err}")),
 	};
 	match handler(parsed) {
-		Ok(res) => rpc_ok(
-			id,
-			serde_json::to_value(res).unwrap_or(Value::Null),
-		),
+		Ok(res) => rpc_ok(id, serde_json::to_value(res).unwrap_or(Value::Null)),
 		Err(err) => rpc_error(id, err.code, err.message),
 	}
 }
