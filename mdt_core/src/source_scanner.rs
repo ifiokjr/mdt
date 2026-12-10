@@ -44,9 +44,7 @@ pub fn parse_source_with_diagnostics(
 		return Ok((Vec::new(), Vec::new()));
 	}
 
-	let code_block_ranges = if filter.is_enabled()
-		&& memchr::memchr2(b'`', b'~', bytes).is_some()
-	{
+	let code_block_ranges = if filter.is_enabled() && memchr::memchr2(b'`', b'~', bytes).is_some() {
 		find_fenced_code_block_ranges(content, filter)
 	} else {
 		Vec::new()
@@ -59,8 +57,7 @@ pub fn parse_source_with_diagnostics(
 	scan_source_comments(content, |comment, position| {
 		if !code_block_ranges.is_empty() {
 			let offset = position.start.offset;
-			while range_idx < code_block_ranges.len()
-				&& code_block_ranges[range_idx].end <= offset
+			while range_idx < code_block_ranges.len() && code_block_ranges[range_idx].end <= offset
 			{
 				range_idx += 1;
 			}

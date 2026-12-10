@@ -622,11 +622,8 @@ impl<'a> RenderCache<'a> {
 						}
 					};
 
-					let transformed = apply_transformers_cow(
-						normalized,
-						transformers,
-						Some(self.data),
-					);
+					let transformed =
+						apply_transformers_cow(normalized, transformers, Some(self.data));
 					let padded =
 						pad_content_with_config(&transformed, closing_prefix, self.padding);
 

@@ -708,8 +708,7 @@ pub fn inspect_project_cache(root: &Path, options: &ScanOptions) -> ProjectCache
 		inspection.schema_version = Some(manifest.schema_version);
 		inspection.compatibility.schema_supported =
 			manifest.schema_version == index_cache::CACHE_SCHEMA_VERSION;
-		inspection.compatibility.project_key_matches =
-			manifest.project_key == expected_project_key;
+		inspection.compatibility.project_key_matches = manifest.project_key == expected_project_key;
 		inspection.artifact.valid = inspection.compatibility.schema_supported;
 		inspection.telemetry = Some(manifest.telemetry.into());
 		return inspection;
@@ -1067,10 +1066,7 @@ fn build_project_from_entries_owned(
 	})
 }
 
-fn build_project_from_entries_ref(
-	root: &Path,
-	entries: &[CachedFileEntry],
-) -> MdtResult<Project> {
+fn build_project_from_entries_ref(root: &Path, entries: &[CachedFileEntry]) -> MdtResult<Project> {
 	let mut providers: HashMap<String, ProviderEntry> = HashMap::new();
 	let mut consumers = Vec::with_capacity(entries.len());
 	let mut diagnostics = Vec::new();
@@ -1265,10 +1261,12 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 			previous_telemetry,
 			previous_generation,
 		);
-		next_cache
-			.manifest
-			.telemetry
-			.record_scan(false, reused_file_count, reparsed_file_count, total_files);
+		next_cache.manifest.telemetry.record_scan(
+			false,
+			reused_file_count,
+			reparsed_file_count,
+			total_files,
+		);
 		index_cache::save(root, &next_cache);
 
 		return Ok(project);
@@ -1333,7 +1331,10 @@ fn build_exclude_matcher(root: &Path, patterns: &[String]) -> MdtResult<Gitignor
 /// `[include] patterns`. Each file appears once, even when reachable through
 /// several symlinks, and is paired with its [`Metadata`] so fingerprinting
 /// avoids a second `stat` syscall per file.
-fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Vec<(PathBuf, Metadata)>> {
+fn collect_project_files(
+	root: &Path,
+	options: &ScanOptions,
+) -> MdtResult<Vec<(PathBuf, Metadata)>> {
 	let exclude = build_exclude_matcher(root, &options.exclude_patterns)?;
 	let use_gitignore = !options.disable_gitignore;
 	let mut files = Vec::new();

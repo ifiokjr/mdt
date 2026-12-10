@@ -84,7 +84,9 @@ impl PartialEq for Token {
 			}
 			(Token::Ident(value), Token::Ident(other_value)) => value == other_value,
 			(Token::Int(value), Token::Int(other_value)) => value == other_value,
-			(Token::Float(value), Token::Float(other_value)) => approx_eq_f64(*value, *other_value, 2),
+			(Token::Float(value), Token::Float(other_value)) => {
+				approx_eq_f64(*value, *other_value, 2)
+			}
 			_ => false,
 		}
 	}

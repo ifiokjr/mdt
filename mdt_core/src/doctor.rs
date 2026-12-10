@@ -282,9 +282,7 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 			"Config Parse",
 			DoctorStatus::Fail,
 			format!("failed to parse config: {error}"),
-			Some(
-				"fix TOML syntax and section structure in the discovered config file".to_string(),
-			),
+			Some("fix TOML syntax and section structure in the discovered config file".to_string()),
 		);
 	}
 
@@ -468,7 +466,7 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 	};
 
 	let sync_context = match (config_error, scanned_project, loaded_data) {
-		(Some(err), _, _) => Err(err.to_string()),
+		(Some(err), ..) => Err(err.to_string()),
 		(None, Err(err), _) | (None, Ok(_), Err(err)) => Err(err),
 		(None, Ok(project), Ok(data)) => {
 			let padding = config.as_ref().and_then(|c| c.padding.clone());
