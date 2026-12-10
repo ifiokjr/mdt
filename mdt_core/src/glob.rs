@@ -159,9 +159,11 @@ fn detect_fast_path(tokens: &[Token], literal_separator: bool) -> FastGlob {
 	if tokens.iter().all(|t| matches!(t, Token::Literal(_))) {
 		let lit: String = tokens
 			.iter()
-			.map(|t| match t {
-				Token::Literal(c) => *c,
-				_ => unreachable!(),
+			.map(|t| {
+				match t {
+					Token::Literal(c) => *c,
+					_ => unreachable!(),
+				}
 			})
 			.collect();
 		return FastGlob::Exact(lit);
@@ -172,9 +174,11 @@ fn detect_fast_path(tokens: &[Token], literal_separator: bool) -> FastGlob {
 		if rest.iter().all(|t| matches!(t, Token::Literal(_))) {
 			let suffix: String = rest
 				.iter()
-				.map(|t| match t {
-					Token::Literal(c) => *c,
-					_ => unreachable!(),
+				.map(|t| {
+					match t {
+						Token::Literal(c) => *c,
+						_ => unreachable!(),
+					}
 				})
 				.collect();
 			match first {
@@ -200,9 +204,11 @@ fn detect_fast_path(tokens: &[Token], literal_separator: bool) -> FastGlob {
 	{
 		let suffix: String = tokens[2..]
 			.iter()
-			.map(|t| match t {
-				Token::Literal(c) => *c,
-				_ => unreachable!(),
+			.map(|t| {
+				match t {
+					Token::Literal(c) => *c,
+					_ => unreachable!(),
+				}
 			})
 			.collect();
 		if !suffix.contains('/') {
@@ -215,9 +221,11 @@ fn detect_fast_path(tokens: &[Token], literal_separator: bool) -> FastGlob {
 		if init.iter().all(|t| matches!(t, Token::Literal(_))) {
 			let mut prefix: String = init
 				.iter()
-				.map(|t| match t {
-					Token::Literal(c) => *c,
-					_ => unreachable!(),
+				.map(|t| {
+					match t {
+						Token::Literal(c) => *c,
+						_ => unreachable!(),
+					}
 				})
 				.collect();
 			prefix.push('/');
@@ -432,7 +440,9 @@ fn parse_tokens(pattern: &str) -> Result<Vec<Token>, GlobError> {
 fn parse_char_class(chars: &[char], start: usize) -> Result<(Token, usize), GlobError> {
 	let mut i = start + 1;
 	if i >= chars.len() {
-		return Err(GlobError::new("unclosed character class '[' in glob pattern"));
+		return Err(GlobError::new(
+			"unclosed character class '[' in glob pattern",
+		));
 	}
 
 	let negated = if chars[i] == '!' || chars[i] == '^' {
@@ -454,7 +464,9 @@ fn parse_char_class(chars: &[char], start: usize) -> Result<(Token, usize), Glob
 		let ch = if chars[i] == '\\' {
 			i += 1;
 			if i >= chars.len() {
-				return Err(GlobError::new("unclosed character class '[' in glob pattern"));
+				return Err(GlobError::new(
+					"unclosed character class '[' in glob pattern",
+				));
 			}
 			chars[i]
 		} else {
@@ -467,7 +479,9 @@ fn parse_char_class(chars: &[char], start: usize) -> Result<(Token, usize), Glob
 			let end_ch = if chars[i] == '\\' {
 				i += 1;
 				if i >= chars.len() {
-					return Err(GlobError::new("unclosed character class '[' in glob pattern"));
+					return Err(GlobError::new(
+						"unclosed character class '[' in glob pattern",
+					));
 				}
 				chars[i]
 			} else {
@@ -485,7 +499,9 @@ fn parse_char_class(chars: &[char], start: usize) -> Result<(Token, usize), Glob
 		}
 	}
 
-	Err(GlobError::new("unclosed character class '[' in glob pattern"))
+	Err(GlobError::new(
+		"unclosed character class '[' in glob pattern",
+	))
 }
 
 /// Polynomial-time dynamic-programming glob matcher over character slices.
@@ -858,7 +874,9 @@ mod tests {
 
 	#[test]
 	fn glob_matches_common_patterns() {
-		let md = Glob::new("**/*.md").unwrap_or_else(|e| panic!("{e}")).compile_matcher();
+		let md = Glob::new("**/*.md")
+			.unwrap_or_else(|e| panic!("{e}"))
+			.compile_matcher();
 		assert!(md.is_match("readme.md"));
 		assert!(md.is_match("docs/guide.md"));
 		assert!(md.is_match("a/b/c.md"));
@@ -900,20 +918,35 @@ mod tests {
 		let mut b = GitignoreBuilder::new(root);
 		b.add_line("# comment").unwrap_or_else(|e| panic!("{e}"));
 		b.add_line("*.log").unwrap_or_else(|e| panic!("{e}"));
-		b.add_line("!important.log").unwrap_or_else(|e| panic!("{e}"));
+		b.add_line("!important.log")
+			.unwrap_or_else(|e| panic!("{e}"));
 		b.add_line("dist/").unwrap_or_else(|e| panic!("{e}"));
-		b.add_line("/root-only.md").unwrap_or_else(|e| panic!("{e}"));
-		b.add_line("docs/**/*.tmp").unwrap_or_else(|e| panic!("{e}"));
+		b.add_line("/root-only.md")
+			.unwrap_or_else(|e| panic!("{e}"));
+		b.add_line("docs/**/*.tmp")
+			.unwrap_or_else(|e| panic!("{e}"));
 		let gi = b.build();
 
-		assert_eq!(gi.matched(Path::new("/repo/a.log"), false), IgnoreMatch::Ignore);
-		assert_eq!(gi.matched(Path::new("/repo/sub/a.log"), false), IgnoreMatch::Ignore);
+		assert_eq!(
+			gi.matched(Path::new("/repo/a.log"), false),
+			IgnoreMatch::Ignore
+		);
+		assert_eq!(
+			gi.matched(Path::new("/repo/sub/a.log"), false),
+			IgnoreMatch::Ignore
+		);
 		assert_eq!(
 			gi.matched(Path::new("/repo/sub/important.log"), false),
 			IgnoreMatch::Whitelist
 		);
-		assert_eq!(gi.matched(Path::new("/repo/dist"), true), IgnoreMatch::Ignore);
-		assert_eq!(gi.matched(Path::new("/repo/dist"), false), IgnoreMatch::None);
+		assert_eq!(
+			gi.matched(Path::new("/repo/dist"), true),
+			IgnoreMatch::Ignore
+		);
+		assert_eq!(
+			gi.matched(Path::new("/repo/dist"), false),
+			IgnoreMatch::None
+		);
 		assert_eq!(
 			gi.matched(Path::new("/repo/root-only.md"), false),
 			IgnoreMatch::Ignore

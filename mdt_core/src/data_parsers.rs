@@ -196,16 +196,17 @@ fn kdl_node_to_value(node: &KdlNode, path_display: &str) -> MdtResult<Value> {
 fn kdl_val_to_json(val: &KdlVal, path_display: &str) -> MdtResult<Value> {
 	match val {
 		KdlVal::String(s) => Ok(Value::String(s.clone())),
-		KdlVal::Integer(i) => Ok(Number::from_i128(*i).map_or_else(
-			|| Value::String(i.to_string()),
-			Value::Number,
-		)),
-		KdlVal::Float(f) => Ok(Value::Number(Number::from_f64(*f).ok_or_else(|| {
-			MdtError::UnconvertibleFloat {
-				path: path_display.to_string(),
-				value: f.to_string(),
-			}
-		})?)),
+		KdlVal::Integer(i) => {
+			Ok(Number::from_i128(*i).map_or_else(|| Value::String(i.to_string()), Value::Number))
+		}
+		KdlVal::Float(f) => {
+			Ok(Value::Number(Number::from_f64(*f).ok_or_else(|| {
+				MdtError::UnconvertibleFloat {
+					path: path_display.to_string(),
+					value: f.to_string(),
+				}
+			})?))
+		}
 		KdlVal::Bool(b) => Ok(Value::Bool(*b)),
 		KdlVal::Null => Ok(Value::Null),
 	}
@@ -550,9 +551,7 @@ impl<'a> KdlParser<'a> {
 		}
 		// Reject invalid numeric-looking tokens like `123abc` per KDL v2.
 		if starts_like_kdl_number(token) {
-			return Err(self.err(format!(
-				"invalid KDL number `{token}` at byte {start}"
-			)));
+			return Err(self.err(format!("invalid KDL number `{token}` at byte {start}")));
 		}
 		Ok(KdlVal::String(token.to_string()))
 	}
@@ -626,8 +625,7 @@ impl<'a> KdlParser<'a> {
 					let raw = &self.src[content_start..self.pos];
 					self.pos = after_quotes + hashes;
 					return if multiline {
-						dedent_kdl_multiline(raw, self.path_display)
-							.map(Some)
+						dedent_kdl_multiline(raw, self.path_display).map(Some)
 					} else {
 						Ok(Some(raw.to_string()))
 					};
@@ -756,13 +754,8 @@ fn dedent_kdl_multiline(raw: &str, path_display: &str) -> MdtResult<String> {
 fn is_kdl_ws(ch: char) -> bool {
 	matches!(
 		ch,
-		'\t' | ' '
-			| '\u{00A0}'
-			| '\u{1680}'
-			| '\u{2000}'..='\u{200A}'
-			| '\u{202F}'
-			| '\u{205F}'
-			| '\u{3000}'
+		'\t' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+			..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
 	)
 }
 
@@ -1232,14 +1225,18 @@ impl YamlParser<'_> {
 			let (s, tail) = parse_yaml_double_quoted(rest, self.path_display)?;
 			let tail = tail.trim();
 			if !tail.is_empty() && !tail.starts_with('#') {
-				return Err(self.err(format!("unexpected trailing text after quoted string: `{tail}`")));
+				return Err(self.err(format!(
+					"unexpected trailing text after quoted string: `{tail}`"
+				)));
 			}
 			Value::String(s)
 		} else if rest.starts_with('\'') {
 			let (s, tail) = parse_yaml_single_quoted(rest, self.path_display)?;
 			let tail = tail.trim();
 			if !tail.is_empty() && !tail.starts_with('#') {
-				return Err(self.err(format!("unexpected trailing text after quoted string: `{tail}`")));
+				return Err(self.err(format!(
+					"unexpected trailing text after quoted string: `{tail}`"
+				)));
 			}
 			Value::String(s)
 		} else if rest.starts_with('{') || rest.starts_with('[') {
@@ -1260,7 +1257,8 @@ impl YamlParser<'_> {
 				if next_indent <= parent_indent {
 					break;
 				}
-				if is_sequence_item(next_trimmed) || split_mapping_key_value(next_trimmed).is_some() {
+				if is_sequence_item(next_trimmed) || split_mapping_key_value(next_trimmed).is_some()
+				{
 					break;
 				}
 				combined.push(' ');
@@ -1336,7 +1334,11 @@ impl YamlParser<'_> {
 					let prev = raw_lines[i - 1];
 					let prev_more_indented = prev.starts_with(' ') || prev.starts_with('\t');
 					let curr_more_indented = line.starts_with(' ') || line.starts_with('\t');
-					if line.is_empty() || prev.is_empty() || prev_more_indented || curr_more_indented {
+					if line.is_empty()
+						|| prev.is_empty()
+						|| prev_more_indented
+						|| curr_more_indented
+					{
 						out.push('\n');
 					} else {
 						out.push(' ');
@@ -1604,9 +1606,7 @@ fn is_block_scalar_header(s: &str) -> bool {
 
 fn split_anchor_prefix(s: &str) -> (Option<&str>, &str) {
 	if let Some(rest) = s.strip_prefix('&') {
-		let end = rest
-			.find(|c: char| c.is_whitespace())
-			.unwrap_or(rest.len());
+		let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
 		if end > 0 {
 			return (Some(&rest[..end]), rest[end..].trim_start());
 		}
@@ -1781,7 +1781,10 @@ fn parse_yaml_double_quoted<'a>(
 		}
 	}
 
-	Err(data_err(path_display, "unterminated double-quoted YAML string"))
+	Err(data_err(
+		path_display,
+		"unterminated double-quoted YAML string",
+	))
 }
 
 fn take_hex_char(
@@ -1792,7 +1795,10 @@ fn take_hex_char(
 	let mut hex = String::with_capacity(count);
 	for _ in 0..count {
 		let Some((_, c)) = chars.next() else {
-			return Err(data_err(path_display, "truncated hex escape in YAML string"));
+			return Err(data_err(
+				path_display,
+				"truncated hex escape in YAML string",
+			));
 		};
 		hex.push(c);
 	}
@@ -1822,7 +1828,10 @@ fn parse_yaml_single_quoted<'a>(
 		out.push(ch);
 		i += ch.len_utf8();
 	}
-	Err(data_err(path_display, "unterminated single-quoted YAML string"))
+	Err(data_err(
+		path_display,
+		"unterminated single-quoted YAML string",
+	))
 }
 
 fn parse_yaml_plain_scalar(s: &str) -> Value {

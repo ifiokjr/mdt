@@ -113,7 +113,14 @@ fn format_report(
 		}
 	};
 
-	write_wrapped(&mut out, &first_prefix, first_prefix_width, "    ", 4, message);
+	write_wrapped(
+		&mut out,
+		&first_prefix,
+		first_prefix_width,
+		"    ",
+		4,
+		message,
+	);
 
 	if let Some(help) = help {
 		let help_prefix = if use_color {

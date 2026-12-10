@@ -2398,7 +2398,11 @@ fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str) {
 		let suffix = if line.ends_with('\n') { "" } else { "\n" };
 		match change.tag {
 			diff::ChangeTag::Delete => {
-				let _ = write!(out, "  {}{suffix}", styled!(stderr, format!("-{line}"), red));
+				let _ = write!(
+					out,
+					"  {}{suffix}",
+					styled!(stderr, format!("-{line}"), red)
+				);
 			}
 			diff::ChangeTag::Insert => {
 				let _ = write!(
