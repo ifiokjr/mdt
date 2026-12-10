@@ -1,13 +1,10 @@
 use std::fmt::Debug;
 use std::fmt::Display;
 
-use markdown::unist::Point as UnistPoint;
-use markdown::unist::Position as UnistPosition;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// One place in a source file. This is taken from the [unist] crate with the
-/// `Copy` trait added.
+/// One place in a source file.
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Point {
 	/// 1-indexed integer representing a line in a source file.
@@ -46,24 +43,13 @@ impl Point {
 	}
 }
 
-impl From<UnistPoint> for Point {
-	fn from(point: UnistPoint) -> Self {
-		Self {
-			line: point.line,
-			column: point.column,
-			offset: point.offset,
-		}
-	}
-}
-
 impl Debug for Point {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(f, "{}:{} ({})", self.line, self.column, self.offset)
 	}
 }
 
-/// Location of a node in a source file. This is taken from the `unist` crate
-/// with the `Copy` trait added.
+/// Location of a node in a source file.
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Position {
 	/// Represents the place of the first character of the parsed source region.
@@ -110,15 +96,6 @@ impl Position {
 
 	pub fn advance_end(&mut self, text: impl Display) {
 		self.end.advance(text);
-	}
-}
-
-impl From<UnistPosition> for Position {
-	fn from(position: UnistPosition) -> Self {
-		Self {
-			start: Point::from(position.start),
-			end: Point::from(position.end),
-		}
 	}
 }
 

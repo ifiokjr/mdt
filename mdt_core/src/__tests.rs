@@ -6749,48 +6749,6 @@ fn position_debug_format() {
 	assert_eq!(debug, "1:5-3:10 (4-30)");
 }
 
-// --- position.rs: From<UnistPosition> ---
-#[test]
-fn position_from_unist_position() {
-	use markdown::unist::Point as UnistPoint;
-	use markdown::unist::Position as UnistPosition;
-
-	let unist_pos = UnistPosition {
-		start: UnistPoint {
-			line: 2,
-			column: 3,
-			offset: 10,
-		},
-		end: UnistPoint {
-			line: 4,
-			column: 8,
-			offset: 40,
-		},
-	};
-	let pos = Position::from(unist_pos);
-	assert_eq!(pos.start.line, 2);
-	assert_eq!(pos.start.column, 3);
-	assert_eq!(pos.start.offset, 10);
-	assert_eq!(pos.end.line, 4);
-	assert_eq!(pos.end.column, 8);
-	assert_eq!(pos.end.offset, 40);
-}
-
-#[test]
-fn point_from_unist_point() {
-	use markdown::unist::Point as UnistPoint;
-
-	let unist_point = UnistPoint {
-		line: 5,
-		column: 12,
-		offset: 100,
-	};
-	let p = Point::from(unist_point);
-	assert_eq!(p.line, 5);
-	assert_eq!(p.column, 12);
-	assert_eq!(p.offset, 100);
-}
-
 // --- position.rs: Point::advance with newlines ---
 #[test]
 fn point_advance_display_impl() {
@@ -11454,23 +11412,21 @@ fn scan_project_returns_cached_project_when_files_unchanged() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	template_entry.data.providers[0].content = "CACHED SENTINEL".to_string();
+	index_cache::save(tmp.path(), &cache);
 
-	cache_json["project"]["providers"]["greeting"]["content"] =
-		serde_json::Value::String("CACHED SENTINEL".to_string());
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
-
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert_eq!(
 		project.providers["greeting"].content, "CACHED SENTINEL",
 		"unchanged project should have returned cached project content"
@@ -11494,20 +11450,19 @@ fn scan_project_invalidates_cache_after_file_change() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
-	cache_json["project"]["providers"]["greeting"]["content"] =
-		serde_json::Value::String("STALE CACHED CONTENT".to_string());
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	template_entry.data.providers[0].content = "STALE CACHED CONTENT".to_string();
+	index_cache::save(tmp.path(), &cache);
 
 	std::fs::write(
 		&template_path,
@@ -11515,7 +11470,7 @@ fn scan_project_invalidates_cache_after_file_change() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("rewrite provider: {e}"));
 
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert!(
 		project.providers["greeting"]
 			.content
@@ -11552,22 +11507,29 @@ fn scan_project_reuses_unchanged_files_when_other_files_change() -> MdtResult<()
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
-	cache_json["file_data"]["alpha.t.md"]["providers"][0]["content"] =
-		serde_json::Value::String("CACHED ALPHA".to_string());
-	cache_json["file_data"]["beta.t.md"]["providers"][0]["content"] =
-		serde_json::Value::String("STALE BETA FROM CACHE".to_string());
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "alpha.t.md")
+		.unwrap_or_else(|| panic!("expected alpha.t.md cache entry"))
+		.data
+		.providers[0]
+		.content = "CACHED ALPHA".to_string();
+	cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "beta.t.md")
+		.unwrap_or_else(|| panic!("expected beta.t.md cache entry"))
+		.data
+		.providers[0]
+		.content = "STALE BETA FROM CACHE".to_string();
+	index_cache::save(tmp.path(), &cache);
 
 	std::fs::write(
 		&beta_template,
@@ -11575,7 +11537,7 @@ fn scan_project_reuses_unchanged_files_when_other_files_change() -> MdtResult<()
 	)
 	.unwrap_or_else(|e| panic!("rewrite beta provider: {e}"));
 
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert_eq!(
 		project.providers["alpha"].content, "CACHED ALPHA",
 		"unchanged file should be reused from cache"
@@ -11609,26 +11571,24 @@ fn scan_project_removes_deleted_files_from_cache() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write consumer: {e}"));
 
-	let _ = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let options = ScanOptions::default();
+	let _ = scan_project_with_options(tmp.path(), &options)?;
 	std::fs::remove_file(&alpha_template).unwrap_or_else(|e| panic!("remove provider: {e}"));
 
-	let project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
+	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert!(
 		!project.providers.contains_key("alpha"),
 		"deleted provider file should not remain in project providers"
 	);
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
 	assert!(
-		cache_json["files"].get("alpha.t.md").is_none(),
-		"deleted file fingerprint should be removed from cache"
-	);
-	assert!(
-		cache_json["file_data"].get("alpha.t.md").is_none(),
+		!cache
+			.entries
+			.iter()
+			.any(|entry| entry.rel_key == "alpha.t.md"),
 		"deleted file entry should be removed from cache"
 	);
 
@@ -11655,17 +11615,25 @@ fn scan_project_cache_stores_content_hash_when_enabled() -> MdtResult<()> {
 	};
 	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	let readme_entry = cache
+		.entries
+		.iter()
+		.find(|entry| entry.rel_key == "readme.md")
+		.unwrap_or_else(|| panic!("expected readme.md cache entry"));
 	assert!(
-		cache_json["files"]["template.t.md"]["content_hash"].is_number(),
+		template_entry.fingerprint.content_hash.is_some(),
 		"expected content hash for template fingerprint when hash mode is enabled"
 	);
 	assert!(
-		cache_json["files"]["readme.md"]["content_hash"].is_number(),
+		readme_entry.fingerprint.content_hash.is_some(),
 		"expected content hash for consumer fingerprint when hash mode is enabled"
 	);
 
@@ -11692,19 +11660,17 @@ fn scan_project_hash_mismatch_invalidates_cache() -> MdtResult<()> {
 	};
 	let _ = scan_project_with_options(tmp.path(), &options)?;
 
-	let cache_path = index_cache::cache_path(tmp.path());
-	let mut cache_json: serde_json::Value = serde_json::from_str(
-		&std::fs::read_to_string(&cache_path).unwrap_or_else(|e| panic!("read cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("parse cache json: {e}"));
-	cache_json["project"]["providers"]["greeting"]["content"] =
-		serde_json::Value::String("STALE CACHED CONTENT".to_string());
-	cache_json["files"]["template.t.md"]["content_hash"] = serde_json::Value::Null;
-	std::fs::write(
-		&cache_path,
-		serde_json::to_vec_pretty(&cache_json).unwrap_or_else(|e| panic!("encode cache: {e}")),
-	)
-	.unwrap_or_else(|e| panic!("rewrite cache: {e}"));
+	let project_key = build_project_cache_key(tmp.path(), &options);
+	let mut cache = index_cache::load(tmp.path(), &project_key)
+		.unwrap_or_else(|| panic!("expected cached project index"));
+	let template_entry = cache
+		.entries
+		.iter_mut()
+		.find(|entry| entry.rel_key == "template.t.md")
+		.unwrap_or_else(|| panic!("expected template.t.md cache entry"));
+	template_entry.data.providers[0].content = "STALE CACHED CONTENT".to_string();
+	template_entry.fingerprint.content_hash = None;
+	index_cache::save(tmp.path(), &cache);
 
 	let project = scan_project_with_options(tmp.path(), &options)?;
 	assert_ne!(
@@ -13544,4 +13510,100 @@ fn scan_results_are_identical_across_cold_parallel_scans() -> MdtResult<()> {
 	assert_eq!(first, second, "cold scans must be deterministic");
 
 	Ok(())
+}
+
+mod markdown_scanner_tests {
+	use crate::Position;
+	use crate::markdown_scanner::scan_markdown_comments;
+
+	fn collect_comments(md: &str) -> Vec<(String, Position)> {
+		let mut out = Vec::new();
+		scan_markdown_comments(md, |slice, pos| out.push((slice.to_string(), pos)));
+		out
+	}
+
+	#[test]
+	fn skips_fenced_and_indented_code_blocks() {
+		let md = "\
+```markdown
+<!-- {=inFence} -->
+```
+
+~~~
+<!-- {=inTilde} -->
+~~~
+
+    <!-- {=inIndented} -->
+
+<!-- {=real} -->
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=real} -->");
+		assert_eq!(comments[0].1.start.line, 11);
+		assert_eq!(comments[0].1.start.column, 1);
+	}
+
+	#[test]
+	fn handles_nested_blockquotes_and_fences_in_blockquotes() {
+		let md = "\
+> > ```md
+> > <!-- {=quotedFence} -->
+> > ```
+> > <!-- {=quotedReal} -->
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=quotedReal} -->");
+		assert_eq!(comments[0].1.start.line, 4);
+		assert_eq!(comments[0].1.start.column, 5);
+	}
+
+	#[test]
+	fn handles_list_indented_comments_and_fences() {
+		let md = "\
+- item
+  ```
+  <!-- {=listFence} -->
+  ```
+  <!-- {=listReal} -->
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=listReal} -->");
+	}
+
+	#[test]
+	fn skips_multiline_code_spans_and_escapes() {
+		let md = "\
+Here is ``code with
+<!-- {=inSpan} -->
+inside`` and \\<!-- {=escaped} --> and <!-- {=real} -->.
+";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 1);
+		assert_eq!(comments[0].0, "<!-- {=real} -->");
+		assert_eq!(comments[0].1.start.line, 3);
+	}
+
+	#[test]
+	fn handles_short_commonmark_comments() {
+		let md = "<!--> <!-- {=afterShort1} --> <!---> <!-- {=afterShort2} -->\n";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 4);
+		assert_eq!(comments[0].0, "<!-->");
+		assert_eq!(comments[1].0, "<!-- {=afterShort1} -->");
+		assert_eq!(comments[2].0, "<!--->");
+		assert_eq!(comments[3].0, "<!-- {=afterShort2} -->");
+	}
+
+	#[test]
+	fn handles_multiple_comments_on_block_html_line() {
+		let md = "<!-- {=a} -->x<!-- {/a} -->\n";
+		let comments = collect_comments(md);
+		assert_eq!(comments.len(), 2);
+		assert_eq!(comments[0].0, "<!-- {=a} -->");
+		assert_eq!(comments[1].0, "<!-- {/a} -->");
+		assert_eq!(comments[1].1.start.offset, 14);
+	}
 }

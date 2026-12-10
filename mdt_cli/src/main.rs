@@ -184,6 +184,21 @@ fn main() {
 	}))
 	.ok();
 
+	let root = match args.command {
+		Commands::Init
+		| Commands::Check { .. }
+		| Commands::Update { .. }
+		| Commands::List { .. }
+		| Commands::Info { .. }
+		| Commands::Doctor { .. }
+		| Commands::Hook { .. }
+		| Commands::Mcp => Some(resolve_root(&args)),
+		Commands::Assist { .. }
+		| Commands::Skill { .. }
+		| Commands::Completions { .. }
+		| Commands::Lsp => None,
+	};
+
 	if matches!(
 		args.command,
 		Commands::Check { .. }
@@ -192,32 +207,38 @@ fn main() {
 			| Commands::Info { .. }
 			| Commands::Doctor { .. }
 	) {
-		note_discovered_root(&args);
+		if let Some(root) = &root {
+			note_discovered_root(&args, root);
+		}
 	}
 	let result = validate_project_root(&args).and_then(|()| {
+		let root_ref = || {
+			root.as_deref()
+				.unwrap_or_else(|| panic!("project root missing for command"))
+		};
 		match args.command {
-			Commands::Init => run_init(&args),
+			Commands::Init => run_init(&args, root_ref()),
 			Commands::Check {
 				diff,
 				format,
 				watch,
-			} => run_check(&args, diff, format, watch),
+			} => run_check_with_root(&args, root_ref(), diff, format, watch),
 			Commands::Update {
 				dry_run,
 				watch,
 				ref block,
 				ref file,
 				format,
-			} => run_update(&args, dry_run, watch, block, file, format),
-			Commands::List { format } => run_list(&args, format),
-			Commands::Info { format } => run_info(&args, format),
-			Commands::Doctor { format } => run_doctor(&args, format),
+			} => run_update_with_root(&args, root_ref(), dry_run, watch, block, file, format),
+			Commands::List { format } => run_list(&args, root_ref(), format),
+			Commands::Info { format } => run_info(&args, root_ref(), format),
+			Commands::Doctor { format } => run_doctor(&args, root_ref(), format),
 			Commands::Assist { assistant, format } => run_assist(assistant, format),
 			Commands::Skill { reference, install } => run_skill(reference, install.as_deref()),
 			Commands::Completions { shell } => run_completions(shell),
-			Commands::Hook { command } => run_hook(&args, command),
+			Commands::Hook { command } => run_hook(root_ref(), command),
 			Commands::Lsp => run_lsp(),
-			Commands::Mcp => run_mcp(&args),
+			Commands::Mcp => run_mcp(root_ref()),
 		}
 	});
 
@@ -268,19 +289,18 @@ fn resolve_root(args: &MdtCli) -> PathBuf {
 
 /// Say which project a command runs on when it is not the current directory,
 /// so a surprising root is visible.
-fn note_discovered_root(args: &MdtCli) {
+fn note_discovered_root(args: &MdtCli, root: &Path) {
 	if args.path.is_some() || matches!(args.command, Commands::Init) {
 		return;
 	}
 
-	let root = resolve_root(args);
 	let cwd = resolve_root_path(None);
 
 	if root != cwd {
 		eprintln!(
 			"{} using the mdt project at {}",
 			styled!(stderr, "note:", cyan),
-			display_path(&root)
+			display_path(root)
 		);
 	}
 }
@@ -310,15 +330,14 @@ fn print_field(label: &str, value: impl std::fmt::Display) {
 	println!("{label:<28} {value}");
 }
 
-fn run_init(args: &MdtCli) -> Result<(), Box<dyn std::error::Error>> {
+fn run_init(args: &MdtCli, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
 	use mdt_core::init::ConfigOutcome;
 	use mdt_core::init::GitignoreOutcome;
 	use mdt_core::init::SampleOutcome;
 
-	let root = resolve_root(args);
-	let report = mdt_core::init::init_project(&root)
-		.map_err(|error| format!("failed to initialize {}: {error}", display_path(&root)))?;
-	let rel = |path: &Path| relative_display_path(path, &root);
+	let report = mdt_core::init::init_project(root)
+		.map_err(|error| format!("failed to initialize {}: {error}", display_path(root)))?;
+	let rel = |path: &Path| relative_display_path(path, root);
 
 	if args.path.is_some() {
 		let verb = if report.created_root {
@@ -327,7 +346,7 @@ fn run_init(args: &MdtCli) -> Result<(), Box<dyn std::error::Error>> {
 			"Initializing"
 		};
 
-		println!("{verb} {}", display_path(&root));
+		println!("{verb} {}", display_path(root));
 	}
 
 	match &report.config {
@@ -373,7 +392,7 @@ fn run_init(args: &MdtCli) -> Result<(), Box<dyn std::error::Error>> {
 			 it; check it with `mdt check --path {}` too, or remove {} to keep one project",
 			styled!(stderr, "warning:", yellow_bold),
 			display_path(enclosing),
-			display_path(&root),
+			display_path(root),
 			match &report.config {
 				ConfigOutcome::Created(path) => display_path(path),
 				_ => "the new config".to_string(),
@@ -428,9 +447,8 @@ fn validation_options(args: &MdtCli) -> ValidationOptions {
 	}
 }
 
-fn scan(args: &MdtCli) -> Result<ProjectContext, Box<dyn std::error::Error>> {
-	let root = resolve_root(args);
-	let ctx = scan_project_with_config(&root)?;
+fn scan(args: &MdtCli, root: &Path) -> Result<ProjectContext, Box<dyn std::error::Error>> {
+	let ctx = scan_project_with_config(root)?;
 
 	if args.verbose {
 		println!(
@@ -446,10 +464,7 @@ fn scan(args: &MdtCli) -> Result<ProjectContext, Box<dyn std::error::Error>> {
 
 			for name in names {
 				let entry = &ctx.project.providers[name];
-				println!(
-					"    @{name} ({})",
-					relative_display_path(&entry.file, &root)
-				);
+				println!("    @{name} ({})", relative_display_path(&entry.file, root));
 			}
 		}
 	}
@@ -472,13 +487,12 @@ fn sorted_diagnostics<'a>(ctx: &'a ProjectContext, root: &Path) -> Vec<&'a Proje
 /// Print scan diagnostics for text output: errors always, warnings unless an
 /// `--ignore-*` flag silences them, and silenced ones only with `--verbose`.
 /// Returns whether any diagnostic is an error.
-fn report_diagnostics(args: &MdtCli, ctx: &ProjectContext) -> bool {
-	let root = resolve_root(args);
+fn report_diagnostics(args: &MdtCli, ctx: &ProjectContext, root: &Path) -> bool {
 	let options = validation_options(args);
 	let mut has_errors = false;
 
-	for diag in sorted_diagnostics(ctx, &root) {
-		let rel = relative_display_path(&diag.file, &root);
+	for diag in sorted_diagnostics(ctx, root) {
+		let rel = relative_display_path(&diag.file, root);
 		let is_error = diag.is_error(&options);
 		has_errors |= is_error;
 
@@ -562,13 +576,25 @@ enum CheckStatus {
 	Invalid,
 }
 
+#[cfg(test)]
 fn run_check(
 	args: &MdtCli,
 	show_diff: bool,
 	format: OutputFormat,
 	watch: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let status = run_check_once(args, show_diff, format)?;
+	let root = resolve_root(args);
+	run_check_with_root(args, &root, show_diff, format, watch)
+}
+
+fn run_check_with_root(
+	args: &MdtCli,
+	root: &Path,
+	show_diff: bool,
+	format: OutputFormat,
+	watch: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let status = run_check_once(args, root, show_diff, format)?;
 
 	if !watch {
 		match status {
@@ -580,14 +606,13 @@ fn run_check(
 
 	// Watch mode. Status messages go to stderr so `--format json` output on
 	// stdout stays machine-readable.
-	let root = resolve_root(args);
 	let (tx, mut rx) = mpsc::channel();
 
 	// Keep the watcher guard alive for the lifetime of the loop.
-	let _watcher = spawn_watcher(&root, tx)?;
+	let _watcher = spawn_watcher(root, tx)?;
 
 	watch_loop(&mut rx, "checking", || {
-		run_check_once(args, show_diff, format).map(|_| ())
+		run_check_once(args, root, show_diff, format).map(|_| ())
 	});
 
 	Ok(())
@@ -668,10 +693,11 @@ fn diagnostic_json(
 /// Run a single check and report how it ended.
 fn run_check_once(
 	args: &MdtCli,
+	root: &Path,
 	show_diff: bool,
 	format: OutputFormat,
 ) -> Result<CheckStatus, Box<dyn std::error::Error>> {
-	let ctx = match (scan(args), format) {
+	let ctx = match (scan(args, root), format) {
 		(Ok(ctx), _) => ctx,
 		(Err(error), OutputFormat::Text) => return Err(error),
 		// Machine formats report scan failures (bad config, duplicate
@@ -702,15 +728,14 @@ fn run_check_once(
 		}
 	};
 
-	let root = resolve_root(args);
 	let options = validation_options(args);
 
 	let has_errors = match format {
-		OutputFormat::Text => report_diagnostics(args, &ctx),
+		OutputFormat::Text => report_diagnostics(args, &ctx, root),
 		OutputFormat::Json | OutputFormat::Github => has_error_diagnostics(args, &ctx),
 	};
 
-	let visible_diagnostics: Vec<&ProjectDiagnostic> = sorted_diagnostics(&ctx, &root)
+	let visible_diagnostics: Vec<&ProjectDiagnostic> = sorted_diagnostics(&ctx, root)
 		.into_iter()
 		.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
 		.collect();
@@ -721,7 +746,7 @@ fn run_check_once(
 			OutputFormat::Json => {
 				let diagnostics: Vec<_> = visible_diagnostics
 					.iter()
-					.map(|diag| diagnostic_json(diag, &root, &options))
+					.map(|diag| diagnostic_json(diag, root, &options))
 					.collect();
 				let output = serde_json::json!({
 					"ok": false,
@@ -749,26 +774,26 @@ fn run_check_once(
 
 	// Always print template variable warnings (they don't affect exit code).
 	if !result.warnings.is_empty() {
-		print_template_warnings(&result.warnings, &root);
+		print_template_warnings(&result.warnings, root);
 	}
 
 	match format {
 		OutputFormat::Json => {
-			let stale_entries: Vec<serde_json::Value> = sorted_stale_entries(&result, &root)
+			let stale_entries: Vec<serde_json::Value> = sorted_stale_entries(&result, root)
 				.into_iter()
 				.map(|entry| {
 					serde_json::json!({
-						"file": relative_display_path(&entry.file, &root),
+						"file": relative_display_path(&entry.file, root),
 						"block": entry.block_name,
 						"line": entry.line,
 						"column": entry.column,
 					})
 				})
 				.collect();
-			let stale_file_entries: Vec<serde_json::Value> = sorted_stale_files(&result, &root)
+			let stale_file_entries: Vec<serde_json::Value> = sorted_stale_files(&result, root)
 				.into_iter()
 				.map(
-					|entry| serde_json::json!({ "file": relative_display_path(&entry.file, &root) }),
+					|entry| serde_json::json!({ "file": relative_display_path(&entry.file, root) }),
 				)
 				.collect();
 			let orphan_entries: Vec<serde_json::Value> = result
@@ -776,7 +801,7 @@ fn run_check_once(
 				.iter()
 				.map(|orphan| {
 					serde_json::json!({
-						"file": relative_display_path(&orphan.file, &root),
+						"file": relative_display_path(&orphan.file, root),
 						"block": orphan.block_name,
 						"line": orphan.line,
 						"column": orphan.column,
@@ -784,11 +809,11 @@ fn run_check_once(
 					})
 				})
 				.collect();
-			let error_entries: Vec<serde_json::Value> = sorted_render_errors(&result, &root)
+			let error_entries: Vec<serde_json::Value> = sorted_render_errors(&result, root)
 				.into_iter()
 				.map(|err| {
 					serde_json::json!({
-						"file": relative_display_path(&err.file, &root),
+						"file": relative_display_path(&err.file, root),
 						"block": err.block_name,
 						"line": err.line,
 						"column": err.column,
@@ -798,7 +823,7 @@ fn run_check_once(
 				.collect();
 			let diagnostics: Vec<_> = visible_diagnostics
 				.iter()
-				.map(|diag| diagnostic_json(diag, &root, &options))
+				.map(|diag| diagnostic_json(diag, root, &options))
 				.chain(
 					template_warning_locations(&result.warnings, &ctx)
 						.into_iter()
@@ -806,10 +831,10 @@ fn run_check_once(
 							serde_json::json!({
 								"severity": "warning",
 								"code": "mdt::undefined_variables",
-								"file": relative_display_path(&warning.provider_file, &root),
+								"file": relative_display_path(&warning.provider_file, root),
 								"line": location.map(|(_, line, _)| line),
 								"column": location.map(|(_, _, column)| column),
-								"message": template_warning_message(warning, &root),
+								"message": template_warning_message(warning, root),
 							})
 						}),
 				)
@@ -829,10 +854,10 @@ fn run_check_once(
 				print_github_diagnostic(diag, &options);
 			}
 			for (warning, location) in template_warning_locations(&result.warnings, &ctx) {
-				let message = template_warning_message(warning, &root);
+				let message = template_warning_message(warning, root);
 				println!("{}", github_annotation("warning", location, &message));
 			}
-			for err in sorted_render_errors(&result, &root) {
+			for err in sorted_render_errors(&result, root) {
 				let message = format!(
 					"Template render failed for block `{}`: {}",
 					err.block_name, err.message
@@ -845,7 +870,7 @@ fn run_check_once(
 			for orphan in &result.orphans {
 				let location = format!(
 					"{}:{}:{}",
-					relative_display_path(&orphan.file, &root),
+					relative_display_path(&orphan.file, root),
 					orphan.line,
 					orphan.column
 				);
@@ -860,7 +885,7 @@ fn run_check_once(
 					)
 				);
 			}
-			for entry in sorted_stale_entries(&result, &root) {
+			for entry in sorted_stale_entries(&result, root) {
 				let message = format!(
 					"Consumer block `{}` is out of date; run `mdt update`",
 					entry.block_name
@@ -874,7 +899,7 @@ fn run_check_once(
 					)
 				);
 			}
-			for entry in sorted_stale_files(&result, &root) {
+			for entry in sorted_stale_files(&result, root) {
 				println!(
 					"{}",
 					github_annotation(
@@ -901,7 +926,7 @@ fn run_check_once(
 					)
 				);
 			} else {
-				print_check_failure(&result, &root, show_diff);
+				print_check_failure(&result, root, show_diff);
 			}
 		}
 	}
@@ -1019,7 +1044,12 @@ fn template_warning_locations<'a>(
 }
 
 fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: bool) {
-	eprintln!("{}", styled!(stderr, "Check failed.", red_bold));
+	use std::io::Write as _;
+
+	let stderr = std::io::stderr();
+	let mut err = std::io::BufWriter::new(stderr.lock());
+
+	let _ = writeln!(err, "{}", styled!(stderr, "Check failed.", red_bold));
 	let counts = [
 		("render errors:", result.render_errors.len()),
 		("orphan consumers:", result.orphans.len()),
@@ -1029,7 +1059,8 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 
 	for (label, count) in counts {
 		if count > 0 {
-			eprintln!(
+			let _ = writeln!(
+				err,
 				"  {} {}",
 				styled!(stderr, label, yellow_bold),
 				styled!(stderr, count.to_string(), yellow)
@@ -1040,25 +1071,26 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 	let sorted_errors = sorted_render_errors(result, root);
 
 	if !sorted_errors.is_empty() {
-		eprintln!();
-		eprintln!("{}", styled!(stderr, "Render errors:", red_bold));
+		let _ = writeln!(err);
+		let _ = writeln!(err, "{}", styled!(stderr, "Render errors:", red_bold));
 
-		for err in sorted_errors {
-			let rel = relative_display_path(&err.file, root);
-			eprintln!(
+		for item in sorted_errors {
+			let rel = relative_display_path(&item.file, root);
+			let _ = writeln!(
+				err,
 				"  block {} at {}:{}:{}: {}",
-				styled!(stderr, format!("`{}`", err.block_name), yellow),
+				styled!(stderr, format!("`{}`", item.block_name), yellow),
 				styled!(stderr, rel, cyan),
-				err.line,
-				err.column,
-				styled!(stderr, &err.message, red)
+				item.line,
+				item.column,
+				styled!(stderr, &item.message, red)
 			);
 		}
 	}
 
 	if !result.orphans.is_empty() {
-		eprintln!();
-		eprintln!("{}", styled!(stderr, "Orphan consumers:", yellow_bold));
+		let _ = writeln!(err);
+		let _ = writeln!(err, "{}", styled!(stderr, "Orphan consumers:", yellow_bold));
 
 		for orphan in &result.orphans {
 			let location = format!(
@@ -1067,7 +1099,8 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 				orphan.line,
 				orphan.column
 			);
-			eprintln!(
+			let _ = writeln!(
+				err,
 				"  {}",
 				orphan_description(&orphan.block_name, &location, &orphan.suggestions)
 			);
@@ -1077,12 +1110,13 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 	let sorted_stale = sorted_stale_entries(result, root);
 
 	if !sorted_stale.is_empty() {
-		eprintln!();
-		eprintln!("{}", styled!(stderr, "Stale consumers:", yellow_bold));
+		let _ = writeln!(err);
+		let _ = writeln!(err, "{}", styled!(stderr, "Stale consumers:", yellow_bold));
 
 		for entry in sorted_stale {
 			let rel = relative_display_path(&entry.file, root);
-			eprintln!(
+			let _ = writeln!(
+				err,
 				"  block {} at {}:{}:{}",
 				styled!(stderr, format!("`{}`", entry.block_name), yellow),
 				styled!(stderr, rel, cyan),
@@ -1091,7 +1125,7 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 			);
 
 			if show_diff {
-				print_diff(&entry.current_content, &entry.expected_content);
+				write_diff(&mut err, &entry.current_content, &entry.expected_content);
 			}
 		}
 	}
@@ -1099,21 +1133,22 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 	let sorted_stale_files = sorted_stale_files(result, root);
 
 	if !sorted_stale_files.is_empty() {
-		eprintln!();
-		eprintln!("{}", styled!(stderr, "Stale files:", yellow_bold));
+		let _ = writeln!(err);
+		let _ = writeln!(err, "{}", styled!(stderr, "Stale files:", yellow_bold));
 
 		for entry in sorted_stale_files {
 			let rel = relative_display_path(&entry.file, root);
-			eprintln!("  file {}", styled!(stderr, rel, cyan));
+			let _ = writeln!(err, "  file {}", styled!(stderr, rel, cyan));
 
 			if show_diff {
-				print_diff(&entry.current_content, &entry.expected_content);
+				write_diff(&mut err, &entry.current_content, &entry.expected_content);
 			}
 		}
 	}
 
-	eprintln!();
-	eprintln!("{}", check_summary(result));
+	let _ = writeln!(err);
+	let _ = writeln!(err, "{}", check_summary(result));
+	let _ = err.flush();
 }
 
 /// Summarize a failed check and say how to fix each kind of failure.
@@ -1201,6 +1236,7 @@ enum UpdateStatus {
 	Invalid,
 }
 
+#[cfg(test)]
 fn run_update(
 	args: &MdtCli,
 	dry_run: bool,
@@ -1209,7 +1245,20 @@ fn run_update(
 	files: &[PathBuf],
 	format: UpdateOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let status = run_update_once(args, dry_run, blocks, files, format)?;
+	let root = resolve_root(args);
+	run_update_with_root(args, &root, dry_run, watch, blocks, files, format)
+}
+
+fn run_update_with_root(
+	args: &MdtCli,
+	root: &Path,
+	dry_run: bool,
+	watch: bool,
+	blocks: &[String],
+	files: &[PathBuf],
+	format: UpdateOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let status = run_update_once(args, root, dry_run, blocks, files, format)?;
 
 	if !watch {
 		match status {
@@ -1221,14 +1270,13 @@ fn run_update(
 
 	// Watch mode. Status messages go to stderr so update output on stdout
 	// stays machine-readable, matching `check --watch`.
-	let root = resolve_root(args);
 	let (tx, mut rx) = mpsc::channel();
 
 	// Keep the watcher guard alive for the lifetime of the loop.
-	let _watcher = spawn_watcher(&root, tx)?;
+	let _watcher = spawn_watcher(root, tx)?;
 
 	watch_loop(&mut rx, "updating", || {
-		run_update_once(args, false, blocks, files, format).map(|_| ())
+		run_update_once(args, root, false, blocks, files, format).map(|_| ())
 	});
 
 	Ok(())
@@ -1385,12 +1433,13 @@ fn orphan_json_entries(ctx: &ProjectContext, root: &Path) -> Vec<serde_json::Val
 /// consumers could not be updated because their provider failed to render.
 fn run_update_once(
 	args: &MdtCli,
+	root: &Path,
 	dry_run: bool,
 	blocks: &[String],
 	files: &[PathBuf],
 	format: UpdateOutputFormat,
 ) -> Result<UpdateStatus, Box<dyn std::error::Error>> {
-	let ctx = match (scan(args), format) {
+	let ctx = match (scan(args, root), format) {
 		(Ok(ctx), _) => ctx,
 		(Err(error), UpdateOutputFormat::Text) => return Err(error),
 		// Machine output reports scan failures (bad config, duplicate
@@ -1418,20 +1467,19 @@ fn run_update_once(
 			return Ok(UpdateStatus::Invalid);
 		}
 	};
-	let root = resolve_root(args);
 	let options = validation_options(args);
 
 	let has_errors = match format {
-		UpdateOutputFormat::Text => report_diagnostics(args, &ctx),
+		UpdateOutputFormat::Text => report_diagnostics(args, &ctx, root),
 		UpdateOutputFormat::Json => has_error_diagnostics(args, &ctx),
 	};
 
 	if has_errors {
 		if matches!(format, UpdateOutputFormat::Json) {
-			let diagnostics: Vec<_> = sorted_diagnostics(&ctx, &root)
+			let diagnostics: Vec<_> = sorted_diagnostics(&ctx, root)
 				.into_iter()
 				.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-				.map(|diag| diagnostic_json(diag, &root, &options))
+				.map(|diag| diagnostic_json(diag, root, &options))
 				.collect();
 			let output = serde_json::json!({
 				"ok": false,
@@ -1439,7 +1487,7 @@ fn run_update_once(
 				"updated_blocks": 0,
 				"updated_files": [],
 				"errors": [],
-				"orphans": orphan_json_entries(&ctx, &root),
+				"orphans": orphan_json_entries(&ctx, root),
 				"warnings": [],
 				"diagnostics": diagnostics,
 			});
@@ -1451,22 +1499,22 @@ fn run_update_once(
 		return Ok(UpdateStatus::Invalid);
 	}
 
-	let scope = resolve_update_scope(&ctx, &root, blocks, files)?;
+	let scope = resolve_update_scope(&ctx, root, blocks, files)?;
 	let scoped = !blocks.is_empty() || !files.is_empty();
 
 	if matches!(format, UpdateOutputFormat::Text) {
-		if let Some(description) = describe_update_scope(&root, blocks, files) {
+		if let Some(description) = describe_update_scope(root, blocks, files) {
 			println!("scoped to {description}");
 		}
 
-		warn_orphans(&ctx, &root);
+		warn_orphans(&ctx, root);
 	}
 	let orphan_count = orphan_consumers(&ctx).len();
 	let updates = compute_updates(&ctx, &scope)?;
 
 	// Print template variable warnings (they don't prevent updates).
 	if matches!(format, UpdateOutputFormat::Text) && !updates.warnings.is_empty() {
-		print_template_warnings(&updates.warnings, &root);
+		print_template_warnings(&updates.warnings, root);
 	}
 
 	let mut render_errors: Vec<_> = updates.render_errors.iter().collect();
@@ -1478,7 +1526,7 @@ fn run_update_once(
 				"{} block `{}` at {}:{}:{} was not updated: {}",
 				styled!(stderr, "error:", red_bold),
 				err.block_name,
-				relative_display_path(&err.file, &root),
+				relative_display_path(&err.file, root),
 				err.line,
 				err.column,
 				err.message
@@ -1519,7 +1567,7 @@ fn run_update_once(
 			paths.sort();
 
 			for path in paths {
-				let rel = relative_display_path(path, &root);
+				let rel = relative_display_path(path, root);
 				println!("  {rel}");
 			}
 		}
@@ -1545,7 +1593,7 @@ fn run_update_once(
 				paths.sort();
 
 				for path in paths {
-					let rel = relative_display_path(path, &root);
+					let rel = relative_display_path(path, root);
 					println!("  {rel}");
 				}
 			}
@@ -1557,7 +1605,7 @@ fn run_update_once(
 			let mut paths: Vec<_> = updates
 				.updated_files
 				.keys()
-				.map(|path| relative_display_path(path, &root))
+				.map(|path| relative_display_path(path, root))
 				.collect();
 			paths.sort();
 			paths
@@ -1568,25 +1616,25 @@ fn run_update_once(
 				serde_json::json!({
 					"severity": "warning",
 					"code": "mdt::undefined_variables",
-					"file": relative_display_path(&warning.provider_file, &root),
+					"file": relative_display_path(&warning.provider_file, root),
 					"line": location.map(|(_, line, _)| line),
 					"column": location.map(|(_, _, column)| column),
-					"message": template_warning_message(warning, &root),
+					"message": template_warning_message(warning, root),
 				})
 			})
 			.collect();
-		let diagnostics: Vec<_> = sorted_diagnostics(&ctx, &root)
+		let diagnostics: Vec<_> = sorted_diagnostics(&ctx, root)
 			.into_iter()
 			.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-			.map(|diag| diagnostic_json(diag, &root, &options))
+			.map(|diag| diagnostic_json(diag, root, &options))
 			.collect();
 		let output = serde_json::json!({
 			"ok": render_errors.is_empty(),
 			"dry_run": dry_run,
 			"updated_blocks": updates.updated_count,
 			"updated_files": updated_files,
-			"errors": render_error_json_entries(render_errors.iter().copied(), &root),
-			"orphans": orphan_json_entries(&ctx, &root),
+			"errors": render_error_json_entries(render_errors.iter().copied(), root),
+			"orphans": orphan_json_entries(&ctx, root),
 			"warnings": warnings,
 			"diagnostics": diagnostics,
 		});
@@ -1603,20 +1651,25 @@ fn run_update_once(
 /// List every block. Validation errors are reported but never hide the
 /// listing — it is the tool for diagnosing them — and still exit with
 /// status 2 afterwards.
-fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::error::Error>> {
-	let ctx = scan(args)?;
-	let root = resolve_root(args);
+fn run_list(
+	args: &MdtCli,
+	root: &Path,
+	format: ListOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+	use std::io::Write as _;
+
+	let ctx = scan(args, root)?;
 	let has_errors = match format {
-		ListOutputFormat::Text => report_diagnostics(args, &ctx),
+		ListOutputFormat::Text => report_diagnostics(args, &ctx, root),
 		ListOutputFormat::Json => has_error_diagnostics(args, &ctx),
 	};
 
 	if matches!(format, ListOutputFormat::Json) {
 		let options = validation_options(args);
-		let diagnostics: Vec<_> = sorted_diagnostics(&ctx, &root)
+		let diagnostics: Vec<_> = sorted_diagnostics(&ctx, root)
 			.into_iter()
 			.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-			.map(|diag| diagnostic_json(diag, &root, &options))
+			.map(|diag| diagnostic_json(diag, root, &options))
 			.collect();
 
 		// One pass over consumers instead of a scan per provider.
@@ -1639,7 +1692,7 @@ fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::
 				let entry = &ctx.project.providers[name];
 				serde_json::json!({
 					"name": name,
-					"file": relative_display_path(&entry.file, &root),
+					"file": relative_display_path(&entry.file, root),
 					"line": entry.block.opening.start.line,
 					"column": entry.block.opening.start.column,
 					"consumers": consumer_counts.get(name.as_str()).copied().unwrap_or(0),
@@ -1670,7 +1723,7 @@ fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::
 					.collect();
 				serde_json::json!({
 					"name": consumer.block.name,
-					"file": relative_display_path(&consumer.file, &root),
+					"file": relative_display_path(&consumer.file, root),
 					"line": consumer.block.opening.start.line,
 					"column": consumer.block.opening.start.column,
 					"type": kind,
@@ -1698,8 +1751,12 @@ fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::
 		return Ok(());
 	}
 
+	let stdout = std::io::stdout();
+	let mut out = std::io::BufWriter::new(stdout.lock());
+
 	if ctx.project.providers.is_empty() && ctx.project.consumers.is_empty() {
-		println!("No provider or consumer blocks found.");
+		writeln!(out, "No provider or consumer blocks found.")?;
+		out.flush()?;
 
 		return if has_errors {
 			Err(validation_failed())
@@ -1710,7 +1767,7 @@ fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::
 
 	// Providers
 	if !ctx.project.providers.is_empty() {
-		println!("{}", styled!(stdout, "Providers:", bold));
+		writeln!(out, "{}", styled!(stdout, "Providers:", bold))?;
 		// One pass over consumers instead of a scan per provider.
 		let mut consumer_counts: HashMap<&str, usize> = HashMap::new();
 
@@ -1727,23 +1784,23 @@ fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::
 
 		for name in names {
 			let entry = &ctx.project.providers[name];
-			let rel = relative_display_path(&entry.file, &root);
+			let rel = relative_display_path(&entry.file, root);
 			let line = entry.block.opening.start.line;
 			let consumer_count = consumer_counts.get(name.as_str()).copied().unwrap_or(0);
-			println!("  @{name} {rel}:{line} ({consumer_count} consumer(s))");
+			writeln!(out, "  @{name} {rel}:{line} ({consumer_count} consumer(s))")?;
 		}
 	}
 
 	// Consumers
 	if !ctx.project.consumers.is_empty() {
 		if !ctx.project.providers.is_empty() {
-			println!();
+			writeln!(out)?;
 		}
 
-		println!("{}", styled!(stdout, "Consumers:", bold));
+		writeln!(out, "{}", styled!(stdout, "Consumers:", bold))?;
 
 		for consumer in &ctx.project.consumers {
-			let rel = relative_display_path(&consumer.file, &root);
+			let rel = relative_display_path(&consumer.file, root);
 
 			let (sigil, status) = match consumer.block.r#type {
 				BlockType::Consumer => {
@@ -1767,19 +1824,22 @@ fn run_list(args: &MdtCli, format: ListOutputFormat) -> Result<(), Box<dyn std::
 				format!(" |{}", described.join("|"))
 			};
 
-			println!(
+			writeln!(
+				out,
 				"  {sigil}{} {rel}:{}{transformers} [{status}]",
 				consumer.block.name, consumer.block.opening.start.line
-			);
+			)?;
 		}
 	}
 
 	// Summary
-	println!(
+	writeln!(
+		out,
 		"\n{} provider(s), {} consumer(s)",
 		ctx.project.providers.len(),
 		ctx.project.consumers.len()
-	);
+	)?;
+	out.flush()?;
 
 	if has_errors {
 		return Err(validation_failed());
@@ -1803,10 +1863,13 @@ fn describe_transformer(transformer: &mdt_core::Transformer) -> String {
 		.collect()
 }
 
-fn run_info(args: &MdtCli, format: InfoOutputFormat) -> Result<(), Box<dyn std::error::Error>> {
-	let root = resolve_root(args);
+fn run_info(
+	args: &MdtCli,
+	root: &Path,
+	format: InfoOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
-	let report = mdt_core::info::info_report(&root, &options)?;
+	let report = mdt_core::info::info_report(root, &options)?;
 
 	let configured_template_dirs_display = if report.templates.configured_dirs.is_empty() {
 		"default scan (*.t.md)".to_string()
@@ -1959,10 +2022,13 @@ fn run_info(args: &MdtCli, format: InfoOutputFormat) -> Result<(), Box<dyn std::
 	Ok(())
 }
 
-fn run_doctor(args: &MdtCli, format: DoctorOutputFormat) -> Result<(), Box<dyn std::error::Error>> {
-	let root = resolve_root(args);
+fn run_doctor(
+	args: &MdtCli,
+	root: &Path,
+	format: DoctorOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
-	let report = mdt_core::doctor::doctor_report(&root, &options);
+	let report = mdt_core::doctor::doctor_report(root, &options);
 
 	match format {
 		DoctorOutputFormat::Json => {
@@ -2001,9 +2067,9 @@ fn run_lsp() -> Result<(), Box<dyn std::error::Error>> {
 	Ok(())
 }
 
-fn run_mcp(args: &MdtCli) -> Result<(), Box<dyn std::error::Error>> {
+fn run_mcp(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
 	let rt = tokio::runtime::Runtime::new()?;
-	rt.block_on(mdt_mcp::run_server_in(resolve_root(args)));
+	rt.block_on(mdt_mcp::run_server_in(root.to_path_buf()));
 	Ok(())
 }
 
@@ -2270,12 +2336,10 @@ fn run_completions(shell: clap_complete::Shell) -> Result<(), Box<dyn std::error
 	Ok(())
 }
 
-fn run_hook(args: &MdtCli, command: HookCommand) -> Result<(), Box<dyn std::error::Error>> {
-	let root = resolve_root(args);
-
+fn run_hook(root: &Path, command: HookCommand) -> Result<(), Box<dyn std::error::Error>> {
 	match command {
 		HookCommand::Install { force } => {
-			let outcome = hook::install(&root, force)?;
+			let outcome = hook::install(root, force)?;
 			match outcome {
 				hook::InstallOutcome::Installed(path) => {
 					println!(
@@ -2340,20 +2404,20 @@ fn print_template_warnings(warnings: &[TemplateWarning], root: &Path) {
 	}
 }
 
-/// Print a unified diff between two strings, colorized.
-fn print_diff(current: &str, expected: &str) {
+/// Write a unified diff between two strings, colorized, into `out`.
+fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str) {
 	let diff = TextDiff::from_lines(current, expected);
 
 	for change in diff.iter_all_changes() {
 		match change.tag() {
 			ChangeTag::Delete => {
-				eprint!("  {}", styled!(stderr, format!("-{change}"), red));
+				let _ = write!(out, "  {}", styled!(stderr, format!("-{change}"), red));
 			}
 			ChangeTag::Insert => {
-				eprint!("  {}", styled!(stderr, format!("+{change}"), green));
+				let _ = write!(out, "  {}", styled!(stderr, format!("+{change}"), green));
 			}
 			ChangeTag::Equal => {
-				eprint!("   {change}");
+				let _ = write!(out, "   {change}");
 			}
 		}
 	}
