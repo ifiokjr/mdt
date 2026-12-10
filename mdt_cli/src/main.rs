@@ -1,3 +1,5 @@
+mod diagnostic;
+mod diff;
 mod hook;
 mod skill;
 
@@ -32,7 +34,6 @@ use mdt_core::UpdateScope;
 use mdt_core::check_project;
 use mdt_core::compute_updates;
 use mdt_core::doctor::DoctorStatus;
-use mdt_core::doctor::diagnostic_help;
 use mdt_core::doctor::display_path;
 use mdt_core::doctor::orphan_description;
 use mdt_core::doctor::sorted_render_errors;
@@ -47,10 +48,6 @@ use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::write_updates;
 use owo_colors::OwoColorize;
-use similar::ChangeTag;
-use similar::TextDiff;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt;
 
 static USE_STDOUT_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static USE_STDERR_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -166,23 +163,7 @@ fn main() {
 	USE_STDOUT_COLOR.store(stdout_color, std::sync::atomic::Ordering::Relaxed);
 	USE_STDERR_COLOR.store(stderr_color, std::sync::atomic::Ordering::Relaxed);
 
-	if let Ok(filter) = EnvFilter::try_from_env("MDT_LOG") {
-		fmt::Subscriber::builder()
-			.with_env_filter(filter)
-			.with_writer(std::io::stderr)
-			.init();
-	}
-
-	let disable_miette_color = !stderr_color;
-	miette::set_hook(Box::new(move |_| {
-		let mut opts = miette::MietteHandlerOpts::new();
-		if disable_miette_color {
-			opts = opts.color(false).unicode(false);
-		}
-
-		Box::new(opts.build())
-	}))
-	.ok();
+	mdt_core::logging::init_env_logging("MDT_LOG", None);
 
 	let root = match args.command {
 		Commands::Init
@@ -243,12 +224,10 @@ fn main() {
 	});
 
 	if let Err(e) = result {
-		// Try to render through miette for rich diagnostics with help text
-		// and error codes.
+		// Render MdtError with diagnostic code, severity, and help text.
 		match e.downcast::<MdtError>() {
 			Ok(mdt_err) => {
-				let report: miette::Report = (*mdt_err).into();
-				eprintln!("{report:?}");
+				eprintln!("{}", diagnostic::format_mdt_error(&mdt_err, stderr_color));
 			}
 			Err(e) => {
 				eprintln!("{} {e}", styled!(stderr, "error:", red_bold));
@@ -497,7 +476,15 @@ fn report_diagnostics(args: &MdtCli, ctx: &ProjectContext, root: &Path) -> bool 
 		has_errors |= is_error;
 
 		if is_error || !diag.is_ignored(&options) || args.verbose {
-			eprintln!("{:?}", diagnostic_to_report(diag, &rel, is_error));
+			eprintln!(
+				"{}",
+				diagnostic::format_project_diagnostic(
+					diag,
+					&rel,
+					is_error,
+					color_enabled(ColorStream::Stderr)
+				)
+			);
 		}
 	}
 
@@ -2406,45 +2393,27 @@ fn print_template_warnings(warnings: &[TemplateWarning], root: &Path) {
 
 /// Write a unified diff between two strings, colorized, into `out`.
 fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str) {
-	let diff = TextDiff::from_lines(current, expected);
-
-	for change in diff.iter_all_changes() {
-		match change.tag() {
-			ChangeTag::Delete => {
-				let _ = write!(out, "  {}", styled!(stderr, format!("-{change}"), red));
+	for change in diff::diff_lines(current, expected) {
+		let line = change.value;
+		let suffix = if line.ends_with('\n') { "" } else { "\n" };
+		match change.tag {
+			diff::ChangeTag::Delete => {
+				let _ = write!(
+					out,
+					"  {}{suffix}",
+					styled!(stderr, format!("-{line}"), red)
+				);
 			}
-			ChangeTag::Insert => {
-				let _ = write!(out, "  {}", styled!(stderr, format!("+{change}"), green));
+			diff::ChangeTag::Insert => {
+				let _ = write!(
+					out,
+					"  {}{suffix}",
+					styled!(stderr, format!("+{line}"), green)
+				);
 			}
-			ChangeTag::Equal => {
-				let _ = write!(out, "   {change}");
+			diff::ChangeTag::Equal => {
+				let _ = write!(out, "   {line}{suffix}");
 			}
 		}
 	}
-}
-
-/// Convert a `ProjectDiagnostic` into a `miette::Report` with appropriate
-/// severity, error code, and help text for rich terminal display.
-fn diagnostic_to_report(
-	diag: &ProjectDiagnostic,
-	rel_path: &str,
-	is_error: bool,
-) -> miette::Report {
-	let location = format!("{rel_path}:{}:{}", diag.line, diag.column);
-	let severity = if is_error {
-		miette::Severity::Error
-	} else {
-		miette::Severity::Warning
-	};
-
-	let mut diag_value = miette::MietteDiagnostic::new(format!("[{location}] {}", diag.message()))
-		.with_code(diag.kind.code())
-		.with_severity(severity);
-	let help = diagnostic_help(&diag.kind);
-
-	if !help.is_empty() {
-		diag_value = diag_value.with_help(help);
-	}
-
-	miette::Report::new(diag_value)
 }

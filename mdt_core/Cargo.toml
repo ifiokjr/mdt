@@ -13,18 +13,13 @@ rust-version = { workspace = true }
 description = "Core engine for mdt — lexer, parser, scanner, and template engine for markdown synchronization"
 
 [dependencies]
-globset = { workspace = true, default-features = true }
-ignore = { workspace = true, default-features = true }
-kdl = { workspace = true, default-features = true }
 memchr = { workspace = true, default-features = true }
-miette = { workspace = true, features = ["fancy"], default-features = true }
+miette = { workspace = true, default-features = true }
 minijinja = { workspace = true, default-features = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"], default-features = true }
-serde-saphyr = { workspace = true, features = ["deserialize"] }
-serde_ini = { workspace = true, default-features = true }
 serde_json = { workspace = true, default-features = true }
 thiserror = { workspace = true, default-features = true }
-toml = { workspace = true, default-features = true }
+toml = { workspace = true, default-features = false, features = ["parse", "serde"] }
 tracing = { workspace = true, default-features = true }
 unicode-width = { workspace = true, default-features = true }
 
