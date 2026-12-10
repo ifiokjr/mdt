@@ -679,6 +679,106 @@ impl<'a> RenderCache<'a> {
 			BlockType::Provider => ExpectedContentCow::NoProvider,
 		}
 	}
+
+	/// Compute expected content for a temporary `ConsumerEntry` (whose lifetime
+	/// may be shorter than `'a`), reusing `env`, `base_ctx`, and
+	/// `normalized_providers` across calls.
+	fn expected_content_owned(
+		&mut self,
+		ctx: &'a ProjectContext,
+		consumer: &ConsumerEntry,
+		closing_prefix: &str,
+	) -> ExpectedContent {
+		match consumer.block.r#type {
+			BlockType::Consumer => {
+				let Some(provider) = ctx.project.providers.get(&consumer.block.name) else {
+					return ExpectedContent::NoProvider;
+				};
+				let param_count = provider.block.arguments.len();
+				let arg_count = consumer.block.arguments.len();
+
+				if param_count != arg_count && (param_count > 0 || arg_count > 0) {
+					return ExpectedContent::RenderFailed(format!(
+						"argument count mismatch: provider `{}` declares {} parameter(s), but \
+						 consumer passes {}",
+						consumer.block.name, param_count, arg_count,
+					));
+				}
+
+				if provider.block.arguments.is_empty() {
+					let provider_name = provider.block.name.as_str();
+					if !self.normalized_providers.contains_key(provider_name) {
+						let rendered = self.render_with_base_data(&provider.content).map(|s| {
+							match crate::format::normalize_cow(&s, self.format) {
+								Cow::Borrowed(_) => s,
+								Cow::Owned(norm) => norm,
+							}
+						});
+						self.normalized_providers.insert(provider_name, rendered);
+					}
+
+					let normalized = match &self.normalized_providers[provider_name] {
+						Ok(s) => s.as_str(),
+						Err(message) => return ExpectedContent::RenderFailed(message.clone()),
+					};
+					let transformed = apply_transformers_cow(
+						normalized,
+						&consumer.block.transformers,
+						Some(self.data),
+					);
+					return ExpectedContent::Rendered(pad_content_with_config(
+						&transformed,
+						closing_prefix,
+						self.padding,
+					));
+				}
+
+				let Some(render_data) = build_render_context(self.data, provider, consumer) else {
+					return ExpectedContent::RenderFailed(format!(
+						"argument count mismatch: provider `{}` declares {} parameter(s), but \
+						 consumer passes {}",
+						consumer.block.name, param_count, arg_count,
+					));
+				};
+				let rendered = match self.render_with_custom_data(&provider.content, &render_data) {
+					Ok(s) => s,
+					Err(message) => return ExpectedContent::RenderFailed(message),
+				};
+				let normalized = crate::format::normalize_cow(&rendered, self.format);
+				let transformed = apply_transformers_cow(
+					&normalized,
+					&consumer.block.transformers,
+					Some(&render_data),
+				);
+				ExpectedContent::Rendered(pad_content_with_config(
+					&transformed,
+					closing_prefix,
+					self.padding,
+				))
+			}
+			BlockType::Inline => {
+				let Some(template) = consumer.block.arguments.first() else {
+					return ExpectedContent::RenderFailed(
+						"inline block requires one template argument, e.g. <!-- {~name:\"{{ \
+						 pkg.version }}\"} -->"
+							.to_string(),
+					);
+				};
+				match self.render_with_base_data(template) {
+					Ok(rendered) => {
+						let transformed = apply_transformers_cow(
+							&rendered,
+							&consumer.block.transformers,
+							Some(self.data),
+						);
+						ExpectedContent::Rendered(transformed.into_owned())
+					}
+					Err(message) => ExpectedContent::RenderFailed(message),
+				}
+			}
+			BlockType::Provider => ExpectedContent::NoProvider,
+		}
+	}
 }
 
 enum ExpectedContentCow<'a> {
@@ -701,6 +801,33 @@ pub enum ExpectedContent {
 	RenderFailed(String),
 }
 
+/// Reusable evaluator for computing expected consumer content across multiple
+/// blocks in a document without recreating the template environment or base
+/// context on every block.
+pub struct ConsumerEvaluator<'a> {
+	ctx: &'a ProjectContext,
+	cache: RenderCache<'a>,
+}
+
+impl<'a> ConsumerEvaluator<'a> {
+	/// Create a new evaluator bound to `ctx`.
+	#[must_use]
+	pub fn new(ctx: &'a ProjectContext) -> Self {
+		Self {
+			ctx,
+			cache: RenderCache::new(ctx),
+		}
+	}
+
+	/// Compute expected content for `consumer` in `source`, reusing compiled
+	/// templates and cached renders across calls.
+	pub fn expected_content(&mut self, consumer: &ConsumerEntry, source: &str) -> ExpectedContent {
+		let prefix = closing_tag_prefix(consumer, source);
+		self.cache
+			.expected_content_owned(self.ctx, consumer, prefix)
+	}
+}
+
 /// Compute what `mdt update` would write between `consumer`'s tags.
 ///
 /// `source` is the current text of the consumer's file: the comment prefix
@@ -712,13 +839,7 @@ pub fn expected_consumer_content(
 	consumer: &ConsumerEntry,
 	source: &str,
 ) -> ExpectedContent {
-	let mut render_cache = RenderCache::new(ctx);
-	let prefix = closing_tag_prefix(consumer, source);
-	match render_cache.expected_content(ctx, consumer, prefix) {
-		ExpectedContentCow::Rendered(content) => ExpectedContent::Rendered(content.into_owned()),
-		ExpectedContentCow::NoProvider => ExpectedContent::NoProvider,
-		ExpectedContentCow::RenderFailed(message) => ExpectedContent::RenderFailed(message),
-	}
+	ConsumerEvaluator::new(ctx).expected_content(consumer, source)
 }
 
 /// Whether a `[[formatters]]` entry formats `file`. For such files the
@@ -1555,12 +1676,9 @@ fn interpolate_formatter_command(command: &str) -> Result<String, String> {
 		return Ok(command.to_string());
 	}
 
-	let mut env = template_environment();
-	env.add_template("__formatter_command__", command)
-		.map_err(|error| format!("invalid formatter command template: {error}"))?;
-
+	let env = template_environment();
 	let template = env
-		.get_template("__formatter_command__")
+		.template_from_str(command)
 		.map_err(|error| format!("invalid formatter command template: {error}"))?;
 
 	template

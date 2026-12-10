@@ -12,12 +12,6 @@ use mdt_core::project::ProviderEntry;
 use mdt_core::project::extract_content_between_tags;
 use serde_json::Value as JsonValue;
 use tempfile::tempdir;
-#[allow(unused_imports)]
-use tower_lsp_server::LanguageServer;
-#[allow(unused_imports)]
-use tower_lsp_server::LspService;
-#[allow(unused_imports)]
-use tower_lsp_server::ls_types::*;
 
 use super::*;
 
@@ -5906,8 +5900,8 @@ fn incremental_multiple_sequential_changes() {
 	assert_eq!(content, "acXdef");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_initialize_sets_workspace_root_and_capabilities() {
+#[test]
+fn language_server_initialize_sets_workspace_root_and_capabilities() {
 	let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let root_uri = test_uri(tmp.path());
 	let (service, _) = LspService::new(MdtLanguageServer::new);
@@ -5921,7 +5915,6 @@ async fn language_server_initialize_sets_workspace_root_and_capabilities() {
 			}]),
 			..Default::default()
 		})
-		.await
 		.unwrap_or_else(|e| panic!("initialize: {e:?}"));
 
 	assert_eq!(
@@ -5931,31 +5924,28 @@ async fn language_server_initialize_sets_workspace_root_and_capabilities() {
 		))
 	);
 	assert_eq!(
-		service.inner().state.read().await.root,
+		service.inner().read_state().root,
 		Some(tmp.path().to_path_buf())
 	);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_open_tracks_document_state() {
+#[test]
+fn language_server_did_open_tracks_document_state() {
 	let doc_path = PathBuf::from("/tmp/lsp-open-test/readme.md");
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	let content = "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string();
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: content.clone(),
-			},
-		})
-		.await;
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: content.clone(),
+		},
+	});
 
-	let state = service.inner().state.read().await;
+	let state = service.inner().read_state();
 	let doc = state
 		.documents
 		.get(&uri)
@@ -5964,35 +5954,32 @@ async fn language_server_did_open_tracks_document_state() {
 	assert_eq!(doc.blocks.len(), 1);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_change_uses_last_change_for_untracked_documents() {
+#[test]
+fn language_server_did_change_uses_last_change_for_untracked_documents() {
 	let doc_path = PathBuf::from("/tmp/lsp-change-test/readme.md");
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_change(DidChangeTextDocumentParams {
-			text_document: VersionedTextDocumentIdentifier {
-				uri: uri.clone(),
-				version: 2,
+	service.inner().did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: vec![
+			TextDocumentContentChangeEvent {
+				range: None,
+				range_length: None,
+				text: "ignored".to_string(),
 			},
-			content_changes: vec![
-				TextDocumentContentChangeEvent {
-					range: None,
-					range_length: None,
-					text: "ignored".to_string(),
-				},
-				TextDocumentContentChangeEvent {
-					range: None,
-					range_length: None,
-					text: "<!-- {=greeting} -->\n\nupdated\n\n<!-- {/greeting} -->\n".to_string(),
-				},
-			],
-		})
-		.await;
+			TextDocumentContentChangeEvent {
+				range: None,
+				range_length: None,
+				text: "<!-- {=greeting} -->\n\nupdated\n\n<!-- {/greeting} -->\n".to_string(),
+			},
+		],
+	});
 
-	let state = service.inner().state.read().await;
+	let state = service.inner().read_state();
 	let doc = state
 		.documents
 		.get(&uri)
@@ -6000,48 +5987,33 @@ async fn language_server_did_change_uses_last_change_for_untracked_documents() {
 	assert!(doc.content.contains("updated"));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_close_removes_document_state() {
+#[test]
+fn language_server_did_close_removes_document_state() {
 	let doc_path = PathBuf::from("/tmp/lsp-close-test/readme.md");
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-			},
-		})
-		.await;
-	service
-		.inner()
-		.did_close(DidCloseTextDocumentParams {
-			text_document: TextDocumentIdentifier { uri: uri.clone() },
-		})
-		.await;
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+		},
+	});
+	service.inner().did_close(DidCloseTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+	});
 
-	assert!(
-		!service
-			.inner()
-			.state
-			.read()
-			.await
-			.documents
-			.contains_key(&uri)
-	);
+	assert!(!service.inner().read_state().documents.contains_key(&uri));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_shutdown_returns_ok() {
+#[test]
+fn language_server_shutdown_returns_ok() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	service
 		.inner()
 		.shutdown()
-		.await
 		.unwrap_or_else(|e| panic!("shutdown: {e:?}"));
 }
 
@@ -6369,54 +6341,48 @@ fn rename_reads_unopened_provider_and_consumer_files_from_disk() {
 	assert!(changes.contains_key(&extra_consumer_uri));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_initialized_completes_without_error() {
+#[test]
+fn language_server_initialized_completes_without_error() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
-	service.inner().initialized(InitializedParams {}).await;
+	service.inner().initialized(InitializedParams {});
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_change_applies_incremental_edits() {
+#[test]
+fn language_server_did_change_applies_incremental_edits() {
 	let doc_path = PathBuf::from("/tmp/lsp-change-tracked/readme.md");
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-			},
-		})
-		.await;
-	service
-		.inner()
-		.did_change(DidChangeTextDocumentParams {
-			text_document: VersionedTextDocumentIdentifier {
-				uri: uri.clone(),
-				version: 2,
-			},
-			content_changes: vec![TextDocumentContentChangeEvent {
-				range: Some(Range {
-					start: Position {
-						line: 2,
-						character: 0,
-					},
-					end: Position {
-						line: 2,
-						character: 5,
-					},
-				}),
-				range_length: None,
-				text: "updated".to_string(),
-			}],
-		})
-		.await;
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+		},
+	});
+	service.inner().did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: vec![TextDocumentContentChangeEvent {
+			range: Some(Range {
+				start: Position {
+					line: 2,
+					character: 0,
+				},
+				end: Position {
+					line: 2,
+					character: 5,
+				},
+			}),
+			range_length: None,
+			text: "updated".to_string(),
+		}],
+	});
 
-	let state = service.inner().state.read().await;
+	let state = service.inner().read_state();
 	let doc = state
 		.documents
 		.get(&uri)
@@ -6425,39 +6391,33 @@ async fn language_server_did_change_applies_incremental_edits() {
 	assert!(!doc.content.contains("\n\nhello\n\n"));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_change_full_replaces_tracked_document() {
+#[test]
+fn language_server_did_change_full_replaces_tracked_document() {
 	let doc_path = PathBuf::from("/tmp/lsp-change-full/readme.md");
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-			},
-		})
-		.await;
-	service
-		.inner()
-		.did_change(DidChangeTextDocumentParams {
-			text_document: VersionedTextDocumentIdentifier {
-				uri: uri.clone(),
-				version: 2,
-			},
-			content_changes: vec![TextDocumentContentChangeEvent {
-				range: None,
-				range_length: None,
-				text: "<!-- {=greeting} -->\n\nreplacement\n\n<!-- {/greeting} -->\n".to_string(),
-			}],
-		})
-		.await;
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+		},
+	});
+	service.inner().did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: vec![TextDocumentContentChangeEvent {
+			range: None,
+			range_length: None,
+			text: "<!-- {=greeting} -->\n\nreplacement\n\n<!-- {/greeting} -->\n".to_string(),
+		}],
+	});
 
-	let state = service.inner().state.read().await;
+	let state = service.inner().read_state();
 	let doc = state
 		.documents
 		.get(&uri)
@@ -6465,38 +6425,32 @@ async fn language_server_did_change_full_replaces_tracked_document() {
 	assert!(doc.content.contains("replacement"));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_save_updates_template_provider_state() {
+#[test]
+fn language_server_did_save_updates_template_provider_state() {
 	let doc_path = PathBuf::from("/tmp/lsp-save-template/template.t.md");
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	let content = "<!-- {@greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string();
 
-	service
-		.inner()
-		.did_open(DidOpenTextDocumentParams {
-			text_document: TextDocumentItem {
-				uri: uri.clone(),
-				language_id: "markdown".to_string(),
-				version: 1,
-				text: content,
-			},
-		})
-		.await;
-	service
-		.inner()
-		.did_save(DidSaveTextDocumentParams {
-			text_document: TextDocumentIdentifier { uri: uri.clone() },
-			text: None,
-		})
-		.await;
+	service.inner().did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "markdown".to_string(),
+			version: 1,
+			text: content,
+		},
+	});
+	service.inner().did_save(DidSaveTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+		text: None,
+	});
 
-	let state = service.inner().state.read().await;
+	let state = service.inner().read_state();
 	assert!(state.ctx.project.providers.contains_key("greeting"));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_did_save_rescans_when_config_changes() {
+#[test]
+fn language_server_did_save_rescans_when_config_changes() {
 	let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -6511,23 +6465,20 @@ async fn language_server_did_save_rescans_when_config_changes() {
 	std::fs::write(tmp.path().join("mdt.toml"), "").unwrap_or_else(|e| panic!("write config: {e}"));
 	let config_uri = test_uri(&tmp.path().join("mdt.toml"));
 	let (service, _) = LspService::new(MdtLanguageServer::new);
-	service.inner().state.write().await.root = Some(tmp.path().to_path_buf());
+	service.inner().write_state().root = Some(tmp.path().to_path_buf());
 
-	service
-		.inner()
-		.did_save(DidSaveTextDocumentParams {
-			text_document: TextDocumentIdentifier { uri: config_uri },
-			text: None,
-		})
-		.await;
+	service.inner().did_save(DidSaveTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: config_uri },
+		text: None,
+	});
 
-	let state = service.inner().state.read().await;
+	let state = service.inner().read_state();
 	assert!(state.ctx.project.providers.contains_key("greeting"));
 	assert_eq!(state.ctx.project.consumers.len(), 1);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn language_server_request_wrappers_delegate_to_core_handlers() {
+#[test]
+fn language_server_request_wrappers_delegate_to_core_handlers() {
 	let (state, uri) = make_test_state("Hello world!", "Old content");
 	let doc = state
 		.documents
@@ -6545,7 +6496,7 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 		end: to_lsp_position(&block.closing.end),
 	};
 	let (service, _) = LspService::new(MdtLanguageServer::new);
-	*service.inner().state.write().await = state;
+	*service.inner().write_state() = state;
 
 	assert!(
 		service
@@ -6557,7 +6508,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				},
 				work_done_progress_params: WorkDoneProgressParams::default(),
 			})
-			.await
 			.unwrap_or_else(|e| panic!("hover: {e:?}"))
 			.is_some()
 	);
@@ -6574,20 +6524,12 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 			},
 		)]),
 		ctx: project_context(
-			service
-				.inner()
-				.state
-				.read()
-				.await
-				.ctx
-				.project
-				.providers
-				.clone(),
+			service.inner().read_state().ctx.project.providers.clone(),
 			Vec::new(),
 			HashMap::new(),
 		),
 	};
-	*service.inner().state.write().await = completion_state;
+	*service.inner().write_state() = completion_state;
 	assert!(matches!(
 		service
 			.inner()
@@ -6605,11 +6547,10 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				partial_result_params: PartialResultParams::default(),
 				context: None,
 			})
-			.await
 			.unwrap_or_else(|e| panic!("completion: {e:?}")),
 		Some(CompletionResponse::Array(_))
 	));
-	*service.inner().state.write().await = make_test_state("Hello world!", "Old content").0;
+	*service.inner().write_state() = make_test_state("Hello world!", "Old content").0;
 
 	assert!(
 		service
@@ -6622,7 +6563,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				work_done_progress_params: WorkDoneProgressParams::default(),
 				partial_result_params: PartialResultParams::default(),
 			})
-			.await
 			.unwrap_or_else(|e| panic!("goto_definition: {e:?}"))
 			.is_some()
 	);
@@ -6635,7 +6575,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				work_done_progress_params: WorkDoneProgressParams::default(),
 				partial_result_params: PartialResultParams::default(),
 			})
-			.await
 			.unwrap_or_else(|e| panic!("document_symbol: {e:?}")),
 		Some(DocumentSymbolResponse::Nested(_))
 	));
@@ -6654,7 +6593,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				work_done_progress_params: WorkDoneProgressParams::default(),
 				partial_result_params: PartialResultParams::default(),
 			})
-			.await
 			.unwrap_or_else(|e| panic!("code_action: {e:?}"))
 			.is_some()
 	);
@@ -6673,7 +6611,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 					include_declaration: true,
 				},
 			})
-			.await
 			.unwrap_or_else(|e| panic!("references: {e:?}"))
 			.is_some()
 	);
@@ -6685,7 +6622,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				text_document: TextDocumentIdentifier { uri: uri.clone() },
 				position,
 			})
-			.await
 			.unwrap_or_else(|e| panic!("prepare_rename: {e:?}"))
 			.is_some()
 	);
@@ -6701,7 +6637,6 @@ async fn language_server_request_wrappers_delegate_to_core_handlers() {
 				new_name: "salutation".to_string(),
 				work_done_progress_params: WorkDoneProgressParams::default(),
 			})
-			.await
 			.unwrap_or_else(|e| panic!("rename: {e:?}"))
 			.is_some()
 	);
@@ -6980,4 +6915,142 @@ fn init_tracing_keeps_an_existing_global_subscriber() {
 	// server starts.
 	let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new());
 	init_tracing();
+}
+
+#[test]
+fn serve_io_handles_content_length_lsp_session() {
+	use std::io::Cursor;
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
+	#[derive(Clone, Default)]
+	struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+	impl std::io::Write for SharedBuf {
+		fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+			self.0
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.extend_from_slice(buf);
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	fn frame(val: &JsonValue) -> Vec<u8> {
+		let body = serde_json::to_vec(val).unwrap_or_else(|e| panic!("encode: {e}"));
+		let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+		out.extend_from_slice(&body);
+		out
+	}
+
+	let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	std::fs::write(
+		tmp.path().join("template.t.md"),
+		"<!-- {@greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write template: {e}"));
+	let readme_path = tmp.path().join("readme.md");
+	let readme_text = "<!-- {=greeting} -->\n\nStale!\n\n<!-- {/greeting} -->\n";
+	std::fs::write(&readme_path, readme_text).unwrap_or_else(|e| panic!("write readme: {e}"));
+
+	let root_uri = test_uri(tmp.path());
+	let readme_uri = test_uri(&readme_path);
+
+	let mut input = Vec::new();
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 1,
+		"method": "initialize",
+		"params": { "workspaceFolders": [{ "uri": root_uri, "name": "tmp" }] }
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "initialized",
+		"params": {}
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "textDocument/didOpen",
+		"params": {
+			"textDocument": {
+				"uri": readme_uri,
+				"languageId": "markdown",
+				"version": 1,
+				"text": readme_text
+			}
+		}
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 2,
+		"method": "shutdown"
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "exit"
+	})));
+
+	let shared = SharedBuf::default();
+	serve_io(Cursor::new(input), shared.clone());
+
+	let bytes = shared
+		.0
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.clone();
+	let mut cursor = Cursor::new(bytes);
+	let mut frames: Vec<JsonValue> = Vec::new();
+	loop {
+		let mut line = String::new();
+		let mut content_len = None;
+		loop {
+			line.clear();
+			let n = std::io::BufRead::read_line(&mut cursor, &mut line)
+				.unwrap_or_else(|e| panic!("read header: {e}"));
+			if n == 0 {
+				break;
+			}
+			let t = line.trim();
+			if t.is_empty() {
+				break;
+			}
+			if let Some((_, v)) = t.split_once(':') {
+				content_len = v.trim().parse::<usize>().ok();
+			}
+		}
+		let Some(len) = content_len else {
+			break;
+		};
+		let mut body = vec![0u8; len];
+		std::io::Read::read_exact(&mut cursor, &mut body)
+			.unwrap_or_else(|e| panic!("read body: {e}"));
+		frames
+			.push(serde_json::from_slice(&body).unwrap_or_else(|e| panic!("parse response: {e}")));
+	}
+
+	assert!(
+		frames.iter().any(|f| {
+			f.get("id") == Some(&serde_json::json!(1))
+				&& f["result"]["serverInfo"]["name"] == "mdt-lsp"
+		}),
+		"missing initialize response: {frames:?}"
+	);
+	assert!(
+		frames.iter().any(|f| {
+			f.get("method") == Some(&serde_json::json!("textDocument/publishDiagnostics"))
+				&& f["params"]["diagnostics"][0]["message"]
+					.as_str()
+					.is_some_and(|m| m.contains("out of date"))
+		}),
+		"missing stale diagnostic notification: {frames:?}"
+	);
+	assert!(
+		frames
+			.iter()
+			.any(|f| f.get("id") == Some(&serde_json::json!(2))),
+		"missing shutdown response: {frames:?}"
+	);
 }

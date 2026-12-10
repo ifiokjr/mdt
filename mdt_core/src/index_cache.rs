@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ pub(crate) const CACHE_SCHEMA_VERSION: u32 = 3;
 const MANIFEST_FILE_NAME: &str = "index-v2.json";
 const BINARY_INDEX_FILE_NAME: &str = "index-v3.bin";
 const BINARY_MAGIC: &[u8; 4] = b"MDTC";
-const BINARY_FORMAT_VERSION: u32 = 3;
+const BINARY_FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
@@ -310,19 +311,86 @@ const FLAG_HAS_PROVIDERS: u8 = 1 << 1;
 const FLAG_HAS_CONSUMERS: u8 = 1 << 2;
 const FLAG_HAS_DIAGNOSTICS: u8 = 1 << 3;
 
+struct StringPool<'a> {
+	strings: Vec<&'a str>,
+	index: HashMap<&'a str, u64>,
+}
+
+impl<'a> StringPool<'a> {
+	fn new() -> Self {
+		Self {
+			strings: Vec::new(),
+			index: HashMap::new(),
+		}
+	}
+
+	fn intern(&mut self, value: &'a str) -> u64 {
+		if let Some(&id) = self.index.get(value) {
+			return id;
+		}
+		let id = self.strings.len() as u64;
+		self.strings.push(value);
+		self.index.insert(value, id);
+		id
+	}
+}
+
+#[inline]
+fn common_utf8_prefix_len(a: &str, b: &str) -> usize {
+	let mut len = a
+		.as_bytes()
+		.iter()
+		.zip(b.as_bytes())
+		.take_while(|(x, y)| x == y)
+		.count();
+	while len > 0 && !b.is_char_boundary(len) {
+		len -= 1;
+	}
+	len
+}
+
+#[inline]
+fn write_zigzag_delta(buf: &mut Vec<u8>, prev: u64, curr: u64) {
+	let delta = curr.wrapping_sub(prev) as i64;
+	let encoded = ((delta << 1) ^ (delta >> 63)) as u64;
+	write_varint(buf, encoded);
+}
+
+#[inline]
+fn read_zigzag_delta(cur: &mut Cursor<'_>, prev: u64) -> Option<u64> {
+	let encoded = cur.read_varint()?;
+	let delta = ((encoded >> 1) as i64) ^ -((encoded & 1) as i64);
+	Some(prev.wrapping_add(delta as u64))
+}
+
 fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFileEntry]) -> Vec<u8> {
-	let mut buf = Vec::with_capacity(entries.len().saturating_mul(64).max(256));
-	buf.extend_from_slice(BINARY_MAGIC);
-	buf.extend_from_slice(&BINARY_FORMAT_VERSION.to_le_bytes());
-	buf.extend_from_slice(&generation.to_le_bytes());
-	write_str(&mut buf, project_key);
-	write_varint(&mut buf, entries.len() as u64);
+	let mut pool = StringPool::new();
+	let mut body = Vec::with_capacity(entries.len().saturating_mul(24).max(128));
+	write_varint(&mut body, entries.len() as u64);
+
+	let mut prev_key = "";
+	let mut prev_modified_ms = 0u64;
+	let mut prev_changed_ns = 0u64;
 
 	for entry in entries {
-		write_str(&mut buf, &entry.rel_key);
-		write_varint(&mut buf, entry.fingerprint.size);
-		write_varint(&mut buf, entry.fingerprint.modified_unix_ms);
-		write_varint(&mut buf, entry.fingerprint.changed_unix_ns);
+		let prefix_len = common_utf8_prefix_len(prev_key, &entry.rel_key);
+		write_varint(&mut body, prefix_len as u64);
+		write_str(&mut body, &entry.rel_key[prefix_len..]);
+		prev_key = &entry.rel_key;
+
+		write_varint(&mut body, entry.fingerprint.size);
+		write_zigzag_delta(
+			&mut body,
+			prev_modified_ms,
+			entry.fingerprint.modified_unix_ms,
+		);
+		prev_modified_ms = entry.fingerprint.modified_unix_ms;
+		write_zigzag_delta(
+			&mut body,
+			prev_changed_ns,
+			entry.fingerprint.changed_unix_ns,
+		);
+		prev_changed_ns = entry.fingerprint.changed_unix_ns;
 
 		let mut flags = 0u8;
 		if entry.fingerprint.content_hash.is_some() {
@@ -337,36 +405,49 @@ fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFile
 		if !entry.data.diagnostics.is_empty() {
 			flags |= FLAG_HAS_DIAGNOSTICS;
 		}
-		buf.push(flags);
+		body.push(flags);
 
 		if let Some(hash) = entry.fingerprint.content_hash {
-			buf.extend_from_slice(&hash.to_le_bytes());
+			body.extend_from_slice(&hash.to_le_bytes());
 		}
 
 		if (flags & FLAG_HAS_PROVIDERS) != 0 {
-			write_varint(&mut buf, entry.data.providers.len() as u64);
+			write_varint(&mut body, entry.data.providers.len() as u64);
 			for provider in &entry.data.providers {
-				write_block(&mut buf, &provider.block);
-				write_str(&mut buf, &provider.content);
+				write_block(&mut body, &provider.block, &mut pool);
+				let id = pool.intern(&provider.content);
+				write_varint(&mut body, id);
 			}
 		}
 
 		if (flags & FLAG_HAS_CONSUMERS) != 0 {
-			write_varint(&mut buf, entry.data.consumers.len() as u64);
+			write_varint(&mut body, entry.data.consumers.len() as u64);
 			for consumer in &entry.data.consumers {
-				write_block(&mut buf, &consumer.block);
-				write_str(&mut buf, &consumer.content);
+				write_block(&mut body, &consumer.block, &mut pool);
+				let id = pool.intern(&consumer.content);
+				write_varint(&mut body, id);
 			}
 		}
 
 		if (flags & FLAG_HAS_DIAGNOSTICS) != 0 {
-			write_varint(&mut buf, entry.data.diagnostics.len() as u64);
+			write_varint(&mut body, entry.data.diagnostics.len() as u64);
 			for diag in &entry.data.diagnostics {
-				write_diagnostic(&mut buf, diag);
+				write_diagnostic(&mut body, diag);
 			}
 		}
 	}
 
+	let pool_bytes: usize = pool.strings.iter().map(|s| s.len() + 2).sum();
+	let mut buf = Vec::with_capacity(64 + project_key.len() + pool_bytes + body.len());
+	buf.extend_from_slice(BINARY_MAGIC);
+	buf.extend_from_slice(&BINARY_FORMAT_VERSION.to_le_bytes());
+	buf.extend_from_slice(&generation.to_le_bytes());
+	write_str(&mut buf, project_key);
+	write_varint(&mut buf, pool.strings.len() as u64);
+	for s in &pool.strings {
+		write_str(&mut buf, s);
+	}
+	buf.extend_from_slice(&body);
 	buf
 }
 
@@ -393,14 +474,36 @@ fn decode_binary_index(
 		return None;
 	}
 
+	let pool_len = usize::try_from(cur.read_varint()?).ok()?;
+	let mut pool: Vec<&str> = Vec::with_capacity(pool_len.min(65_536));
+	for _ in 0..pool_len {
+		pool.push(cur.read_str()?);
+	}
+
 	let count = usize::try_from(cur.read_varint()?).ok()?;
-	let mut entries = Vec::with_capacity(count.min(65_536));
+	let mut entries: Vec<CachedFileEntry> = Vec::with_capacity(count.min(65_536));
+	let mut prev_modified_ms = 0u64;
+	let mut prev_changed_ns = 0u64;
 
 	for _ in 0..count {
-		let rel_key = cur.read_str()?.to_string();
+		let prefix_len = usize::try_from(cur.read_varint()?).ok()?;
+		let suffix = cur.read_str()?;
+		let rel_key = if prefix_len == 0 {
+			suffix.to_string()
+		} else {
+			let prev = entries.last()?.rel_key.as_str();
+			let prefix = prev.get(..prefix_len)?;
+			let mut key = String::with_capacity(prefix.len() + suffix.len());
+			key.push_str(prefix);
+			key.push_str(suffix);
+			key
+		};
+
 		let size = cur.read_varint()?;
-		let modified_unix_ms = cur.read_varint()?;
-		let changed_unix_ns = cur.read_varint()?;
+		let modified_unix_ms = read_zigzag_delta(&mut cur, prev_modified_ms)?;
+		prev_modified_ms = modified_unix_ms;
+		let changed_unix_ns = read_zigzag_delta(&mut cur, prev_changed_ns)?;
+		prev_changed_ns = changed_unix_ns;
 		let flags = cur.read_u8()?;
 
 		let content_hash = if (flags & FLAG_HAS_HASH) != 0 {
@@ -422,8 +525,8 @@ fn decode_binary_index(
 			let path = file_path.as_ref()?;
 			let mut vec = Vec::with_capacity(n.min(4096));
 			for _ in 0..n {
-				let block = read_block(&mut cur)?;
-				let content = cur.read_str()?.to_string();
+				let block = read_block(&mut cur, &pool)?;
+				let content = read_pooled_str(&mut cur, &pool)?.to_string();
 				vec.push(ProviderEntry {
 					block,
 					file: path.clone(),
@@ -440,8 +543,8 @@ fn decode_binary_index(
 			let path = file_path.as_ref()?;
 			let mut vec = Vec::with_capacity(n.min(4096));
 			for _ in 0..n {
-				let block = read_block(&mut cur)?;
-				let content = cur.read_str()?.to_string();
+				let block = read_block(&mut cur, &pool)?;
+				let content = read_pooled_str(&mut cur, &pool)?.to_string();
 				vec.push(ConsumerEntry {
 					block,
 					file: path.clone(),
@@ -489,6 +592,12 @@ fn decode_binary_index(
 }
 
 #[inline]
+fn read_pooled_str<'a>(cur: &mut Cursor<'_>, pool: &[&'a str]) -> Option<&'a str> {
+	let id = usize::try_from(cur.read_varint()?).ok()?;
+	pool.get(id).copied()
+}
+
+#[inline]
 fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
 	while v >= 0x80 {
 		buf.push((v as u8) | 0x80);
@@ -529,8 +638,9 @@ fn read_position(cur: &mut Cursor<'_>) -> Option<Position> {
 	))
 }
 
-fn write_block(buf: &mut Vec<u8>, block: &Block) {
-	write_str(buf, &block.name);
+fn write_block<'a>(buf: &mut Vec<u8>, block: &'a Block, pool: &mut StringPool<'a>) {
+	let name_id = pool.intern(&block.name);
+	write_varint(buf, name_id);
 	buf.push(match block.r#type {
 		BlockType::Provider => 0,
 		BlockType::Consumer => 1,
@@ -560,7 +670,8 @@ fn write_block(buf: &mut Vec<u8>, block: &Block) {
 			match arg {
 				Argument::String(s) => {
 					buf.push(0);
-					write_str(buf, s);
+					let id = pool.intern(s);
+					write_varint(buf, id);
 				}
 				Argument::Number(n) => {
 					buf.push(1);
@@ -575,12 +686,13 @@ fn write_block(buf: &mut Vec<u8>, block: &Block) {
 	}
 	write_varint(buf, block.arguments.len() as u64);
 	for arg in &block.arguments {
-		write_str(buf, arg);
+		let id = pool.intern(arg);
+		write_varint(buf, id);
 	}
 }
 
-fn read_block(cur: &mut Cursor<'_>) -> Option<Block> {
-	let name = cur.read_str()?.to_string();
+fn read_block(cur: &mut Cursor<'_>, pool: &[&str]) -> Option<Block> {
+	let name = read_pooled_str(cur, pool)?.to_string();
 	let r#type = match cur.read_u8()? {
 		0 => BlockType::Provider,
 		1 => BlockType::Consumer,
@@ -612,7 +724,7 @@ fn read_block(cur: &mut Cursor<'_>) -> Option<Block> {
 		let mut args = Vec::with_capacity(a_len.min(16));
 		for _ in 0..a_len {
 			let arg = match cur.read_u8()? {
-				0 => Argument::String(cur.read_str()?.to_string()),
+				0 => Argument::String(read_pooled_str(cur, pool)?.to_string()),
 				1 => {
 					Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
 						cur.read_exact::<8>()?,
@@ -631,7 +743,7 @@ fn read_block(cur: &mut Cursor<'_>) -> Option<Block> {
 	let arg_len = usize::try_from(cur.read_varint()?).ok()?;
 	let mut arguments = Vec::with_capacity(arg_len.min(64));
 	for _ in 0..arg_len {
-		arguments.push(cur.read_str()?.to_string());
+		arguments.push(read_pooled_str(cur, pool)?.to_string());
 	}
 	Some(Block {
 		name,

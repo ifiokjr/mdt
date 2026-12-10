@@ -28,16 +28,17 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::RwLock;
 
 use mdt_core::Block;
 use mdt_core::BlockType;
 use mdt_core::CodeBlockFilter;
 use mdt_core::ComparisonMode;
+use mdt_core::ConsumerEvaluator;
 use mdt_core::ExpectedContent;
 use mdt_core::ParseDiagnostic;
 use mdt_core::config::ResolvedFormatRules;
 use mdt_core::content_matches;
-use mdt_core::expected_consumer_content;
 use mdt_core::formatter_applies;
 use mdt_core::parse_source_with_diagnostics;
 use mdt_core::parse_with_diagnostics;
@@ -50,11 +51,9 @@ use mdt_core::project::is_markdown_path;
 use mdt_core::project::normalize_line_endings;
 use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
-use tokio::sync::RwLock;
-use tower_lsp_server::Client;
-use tower_lsp_server::LanguageServer;
-use tower_lsp_server::jsonrpc::Result as LspResult;
-use tower_lsp_server::ls_types::*;
+
+pub mod protocol;
+pub use protocol::*;
 
 /// State for a single open document.
 #[derive(Debug, Clone)]
@@ -358,6 +357,7 @@ pub struct MdtLanguageServer {
 	state: RwLock<WorkspaceState>,
 }
 
+#[allow(clippy::needless_pass_by_value)]
 impl MdtLanguageServer {
 	pub fn new(client: Client) -> Self {
 		Self {
@@ -366,42 +366,40 @@ impl MdtLanguageServer {
 		}
 	}
 
-	/// Scan the project from disk on the blocking thread pool so the async
-	/// runtime — and the stdio transport — keeps serving requests while the
-	/// directory walk, data-source scripts, and file reads run.
-	async fn scan_project_offload(root: &Path) -> Result<ProjectContext, String> {
-		let root = root.to_path_buf();
-		tokio::task::spawn_blocking(move || scan_project_with_config(&root))
-			.await
-			.map_err(|e| format!("scan task failed: {e}"))?
-			.map_err(|e| e.to_string())
+	fn read_state(&self) -> std::sync::RwLockReadGuard<'_, WorkspaceState> {
+		self.state
+			.read()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, WorkspaceState> {
+		self.state
+			.write()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 
 	/// Publish diagnostics for a single document.
-	async fn publish_diagnostics_for(&self, uri: &Uri) {
+	fn publish_diagnostics_for(&self, uri: &Uri) {
 		let diagnostics = {
-			let state = self.state.read().await;
+			let state = self.read_state();
 			compute_diagnostics(&state, uri)
 		};
 
 		self.client
-			.publish_diagnostics(uri.clone(), diagnostics, None)
-			.await;
+			.publish_diagnostics(uri.clone(), diagnostics, None);
 	}
 
 	/// Handle a document being opened or changed — parse it and publish
 	/// diagnostics.
-	async fn on_document_change(&self, uri: &Uri, content: String) {
+	fn on_document_change(&self, uri: &Uri, content: String) {
 		{
-			let mut state = self.state.write().await;
+			let mut state = self.write_state();
 			state.parse_document(uri, content);
 		}
-		self.publish_diagnostics_for(uri).await;
+		self.publish_diagnostics_for(uri);
 	}
-}
 
-impl LanguageServer for MdtLanguageServer {
-	async fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
+	pub fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
 		// Determine workspace root from `workspace_folders`; the deprecated
 		// `root_uri` fallback was removed in the 1.0 cleanup — clients that
 		// only send `root_uri` get cwd-based root discovery instead.
@@ -411,16 +409,10 @@ impl LanguageServer for MdtLanguageServer {
 			.and_then(|folders| folders.first())
 			.and_then(|folder| folder.uri.to_file_path().map(std::borrow::Cow::into_owned));
 
-		// Scan off the async runtime (the walk reads every managed file and
-		// may run config-declared data scripts), then apply under a short
-		// write lock.
-		let scan = match &root {
-			Some(root) => Some(Self::scan_project_offload(root).await),
-			None => None,
-		};
+		let scan = root.as_deref().map(scan_project_with_config);
 
 		{
-			let mut state = self.state.write().await;
+			let mut state = self.write_state();
 			state.root = root;
 
 			match scan {
@@ -454,7 +446,6 @@ impl LanguageServer for MdtLanguageServer {
 				})),
 				document_symbol_provider: Some(OneOf::Left(true)),
 				code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
-				..Default::default()
 			},
 			server_info: Some(ServerInfo {
 				name: "mdt-lsp".to_string(),
@@ -464,35 +455,34 @@ impl LanguageServer for MdtLanguageServer {
 		})
 	}
 
-	async fn initialized(&self, _: InitializedParams) {
+	pub fn initialized(&self, _: InitializedParams) {
 		self.client
-			.log_message(MessageType::INFO, "mdt language server initialized")
-			.await;
+			.log_message(MessageType::INFO, "mdt language server initialized");
 	}
 
-	async fn shutdown(&self) -> LspResult<()> {
+	pub fn shutdown(&self) -> LspResult<()> {
 		Ok(())
 	}
 
-	async fn did_open(&self, params: DidOpenTextDocumentParams) {
+	pub fn did_open(&self, params: DidOpenTextDocumentParams) {
 		let uri = params.text_document.uri;
 		let content = params.text_document.text;
-		self.on_document_change(&uri, content).await;
+		self.on_document_change(&uri, content);
 	}
 
-	async fn did_change(&self, params: DidChangeTextDocumentParams) {
+	pub fn did_change(&self, params: DidChangeTextDocumentParams) {
 		let uri = params.text_document.uri;
 
 		// Get the current document content to apply incremental changes to.
 		let current_content = {
-			let state = self.state.read().await;
+			let state = self.read_state();
 			state.documents.get(&uri).map(|doc| doc.content.clone())
 		};
 
 		let Some(mut content) = current_content else {
 			// Document not tracked yet — use the last change as full content.
 			if let Some(change) = params.content_changes.into_iter().next_back() {
-				self.on_document_change(&uri, change.text).await;
+				self.on_document_change(&uri, change.text);
 			}
 
 			return;
@@ -528,22 +518,22 @@ impl LanguageServer for MdtLanguageServer {
 			}
 		}
 
-		self.on_document_change(&uri, content).await;
+		self.on_document_change(&uri, content);
 	}
 
-	async fn did_save(&self, params: DidSaveTextDocumentParams) {
+	pub fn did_save(&self, params: DidSaveTextDocumentParams) {
 		let uri = &params.text_document.uri;
 		let is_config = uri.path().as_str().ends_with("mdt.toml");
 
 		if is_config {
 			// Config changed — full rescan needed for data and exclude
-			// changes. Scan off the runtime, then apply under a short lock.
-			let root = { self.state.read().await.root.clone() };
+			// changes.
+			let root = { self.read_state().root.clone() };
 
 			if let Some(root) = root {
-				match Self::scan_project_offload(&root).await {
+				match scan_project_with_config(&root) {
 					Ok(ctx) => {
-						let mut state = self.state.write().await;
+						let mut state = self.write_state();
 						state.apply_scan(ctx);
 					}
 					Err(e) => tracing::error!("failed to scan project: {e}"),
@@ -552,37 +542,37 @@ impl LanguageServer for MdtLanguageServer {
 		} else {
 			// Incrementally update this document's providers/consumers.
 			{
-				let mut state = self.state.write().await;
+				let mut state = self.write_state();
 				state.update_document_in_project(uri);
 			}
 		}
 
-		self.publish_diagnostics_for(uri).await;
+		self.publish_diagnostics_for(uri);
 	}
 
-	async fn did_close(&self, params: DidCloseTextDocumentParams) {
+	pub fn did_close(&self, params: DidCloseTextDocumentParams) {
 		let uri = params.text_document.uri;
 		{
-			let mut state = self.state.write().await;
+			let mut state = self.write_state();
 			state.documents.remove(&uri);
 		}
 		// Clear diagnostics for the closed document.
-		self.client.publish_diagnostics(uri, Vec::new(), None).await;
+		self.client.publish_diagnostics(uri, Vec::new(), None);
 	}
 
-	async fn hover(&self, params: HoverParams) -> LspResult<Option<Hover>> {
+	pub fn hover(&self, params: HoverParams) -> LspResult<Option<Hover>> {
 		let uri = &params.text_document_position_params.text_document.uri;
 		let position = params.text_document_position_params.position;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		Ok(compute_hover(&state, uri, position))
 	}
 
-	async fn completion(&self, params: CompletionParams) -> LspResult<Option<CompletionResponse>> {
+	pub fn completion(&self, params: CompletionParams) -> LspResult<Option<CompletionResponse>> {
 		let uri = &params.text_document_position.text_document.uri;
 		let position = params.text_document_position.position;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		let items = compute_completions(&state, uri, position);
 
 		if items.is_empty() {
@@ -592,24 +582,24 @@ impl LanguageServer for MdtLanguageServer {
 		}
 	}
 
-	async fn goto_definition(
+	pub fn goto_definition(
 		&self,
 		params: GotoDefinitionParams,
 	) -> LspResult<Option<GotoDefinitionResponse>> {
 		let uri = &params.text_document_position_params.text_document.uri;
 		let position = params.text_document_position_params.position;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		Ok(compute_goto_definition(&state, uri, position))
 	}
 
-	async fn document_symbol(
+	pub fn document_symbol(
 		&self,
 		params: DocumentSymbolParams,
 	) -> LspResult<Option<DocumentSymbolResponse>> {
 		let uri = &params.text_document.uri;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		let symbols = compute_document_symbols(&state, uri);
 
 		if symbols.is_empty() {
@@ -619,11 +609,11 @@ impl LanguageServer for MdtLanguageServer {
 		}
 	}
 
-	async fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
+	pub fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
 		let uri = &params.text_document.uri;
 		let range = params.range;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		let actions = compute_code_actions(&state, uri, range);
 
 		if actions.is_empty() {
@@ -633,31 +623,31 @@ impl LanguageServer for MdtLanguageServer {
 		}
 	}
 
-	async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
+	pub fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
 		let uri = &params.text_document_position.text_document.uri;
 		let position = params.text_document_position.position;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		Ok(compute_references(&state, uri, position))
 	}
 
-	async fn prepare_rename(
+	pub fn prepare_rename(
 		&self,
 		params: TextDocumentPositionParams,
 	) -> LspResult<Option<PrepareRenameResponse>> {
 		let uri = &params.text_document.uri;
 		let position = params.position;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		Ok(compute_prepare_rename(&state, uri, position))
 	}
 
-	async fn rename(&self, params: RenameParams) -> LspResult<Option<WorkspaceEdit>> {
+	pub fn rename(&self, params: RenameParams) -> LspResult<Option<WorkspaceEdit>> {
 		let uri = &params.text_document_position.text_document.uri;
 		let position = params.text_document_position.position;
 		let new_name = &params.new_name;
 
-		let state = self.state.read().await;
+		let state = self.read_state();
 		Ok(compute_rename(&state, uri, position, new_name))
 	}
 }
@@ -679,13 +669,24 @@ fn expected_block_content(
 	doc: &DocumentState,
 	block: &Block,
 ) -> (String, ExpectedContent) {
+	let mut evaluator = ConsumerEvaluator::new(ctx);
+	let file = document_path(uri);
+	expected_block_content_with_evaluator(&mut evaluator, &file, doc, block)
+}
+
+fn expected_block_content_with_evaluator(
+	evaluator: &mut ConsumerEvaluator<'_>,
+	file: &Path,
+	doc: &DocumentState,
+	block: &Block,
+) -> (String, ExpectedContent) {
 	let consumer = ConsumerEntry {
 		block: block.clone(),
 		// The path decides markdown vs source-file closing-tag prefixes.
-		file: document_path(uri),
+		file: file.to_path_buf(),
 		content: extract_content_between_tags(&doc.content, block),
 	};
-	let expected = expected_consumer_content(ctx, &consumer, &doc.content);
+	let expected = evaluator.expected_content(&consumer, &doc.content);
 	// mdt compares LF text; editors may hold CRLF.
 	(normalize_line_endings(&consumer.content), expected)
 }
@@ -696,13 +697,6 @@ fn document_path(uri: &Uri) -> PathBuf {
 		|| PathBuf::from(uri.path().as_str()),
 		std::borrow::Cow::into_owned,
 	)
-}
-
-/// Whether stale checks for this document can match `mdt check`. With a
-/// `[[formatters]]` entry for the file, `mdt check` compares formatted
-/// output, which the language server does not compute on every keystroke.
-fn can_check_staleness(ctx: &ProjectContext, uri: &Uri) -> bool {
-	!formatter_applies(ctx, &document_path(uri))
 }
 
 /// The LSP position of a byte offset in `content`. LSP counts characters in
@@ -744,7 +738,6 @@ fn stale_diagnostic(block: &Block, expected: &str) -> Diagnostic {
 			"block_name": block.name,
 			"expected_content": expected,
 		})),
-		..Default::default()
 	}
 }
 
@@ -861,12 +854,15 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 		.filter_map(parse_diagnostic_to_lsp)
 		.collect();
 	let is_template = uri.path().as_str().ends_with(".t.md");
-	let check_staleness = can_check_staleness(&state.ctx, uri);
+	let doc_path = document_path(uri);
+	let check_staleness = !formatter_applies(&state.ctx, &doc_path);
+	let mut evaluator = ConsumerEvaluator::new(&state.ctx);
 
 	for block in &doc.blocks {
 		match block.r#type {
 			BlockType::Consumer | BlockType::Inline => {
-				let (current, expected) = expected_block_content(&state.ctx, uri, doc, block);
+				let (current, expected) =
+					expected_block_content_with_evaluator(&mut evaluator, &doc_path, doc, block);
 				match expected {
 					ExpectedContent::Rendered(expected) => {
 						if check_staleness
@@ -1158,8 +1154,7 @@ fn compute_completions(
 	// cursor.
 	let line_idx = position.line as usize;
 
-	let lines: Vec<&str> = doc.content.lines().collect();
-	let Some(line) = lines.get(line_idx) else {
+	let Some(line) = doc.content.lines().nth(line_idx) else {
 		return Vec::new();
 	};
 
@@ -1416,6 +1411,12 @@ fn compute_code_actions(
 		return Vec::new();
 	};
 
+	let doc_path = document_path(uri);
+	if formatter_applies(&state.ctx, &doc_path) {
+		return Vec::new();
+	}
+
+	let mut evaluator = ConsumerEvaluator::new(&state.ctx);
 	let mut actions = Vec::new();
 
 	for block in &doc.blocks {
@@ -1434,12 +1435,8 @@ fn compute_code_actions(
 			continue;
 		}
 
-		if !can_check_staleness(&state.ctx, uri) {
-			continue;
-		}
-
 		let (current, ExpectedContent::Rendered(expected)) =
-			expected_block_content(&state.ctx, uri, doc, block)
+			expected_block_content_with_evaluator(&mut evaluator, &doc_path, doc, block)
 		else {
 			continue;
 		};
@@ -1474,9 +1471,7 @@ fn compute_code_actions(
 			diagnostics: Some(vec![diagnostic]),
 			edit: Some(WorkspaceEdit {
 				changes: Some(changes),
-				..Default::default()
 			}),
-			..Default::default()
 		}));
 	}
 
@@ -1763,7 +1758,8 @@ fn compute_rename(
 		}
 	}
 
-	// For consumer files not currently open.
+	// For consumer files not currently open — read each unique file at most once.
+	let mut disk_cache: HashMap<&Path, Option<String>> = HashMap::new();
 	for consumer in &state.ctx.project.consumers {
 		if consumer.block.name != *old_name {
 			continue;
@@ -1773,10 +1769,13 @@ fn compute_rename(
 
 		if let Some(consumer_uri) = consumer_uri_opt {
 			if !state.documents.contains_key(&consumer_uri) {
-				if let Ok(content) = std::fs::read_to_string(&consumer.file) {
+				let content = disk_cache
+					.entry(consumer.file.as_path())
+					.or_insert_with(|| std::fs::read_to_string(&consumer.file).ok());
+				if let Some(content) = content.as_deref() {
 					let mut edits = Vec::new();
 
-					let open_text = extract_tag_text(&content, &consumer.block.opening);
+					let open_text = extract_tag_text(content, &consumer.block.opening);
 					if let Some(range) = find_name_range_in_tag(
 						open_text,
 						to_lsp_position(&consumer.block.opening.start),
@@ -1788,7 +1787,7 @@ fn compute_rename(
 						});
 					}
 
-					let close_text = extract_tag_text(&content, &consumer.block.closing);
+					let close_text = extract_tag_text(content, &consumer.block.closing);
 					if let Some(range) = find_name_range_in_tag(
 						close_text,
 						to_lsp_position(&consumer.block.closing.start),
@@ -1813,7 +1812,6 @@ fn compute_rename(
 	} else {
 		Some(WorkspaceEdit {
 			changes: Some(changes),
-			..Default::default()
 		})
 	}
 }
@@ -1830,16 +1828,12 @@ fn init_tracing() {
 
 /// Start the LSP server on stdin/stdout. This is used by both the standalone
 /// `mdt-lsp` binary and the `mdt lsp` CLI subcommand.
-pub async fn run_server() {
+pub fn run_server() {
 	init_tracing();
 
-	let stdin = tokio::io::stdin();
-	let stdout = tokio::io::stdout();
-
-	let (service, socket) = tower_lsp_server::LspService::new(MdtLanguageServer::new);
-	tower_lsp_server::Server::new(stdin, stdout, socket)
-		.serve(service)
-		.await;
+	let stdin = std::io::stdin();
+	let stdout = std::io::stdout();
+	serve_io(stdin.lock(), stdout);
 }
 
 #[cfg(test)]

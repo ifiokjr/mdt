@@ -24,9 +24,7 @@ memchr = { default-features = false, version = "^2" }
 miette = { default-features = false, version = "^7" }
 minijinja = { default-features = false, version = "^3" }
 notify = { default-features = false, version = "^8" }
-owo-colors = { default-features = false, version = "^4" }
 predicates = { default-features = false, version = "^3" }
-rmcp = { default-features = false, version = "3.11.0" }
 rstest = { default-features = false, version = "^0.28" }
 serde = { default-features = false, version = "^1" }
 serde_json = { default-features = false, version = "^1" }
@@ -34,9 +32,7 @@ similar-asserts = { default-features = false, version = "2.0.0" }
 supports-color = { default-features = false, version = "^3" }
 tempfile = { default-features = false, version = "^3" }
 thiserror = { default-features = false, version = "^2" }
-tokio = { default-features = false, version = "^1" }
 toml = { default-features = false, version = "^1" }
-tower-lsp-server = { default-features = false, version = "^0.23" }
 tracing = { default-features = false, version = "^0.1", features = ["attributes"] }
 tracing-test = { default-features = false, version = "^0.2" }
 unicode-width = { default-features = false, version = "^0.2" }
@@ -46,12 +42,21 @@ mdt_core = { path = "./mdt_core", version = "0.9.9" }
 mdt_lsp = { path = "./mdt_lsp", version = "0.9.9" }
 mdt_mcp = { path = "./mdt_mcp", version = "0.9.9" }
 
-# Smaller and slightly faster release binaries for the published CLI:
-# cross-crate inlining through thin LTO, one codegen unit, and no symbols.
+# Compact, fast release binaries: fat LTO, single codegen unit, panic=abort,
+# and size optimization for cold CLI/protocol/dependency code while keeping
+# the hot scanning/parsing/rendering core (`mdt_core`, `memchr`) at full -O3.
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
+
+[profile.release.package.mdt_core]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
 
 [workspace.metadata.bin]
 cargo-semver-checks = { version = "0.48.0" }

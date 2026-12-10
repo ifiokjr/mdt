@@ -15,7 +15,7 @@ description = "Core engine for mdt — lexer, parser, scanner, and template engi
 [dependencies]
 memchr = { workspace = true, default-features = true }
 miette = { workspace = true, default-features = true }
-minijinja = { workspace = true, default-features = true, features = ["serde"] }
+minijinja = { workspace = true, default-features = false, features = ["builtins", "serde", "std_collections", "adjacent_loop_items"] }
 serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = { workspace = true, default-features = true }
 thiserror = { workspace = true, default-features = true }
