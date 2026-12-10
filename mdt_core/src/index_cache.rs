@@ -310,11 +310,7 @@ const FLAG_HAS_PROVIDERS: u8 = 1 << 1;
 const FLAG_HAS_CONSUMERS: u8 = 1 << 2;
 const FLAG_HAS_DIAGNOSTICS: u8 = 1 << 3;
 
-fn encode_binary_index(
-	project_key: &str,
-	generation: u64,
-	entries: &[CachedFileEntry],
-) -> Vec<u8> {
+fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFileEntry]) -> Vec<u8> {
 	let mut buf = Vec::with_capacity(entries.len().saturating_mul(64).max(256));
 	buf.extend_from_slice(BINARY_MAGIC);
 	buf.extend_from_slice(&BINARY_FORMAT_VERSION.to_le_bytes());
@@ -413,8 +409,8 @@ fn decode_binary_index(
 			None
 		};
 
-		let has_any = (flags & (FLAG_HAS_PROVIDERS | FLAG_HAS_CONSUMERS | FLAG_HAS_DIAGNOSTICS))
-			!= 0;
+		let has_any =
+			(flags & (FLAG_HAS_PROVIDERS | FLAG_HAS_CONSUMERS | FLAG_HAS_DIAGNOSTICS)) != 0;
 		let file_path = if has_any {
 			Some(path_from_rel_key(root, &rel_key))
 		} else {
@@ -617,9 +613,11 @@ fn read_block(cur: &mut Cursor<'_>) -> Option<Block> {
 		for _ in 0..a_len {
 			let arg = match cur.read_u8()? {
 				0 => Argument::String(cur.read_str()?.to_string()),
-				1 => Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
-					cur.read_exact::<8>()?,
-				)))),
+				1 => {
+					Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
+						cur.read_exact::<8>()?,
+					))))
+				}
 				2 => Argument::Boolean(cur.read_u8()? != 0),
 				_ => return None,
 			};

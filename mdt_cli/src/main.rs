@@ -464,10 +464,7 @@ fn scan(args: &MdtCli, root: &Path) -> Result<ProjectContext, Box<dyn std::error
 
 			for name in names {
 				let entry = &ctx.project.providers[name];
-				println!(
-					"    @{name} ({})",
-					relative_display_path(&entry.file, root)
-				);
+				println!("    @{name} ({})", relative_display_path(&entry.file, root));
 			}
 		}
 	}
@@ -1790,10 +1787,7 @@ fn run_list(
 			let rel = relative_display_path(&entry.file, root);
 			let line = entry.block.opening.start.line;
 			let consumer_count = consumer_counts.get(name.as_str()).copied().unwrap_or(0);
-			writeln!(
-				out,
-				"  @{name} {rel}:{line} ({consumer_count} consumer(s))"
-			)?;
+			writeln!(out, "  @{name} {rel}:{line} ({consumer_count} consumer(s))")?;
 		}
 	}
 
