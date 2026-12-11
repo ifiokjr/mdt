@@ -401,14 +401,14 @@ dependencies = [
 
 [[package]]
 name = "mdt_book"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "mdt_core",
 ]
 
 [[package]]
 name = "mdt_cli"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "mdt_core"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "insta",
  "memchr",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "mdt_lsp"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "insta",
  "mdt_core",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "mdt_mcp"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "mdt_core",
  "miette",
