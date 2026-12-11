@@ -55,37 +55,32 @@ use std::path::PathBuf;
 
 use mdt_core::project::ValidationOptions;
 use mdt_core::project::resolve_root;
-use rmcp::RoleServer;
-use rmcp::ServerHandler;
-use rmcp::ServiceExt;
-use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::CallToolResult;
-use rmcp::model::Implementation;
-use rmcp::model::ServerCapabilities;
-use rmcp::model::ServerConfig;
-use rmcp::schemars;
-use rmcp::serde;
-use rmcp::tool;
-use rmcp::tool_handler;
-use rmcp::tool_router;
-use rmcp::transport::IntoTransport;
 use serde::Deserialize;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt;
 
 use crate::confine::RootRequirement;
 use crate::confine::confine_root;
+pub use crate::protocol::CallToolResult;
+pub use crate::protocol::ContentBlock;
+pub use crate::protocol::Implementation;
+pub use crate::protocol::Parameters;
+pub use crate::protocol::ServerCapabilities;
+pub use crate::protocol::ServerInfo;
+pub use crate::protocol::TextContent;
+pub use crate::protocol::Tool;
+pub use crate::protocol::ToolAnnotations;
+pub use crate::protocol::ToolRouter;
+pub use crate::protocol::ToolsCapability;
 use crate::response::ToolError;
 
 mod confine;
+mod protocol;
 mod response;
 mod reuse;
 mod tools;
 
 /// Validation switches mirroring the `mdt` CLI's `--ignore-*` flags.
 /// Diagnostics they silence are left out of `diagnostics` entirely.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ValidationParam {
 	/// Do not report unclosed blocks (`--ignore-unclosed-blocks`).
@@ -117,7 +112,7 @@ impl From<ValidationParam> for ValidationOptions {
 }
 
 /// Parameters for `mdt_check`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CheckParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -128,7 +123,7 @@ pub struct CheckParam {
 }
 
 /// Parameters for `mdt_update`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -146,7 +141,7 @@ pub struct UpdateParam {
 }
 
 /// Parameters for `mdt_doctor`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct DoctorParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -157,7 +152,7 @@ pub struct DoctorParam {
 }
 
 /// Parameters for `mdt_info`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct InfoParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -166,7 +161,7 @@ pub struct InfoParam {
 }
 
 /// Parameters for `mdt_list`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -181,7 +176,7 @@ pub struct ListParam {
 }
 
 /// Parameters for tools that look up one block by name.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BlockParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -192,7 +187,7 @@ pub struct BlockParam {
 }
 
 /// Parameters for `mdt_init`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct InitParam {
 	/// Directory to initialize: absolute, or relative to the server root.
 	/// Must resolve inside the server root; created when missing. Defaults
@@ -201,7 +196,7 @@ pub struct InitParam {
 }
 
 /// Parameters for `mdt_find_reuse`.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ReuseParam {
 	/// Project root: absolute, or relative to the server root. Must resolve
 	/// to an existing directory inside the server root. Defaults to the
@@ -216,7 +211,6 @@ pub struct ReuseParam {
 	/// Maximum number of candidates to return. Values outside 1–20 are
 	/// clamped.
 	#[serde(default = "default_reuse_limit")]
-	#[schemars(range(min = 1, max = 20))]
 	pub limit: usize,
 }
 
@@ -258,21 +252,11 @@ const SERVER_INSTRUCTIONS: &str =
 /// The MCP server for mdt.
 #[derive(Debug, Clone)]
 pub struct MdtMcpServer {
-	pub tool_router: ToolRouter<Self>,
+	pub tool_router: ToolRouter,
 	/// Canonical directory that every tool path must resolve within.
 	base_root: PathBuf,
 }
 
-#[tool_handler]
-impl ServerHandler for MdtMcpServer {
-	fn get_info(&self) -> ServerConfig {
-		ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-			.with_server_info(Implementation::new("mdt", env!("CARGO_PKG_VERSION")))
-			.with_instructions(SERVER_INSTRUCTIONS)
-	}
-}
-
-#[tool_router]
 impl MdtMcpServer {
 	/// Build a server confined to the current directory.
 	pub fn new() -> Self {
@@ -294,184 +278,110 @@ impl MdtMcpServer {
 			.canonicalize()
 			.unwrap_or_else(|_| resolve_root(Some(&base_root)));
 		Self {
-			tool_router: Self::tool_router(),
+			tool_router: ToolRouter,
 			base_root,
 		}
 	}
 
+	/// Return MCP server capabilities, identity, and usage instructions.
+	#[must_use]
+	pub fn get_info(&self) -> ServerInfo {
+		ServerInfo {
+			protocol_version: protocol::DEFAULT_PROTOCOL_VERSION.to_string(),
+			capabilities: ServerCapabilities {
+				tools: Some(ToolsCapability::default()),
+			},
+			server_info: Implementation {
+				name: "mdt".to_string(),
+				version: env!("CARGO_PKG_VERSION").to_string(),
+			},
+			instructions: Some(SERVER_INSTRUCTIONS.to_string()),
+		}
+	}
+
 	/// Confine `path` to the server root, then run `operation` with the
-	/// resolved project root on the blocking thread pool, so the stdio
-	/// transport keeps serving requests during directory walks, data scripts,
-	/// and formatter subprocesses. A [`ToolError`] becomes an `isError`
-	/// result for `action`.
-	async fn run_tool<F>(
+	/// resolved project root. A [`ToolError`] becomes an `isError` result for
+	/// `action`.
+	fn run_tool<F>(
 		&self,
 		action: &'static str,
-		path: Option<String>,
+		path: Option<&str>,
 		requirement: RootRequirement,
 		operation: F,
 	) -> CallToolResult
 	where
-		F: FnOnce(PathBuf) -> Result<CallToolResult, ToolError> + Send + 'static,
+		F: FnOnce(PathBuf) -> Result<CallToolResult, ToolError>,
 	{
-		let base_root = self.base_root.clone();
-		let outcome = tokio::task::spawn_blocking(move || {
-			operation(confine_root(&base_root, path.as_deref(), requirement)?)
-		})
-		.await;
+		let root = match confine_root(&self.base_root, path, requirement) {
+			Ok(root) => root,
+			Err(error) => return error.into_result(action),
+		};
 
-		match outcome {
-			Ok(Ok(result)) => result,
-			Ok(Err(error)) => error.into_result(action),
-			Err(error) => {
-				ToolError::new(
-					"mdt::internal",
-					format!("the `{action}` tool failed: {error}"),
-				)
-				.into_result(action)
-			}
+		match operation(root) {
+			Ok(result) => result,
+			Err(error) => error.into_result(action),
 		}
 	}
 
-	#[tool(
-		name = "mdt_check",
-		description = "Check that every consumer block matches its provider, exactly like `mdt \
-		               check`. Read-only. Returns JSON with `ok` (false on stale consumers, \
-		               formatter-only stale files, render errors, orphan consumers, or validation \
-		               errors), `summary`, `stale`, `stale_files`, `render_errors`, `orphans` \
-		               (with suggested provider names), `diagnostics` (parser and validation \
-		               errors and warnings), `warnings` (undefined template variables), and \
-		               `missing_provider_names`.",
-		annotations(read_only_hint = true)
-	)]
-	async fn check(&self, Parameters(params): Parameters<CheckParam>) -> CallToolResult {
+	pub(crate) fn check(&self, Parameters(params): Parameters<CheckParam>) -> CallToolResult {
 		let options = ValidationOptions::from(params.validation);
 		self.run_tool(
 			"check",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| tools::check(&root, &options),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_doctor",
-		description = "Run the same health checks as `mdt doctor` to diagnose an mdt project. \
-		               Read-only. Checks config discovery and parsing, data sources, template \
-		               layout, duplicate providers, orphan consumers, unused providers, parser \
-		               diagnostics, consumer sync, and cache health. Returns JSON with `ok` \
-		               (false when any check fails), `summary`, `counts` (`pass`, `warn`, `fail`, \
-		               `skip`), and `checks`; each check carries `id`, `title`, `status` (`pass`, \
-		               `warn`, `fail`, or `skip`), `message`, and an optional `hint` describing \
-		               the fix.",
-		annotations(read_only_hint = true)
-	)]
-	async fn doctor(&self, Parameters(params): Parameters<DoctorParam>) -> CallToolResult {
+	pub(crate) fn doctor(&self, Parameters(params): Parameters<DoctorParam>) -> CallToolResult {
 		let options = ValidationOptions::from(params.validation);
 		self.run_tool(
 			"doctor",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| Ok(tools::doctor(&root, &options)),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_info",
-		description = "Inspect a project the same way `mdt info` does. Read-only. Returns JSON \
-		               with `ok`, `summary`, and the report sections at the top level: `project` \
-		               (root and resolved config), `blocks` (provider, consumer, orphan, and \
-		               unused counts), `data` (namespaces and their sources), `templates` \
-		               (configured dirs, canonical hints, discovered files), `diagnostics` \
-		               (totals and missing provider names), and `cache` (artifact state, schema \
-		               compatibility, and reuse telemetry).",
-		annotations(read_only_hint = true)
-	)]
-	async fn info(&self, Parameters(params): Parameters<InfoParam>) -> CallToolResult {
+	pub(crate) fn info(&self, Parameters(params): Parameters<InfoParam>) -> CallToolResult {
 		self.run_tool(
 			"info",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| tools::info(&root, &ValidationOptions::default()),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_update",
-		description = "Write the latest provider content into every stale consumer block, exactly \
-		               like `mdt update`. With `dry_run: true`, reports what would change without \
-		               writing. With `block_names`, syncs only consumers of those blocks (the \
-		               scan stays project-wide; validation still gates on every error). Refuses \
-		               to write when validation errors exist (isError, code `mdt::validation`, \
-		               with `diagnostics`); an unknown block name is isError with code \
-		               `mdt::block_not_found` and suggested provider names. Returns JSON with \
-		               `ok` (false when a consumer failed to render), `summary`, `dry_run`, \
-		               `block_names`, `updated_count`, `updated_files`, `render_errors` \
-		               (consumers left unchanged), `diagnostics`, `warnings`, and \
-		               `missing_provider_names`.",
-		annotations(
-			read_only_hint = false,
-			destructive_hint = true,
-			idempotent_hint = true
-		)
-	)]
-	async fn update(&self, Parameters(params): Parameters<UpdateParam>) -> CallToolResult {
+	pub(crate) fn update(&self, Parameters(params): Parameters<UpdateParam>) -> CallToolResult {
 		let options = ValidationOptions::from(params.validation);
 		let dry_run = params.dry_run;
 		let block_names = params.block_names.unwrap_or_default();
 		self.run_tool(
 			"update",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| tools::update(&root, &options, dry_run, &block_names),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_list",
-		description = "List every provider and consumer block. Read-only. Providers carry \
-		               location and `consumer_count`; their bodies are omitted unless \
-		               `include_content` is true (use mdt_get_block for one block). Consumers \
-		               carry `type` (`consumer` or `inline`), location, transformers, arguments, \
-		               and `status` (`current`, `stale`, `render_error`, or `orphan`), computed \
-		               exactly as `mdt check` does. Also returns `diagnostics`; `ok` is false \
-		               when any is an error.",
-		annotations(read_only_hint = true)
-	)]
-	async fn list(&self, Parameters(params): Parameters<ListParam>) -> CallToolResult {
+	pub(crate) fn list(&self, Parameters(params): Parameters<ListParam>) -> CallToolResult {
 		let options = ValidationOptions::from(params.validation);
 		let include_content = params.include_content;
 		self.run_tool(
 			"list",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| tools::list(&root, &options, include_content),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_find_reuse",
-		description = "Find existing providers to reuse before creating a new one. Read-only. \
-		               With `block_name`, ranks providers by name: exact, then equal up to case \
-		               and `-`/`_` separators, then prefix, substring, and close spellings; \
-		               unrelated providers are left out. With `content_query`, also matches \
-		               providers whose body contains the text. Without either, lists providers by \
-		               consumer count. Each candidate carries `match`, `consumer_count`, and the \
-		               markdown and code files that already consume it.",
-		annotations(read_only_hint = true)
-	)]
-	async fn find_reuse(&self, Parameters(params): Parameters<ReuseParam>) -> CallToolResult {
+	pub(crate) fn find_reuse(&self, Parameters(params): Parameters<ReuseParam>) -> CallToolResult {
 		let block_name = non_blank(params.block_name);
 		let content_query = non_blank(params.content_query);
 		let limit = params.limit.clamp(1, 20);
 		self.run_tool(
 			"find_reuse",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| {
 				tools::find_reuse(
@@ -484,74 +394,36 @@ impl MdtMcpServer {
 				)
 			},
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_get_block",
-		description = "Get one block by name. Read-only. Returns `provider` (raw content, content \
-		               rendered with project data, parameters, and consumer count; null when no \
-		               provider has the name) and `consumers`: every consumer and inline block \
-		               with the name, with its `current_content` and `status` exactly as `mdt \
-		               check` computes it. `ok` is false when the provider or a consumer fails to \
-		               render, or when the consumers have no provider.",
-		annotations(read_only_hint = true)
-	)]
-	async fn get_block(&self, Parameters(params): Parameters<BlockParam>) -> CallToolResult {
+	pub(crate) fn get_block(&self, Parameters(params): Parameters<BlockParam>) -> CallToolResult {
 		let block_name = params.block_name;
 		self.run_tool(
 			"get_block",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| tools::get_block(&root, &block_name),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_preview",
-		description = "Preview what `mdt update` would write for a provider. Read-only. Returns \
-		               the provider template and its rendering with project data, and for each \
-		               consumer its `current_content` next to `rendered_content` (after data, \
-		               arguments, transformers, and padding; before `[[formatters]]`) and its \
-		               `status`. `ok` is false when rendering fails.",
-		annotations(read_only_hint = true)
-	)]
-	async fn preview(&self, Parameters(params): Parameters<BlockParam>) -> CallToolResult {
+	pub(crate) fn preview(&self, Parameters(params): Parameters<BlockParam>) -> CallToolResult {
 		let block_name = params.block_name;
 		self.run_tool(
 			"preview",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::ExistingDirectory,
 			move |root| tools::preview(&root, &block_name),
 		)
-		.await
 	}
 
-	#[tool(
-		name = "mdt_init",
-		description = "Initialize mdt exactly like `mdt init`, adding only what is missing: an \
-		               annotated `mdt.toml`, a sample `greeting` provider in \
-		               `.templates/template.t.md` (unless providers exist), a synced `readme.md` \
-		               when the project has no README, and `.mdt/` in `.gitignore` for git \
-		               repositories. Never overwrites files. Returns the `config`, `sample`, and \
-		               `gitignore` outcomes, `written_files` (relative to the initialized root), \
-		               and `next_steps`.",
-		annotations(
-			read_only_hint = false,
-			destructive_hint = false,
-			idempotent_hint = true
-		)
-	)]
-	async fn init(&self, Parameters(params): Parameters<InitParam>) -> CallToolResult {
+	pub(crate) fn init(&self, Parameters(params): Parameters<InitParam>) -> CallToolResult {
 		let base_root = self.base_root.clone();
 		self.run_tool(
 			"init",
-			params.path,
+			params.path.as_deref(),
 			RootRequirement::Creatable,
 			move |root| tools::init(&base_root, &root),
 		)
-		.await
 	}
 }
 
@@ -566,32 +438,28 @@ impl Default for MdtMcpServer {
 mod __tests;
 
 /// Start the MCP server on stdin/stdout, serving the current directory.
-pub async fn run_server() {
-	run_server_in(resolve_root(None)).await;
+pub fn run_server() {
+	run_server_in(resolve_root(None));
 }
 
 /// Start the MCP server on stdin/stdout, serving `root`: every tool `path`
 /// must resolve inside it (`mdt mcp --path <dir>`).
-pub async fn run_server_in(root: PathBuf) {
-	serve_in(root, rmcp::transport::io::stdio()).await;
+pub fn run_server_in(root: PathBuf) {
+	let stdin = std::io::stdin();
+	let stdout = std::io::stdout();
+	serve_in(root, stdin.lock(), stdout);
 }
 
-/// Serve the tools for `root` on `transport` until the client disconnects.
-async fn serve_in<T, E, A>(root: PathBuf, transport: T)
+/// Serve the tools for `root` on `reader`/`writer` until the client disconnects.
+pub(crate) fn serve_in<R, W>(root: PathBuf, reader: R, writer: W)
 where
-	T: IntoTransport<RoleServer, E, A>,
-	E: std::error::Error + Send + Sync + 'static,
+	R: std::io::BufRead,
+	W: std::io::Write,
 {
 	init_tracing();
 
-	match MdtMcpServer::with_base_root(root).serve(transport).await {
-		Ok(running) => {
-			if let Err(error) = running.waiting().await {
-				tracing::error!("mdt MCP server stopped unexpectedly: {error}");
-			}
-		}
-		Err(error) => tracing::error!("failed to start the mdt MCP server: {error}"),
-	}
+	let server = MdtMcpServer::with_base_root(root);
+	protocol::serve_io(&server, reader, writer);
 }
 
 /// Log to stderr, filtered by `MDT_LOG` (default `info`).
@@ -600,13 +468,7 @@ where
 /// That subscriber keeps receiving the server's events, so finding one
 /// already installed is expected, not an error.
 fn init_tracing() {
-	let filter = EnvFilter::try_from_env("MDT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-	let installed = fmt::Subscriber::builder()
-		.with_env_filter(filter)
-		.with_writer(std::io::stderr)
-		.try_init();
-
-	if let Err(error) = installed {
-		tracing::debug!("keeping the existing tracing subscriber: {error}");
+	if !mdt_core::logging::init_env_logging("MDT_LOG", Some("info")) {
+		tracing::debug!("keeping the existing tracing subscriber");
 	}
 }

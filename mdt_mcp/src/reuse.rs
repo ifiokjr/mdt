@@ -66,6 +66,15 @@ pub(crate) fn match_name(query: &str, name: &str) -> Option<NameMatch> {
 
 /// Whether `content` contains `query`, ignoring case.
 pub(crate) fn content_contains(content: &str, query: &str) -> bool {
+	if query.is_empty() {
+		return true;
+	}
+	if content.is_ascii() && query.is_ascii() {
+		return content
+			.as_bytes()
+			.windows(query.len())
+			.any(|window| window.eq_ignore_ascii_case(query.as_bytes()));
+	}
 	content.to_lowercase().contains(&query.to_lowercase())
 }
 

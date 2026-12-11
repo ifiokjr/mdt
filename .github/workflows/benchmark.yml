@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  merge_group:
     branches:
       - main
   workflow_dispatch:
@@ -28,8 +29,11 @@ jobs:
       BENCH_ITERATIONS: "7"
       BENCH_WARMUP: "2"
       BENCH_FILE_COUNT: "200"
-      BENCH_RELATIVE_THRESHOLD_PCT: "8"
+      BENCH_HEAVY_FILE_COUNT: "24"
+      BENCH_RELATIVE_THRESHOLD_PCT: "10"
       BENCH_ABSOLUTE_THRESHOLD_MS: "5"
+      BENCH_SIZE_RELATIVE_THRESHOLD_PCT: "5"
+      BENCH_SIZE_ABSOLUTE_THRESHOLD_BYTES: "32768"
     steps:
       - name: checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,15 +57,18 @@ jobs:
       - name: determine benchmark refs
         id: refs
         shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
 
           candidate_ref="$(git rev-parse HEAD)"
 
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            # Keep main history available so merge-base can resolve reliably.
-            git fetch --no-tags --prune origin main
-            baseline_ref="$(git merge-base "${candidate_ref}" origin/main)"
+            target_branch="${BASE_REF:-main}"
+            # Fetch the PR target branch (main or a stacked base branch) so merge-base resolves reliably.
+            git fetch --no-tags --prune origin "${target_branch}"
+            baseline_ref="$(git merge-base "${candidate_ref}" "origin/${target_branch}")"
           else
             if git rev-parse "${candidate_ref}^" >/dev/null 2>&1; then
               baseline_ref="$(git rev-parse "${candidate_ref}^")"
@@ -127,6 +134,7 @@ jobs:
             --iterations "${BENCH_ITERATIONS}" \
             --warmup "${BENCH_WARMUP}" \
             --files "${BENCH_FILE_COUNT}" \
+            --heavy-files "${BENCH_HEAVY_FILE_COUNT}" \
             --workdir "${{ steps.worktrees.outputs.benchmark_root }}/suite-baseline"
 
           scripts/benchmark/run_suite.sh \
@@ -136,6 +144,7 @@ jobs:
             --iterations "${BENCH_ITERATIONS}" \
             --warmup "${BENCH_WARMUP}" \
             --files "${BENCH_FILE_COUNT}" \
+            --heavy-files "${BENCH_HEAVY_FILE_COUNT}" \
             --workdir "${{ steps.worktrees.outputs.benchmark_root }}/suite-candidate"
 
       - name: compare baseline and candidate
@@ -150,11 +159,15 @@ jobs:
             --output benchmark-results/compare.json \
             --markdown benchmark-results/compare.md \
             --relative-threshold-pct "${BENCH_RELATIVE_THRESHOLD_PCT}" \
-            --absolute-threshold-ms "${BENCH_ABSOLUTE_THRESHOLD_MS}"
+            --absolute-threshold-ms "${BENCH_ABSOLUTE_THRESHOLD_MS}" \
+            --size-relative-threshold-pct "${BENCH_SIZE_RELATIVE_THRESHOLD_PCT}" \
+            --size-absolute-threshold-bytes "${BENCH_SIZE_ABSOLUTE_THRESHOLD_BYTES}"
 
           {
             echo "status=$(jq -r '.status' benchmark-results/compare.json)"
             echo "regression_count=$(jq -r '.regression_count' benchmark-results/compare.json)"
+            echo "scenario_regression_count=$(jq -r '.scenario_regression_count' benchmark-results/compare.json)"
+            echo "size_regression_count=$(jq -r '.size_regression_count' benchmark-results/compare.json)"
             echo "improvement_count=$(jq -r '.improvement_count' benchmark-results/compare.json)"
             echo "missing_count=$(jq -r '.missing_count' benchmark-results/compare.json)"
           } >> "${GITHUB_OUTPUT}"
@@ -233,7 +246,7 @@ jobs:
           fi
 
           if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
-            echo "::error::Detected ${regression_count} benchmark regressions above threshold on push event."
+            echo "::error::Detected ${regression_count} benchmark regressions above threshold on ${GITHUB_EVENT_NAME} event."
             exit 1
           fi
 

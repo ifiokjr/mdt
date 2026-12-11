@@ -35,11 +35,11 @@ use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::render_template;
 use mdt_core::write_updates;
-use rmcp::model::CallToolResult;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::protocol::CallToolResult;
 use crate::response::ConsumerInfo;
 use crate::response::ConsumerStatus;
 use crate::response::ConsumerStatuses;

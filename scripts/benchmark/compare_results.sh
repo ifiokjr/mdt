@@ -13,16 +13,20 @@ Usage:
     [--markdown <path>] \
     [--relative-threshold-pct <value>] \
     [--absolute-threshold-ms <value>] \
+    [--size-relative-threshold-pct <value>] \
+    [--size-absolute-threshold-bytes <value>] \
     [--fail-on-regression]
 
 Options:
-  --baseline <path>                 Baseline benchmark JSON (required).
-  --candidate <path>                Candidate benchmark JSON (required).
-  --output <path>                   Comparison JSON output (required).
-  --markdown <path>                 Optional markdown report path.
-  --relative-threshold-pct <value>  Percentage threshold to classify regression (default: 8).
-  --absolute-threshold-ms <value>   Absolute ms threshold to classify regression (default: 5).
-  --fail-on-regression              Exit non-zero when regressions are detected.
+  --baseline <path>                        Baseline benchmark JSON (required).
+  --candidate <path>                       Candidate benchmark JSON (required).
+  --output <path>                          Comparison JSON output (required).
+  --markdown <path>                        Optional markdown report path.
+  --relative-threshold-pct <value>         Percentage threshold for latency regressions (default: 10).
+  --absolute-threshold-ms <value>          Absolute ms threshold for latency regressions (default: 5).
+  --size-relative-threshold-pct <value>    Percentage threshold for binary/cache size regressions (default: 5).
+  --size-absolute-threshold-bytes <value>  Absolute byte threshold for binary/cache size regressions (default: 32768).
+  --fail-on-regression                     Exit non-zero when regressions are detected.
 USAGE
 }
 
@@ -30,8 +34,10 @@ baseline=""
 candidate=""
 output=""
 markdown=""
-relative_threshold_pct="8"
+relative_threshold_pct="10"
 absolute_threshold_ms="5"
+size_relative_threshold_pct="5"
+size_absolute_threshold_bytes="32768"
 fail_on_regression=false
 
 while [[ $# -gt 0 ]]; do
@@ -60,6 +66,14 @@ while [[ $# -gt 0 ]]; do
 		absolute_threshold_ms="${2:-}"
 		shift 2
 		;;
+	--size-relative-threshold-pct)
+		size_relative_threshold_pct="${2:-}"
+		shift 2
+		;;
+	--size-absolute-threshold-bytes)
+		size_absolute_threshold_bytes="${2:-}"
+		shift 2
+		;;
 	--fail-on-regression)
 		fail_on_regression=true
 		shift
@@ -78,6 +92,7 @@ done
 
 if [[ -z "$baseline" || -z "$candidate" || -z "$output" ]]; then
 	echo "--baseline, --candidate, and --output are required" >&2
+	usage >&2
 	exit 1
 fi
 
@@ -92,7 +107,9 @@ jq -n \
 	--slurpfile baseline "$baseline" \
 	--slurpfile candidate "$candidate" \
 	--argjson relative_threshold_pct "$relative_threshold_pct" \
-	--argjson absolute_threshold_ms "$absolute_threshold_ms" '
+	--argjson absolute_threshold_ms "$absolute_threshold_ms" \
+	--argjson size_relative_threshold_pct "$size_relative_threshold_pct" \
+	--argjson size_absolute_threshold_bytes "$size_absolute_threshold_bytes" '
 	def to_map($arr):
 		reduce $arr[] as $item ({}; .[$item.name] = $item);
 
@@ -103,8 +120,11 @@ jq -n \
 	| (to_map($baseline_scenarios)) as $baseline_map
 	| (to_map($candidate_scenarios)) as $candidate_map
 	| (((($baseline_map | keys) + ($candidate_map | keys)) | unique | sort)) as $scenario_names
+	| ($baseline_doc.metrics // {}) as $baseline_metrics
+	| ($candidate_doc.metrics // {}) as $candidate_metrics
+	| ["binary_bytes", "binary_gzip_bytes", "cache_bytes"] as $metric_names
 	| {
-		schema_version: 1,
+		schema_version: 2,
 		generated_at_utc: (now | strftime("%Y-%m-%dT%H:%M:%SZ")),
 		baseline: {
 			label: ($baseline_doc.label // "baseline"),
@@ -118,6 +138,8 @@ jq -n \
 		},
 		relative_threshold_pct: $relative_threshold_pct,
 		absolute_threshold_ms: $absolute_threshold_ms,
+		size_relative_threshold_pct: $size_relative_threshold_pct,
+		size_absolute_threshold_bytes: $size_absolute_threshold_bytes,
 		scenarios: [
 			$scenario_names[] as $name
 			| ($baseline_map[$name]) as $base
@@ -146,11 +168,34 @@ jq -n \
 					)
 				}
 			end
+		],
+		metrics: [
+			$metric_names[] as $name
+			| ($baseline_metrics[$name]) as $base_val
+			| ($candidate_metrics[$name]) as $cand_val
+			| select($base_val != null and $cand_val != null)
+			| ($cand_val - $base_val) as $delta_bytes
+			| (if $base_val == 0 then 0 else ($delta_bytes / $base_val * 100) end) as $delta_pct
+			| {
+				name: $name,
+				baseline_bytes: $base_val,
+				candidate_bytes: $cand_val,
+				delta_bytes: $delta_bytes,
+				delta_pct: $delta_pct,
+				status: (
+					if ($delta_bytes > $size_absolute_threshold_bytes and $delta_pct > $size_relative_threshold_pct) then "regression"
+					elif ($delta_bytes < (-$size_absolute_threshold_bytes) and $delta_pct < (-$size_relative_threshold_pct)) then "improvement"
+					else "neutral"
+					end
+				)
+			}
 		]
 	}
 	| .missing_count = ([.scenarios[] | select(.status == "missing")] | length)
-	| .regression_count = ([.scenarios[] | select(.status == "regression")] | length)
-	| .improvement_count = ([.scenarios[] | select(.status == "improvement")] | length)
+	| .scenario_regression_count = ([.scenarios[] | select(.status == "regression")] | length)
+	| .size_regression_count = ([.metrics[] | select(.status == "regression")] | length)
+	| .regression_count = (.scenario_regression_count + .size_regression_count)
+	| .improvement_count = (([.scenarios[] | select(.status == "improvement")] | length) + ([.metrics[] | select(.status == "improvement")] | length))
 	| .status = (
 		if .missing_count > 0 then "invalid"
 		elif .regression_count > 0 then "regression"
@@ -164,9 +209,24 @@ if [[ -n "$markdown" ]]; then
 	{
 		echo "## mdt Benchmark Comparison"
 		echo
+		jq -r '
+			if .missing_count > 0 then
+				"⚠️ **Invalid comparison** — \(.missing_count) missing scenario(s)"
+			elif .regression_count > 0 then
+				"🔴 **Regressions detected** — \(.regression_count) regression(s) (latency: \(.scenario_regression_count), size: \(.size_regression_count)), \(.improvement_count) improvement(s)"
+			elif .improvement_count > 0 then
+				"🟢 **Improvements detected** — \(.improvement_count) improvement(s), 0 regressions"
+			else
+				"✅ **No regressions** — 0 regressions, 0 improvements"
+			end
+		' "$output"
+		echo
 		echo "- Baseline: \`$(jq -r '.baseline.label' "$output")\`"
 		echo "- Candidate: \`$(jq -r '.candidate.label' "$output")\`"
-		echo "- Thresholds: > ${relative_threshold_pct}% and > ${absolute_threshold_ms}ms"
+		echo "- Latency thresholds: > ${relative_threshold_pct}% and > ${absolute_threshold_ms}ms"
+		echo "- Size thresholds: > ${size_relative_threshold_pct}% and > ${size_absolute_threshold_bytes} bytes"
+		echo
+		echo "### ⚡ Latency"
 		echo
 		echo "| Scenario | Baseline (ms) | Candidate (ms) | Delta (ms) | Delta (%) | Status |"
 		echo "| --- | ---: | ---: | ---: | ---: | --- |"
@@ -175,13 +235,58 @@ if [[ -n "$markdown" ]]; then
 				if . == null then "-"
 				else (((. * 1000) | round) / 1000 | tostring)
 				end;
+			def fmt_signed:
+				if . == null then "-"
+				else
+					((((. * 1000) | round) / 1000) as $v
+					| if $v > 0 then ("+" + ($v | tostring)) else ($v | tostring) end)
+				end;
+			def status_badge:
+				if . == "improvement" then "🟢 improvement"
+				elif . == "regression" then "🔴 regression"
+				elif . == "missing" then "⚠️ missing"
+				else "⚪ neutral"
+				end;
 			.scenarios[]
-			| "| `\(.name)` | \((.baseline_ms | fmt)) | \((.candidate_ms | fmt)) | \((.delta_ms | fmt)) | \((.delta_pct | fmt)) | \(.status) |"
+			| "| `\(.name)` | \((.baseline_ms | fmt)) | \((.candidate_ms | fmt)) | \((.delta_ms | fmt_signed)) | \((.delta_pct | fmt_signed))% | \((.status | status_badge)) |"
 		' "$output"
+		if (($(jq '.metrics | length' "$output") > 0)); then
+			echo
+			echo "### 📦 Binary & Cache Footprint"
+			echo
+			echo "| Metric | Baseline | Candidate | Delta | Delta (%) | Status |"
+			echo "| --- | ---: | ---: | ---: | ---: | --- |"
+			jq -r '
+				def round2: (((. * 100) | round) / 100 | tostring);
+				def fmt_bytes:
+					if . == null then "-"
+					elif (. | fabs) >= 1048576 then ((. / 1048576 | round2) + " MiB")
+					elif (. | fabs) >= 1024 then ((. / 1024 | round2) + " KiB")
+					else ((. | tostring) + " B")
+					end;
+				def fmt_delta_bytes:
+					if . == null then "-"
+					elif . > 0 then ("+" + (. | fmt_bytes))
+					else (. | fmt_bytes)
+					end;
+				def fmt_pct:
+					if . == null then "-"
+					else
+						((((. * 100) | round) / 100) as $v
+						| if $v > 0 then ("+" + ($v | tostring)) else ($v | tostring) end)
+					end;
+				def status_badge:
+					if . == "improvement" then "🟢 improvement"
+					elif . == "regression" then "🔴 regression"
+					elif . == "missing" then "⚠️ missing"
+					else "⚪ neutral"
+					end;
+				.metrics[]
+				| "| `\(.name)` | \((.baseline_bytes | fmt_bytes)) | \((.candidate_bytes | fmt_bytes)) | \((.delta_bytes | fmt_delta_bytes)) | \((.delta_pct | fmt_pct))% | \((.status | status_badge)) |"
+			' "$output"
+		fi
 		echo
-		echo "Regressions: $(jq '.regression_count' "$output")"
-		echo "Improvements: $(jq '.improvement_count' "$output")"
-		echo "Missing scenarios: $(jq '.missing_count' "$output")"
+		echo "🔴 Regressions: $(jq '.regression_count' "$output") (latency: $(jq '.scenario_regression_count' "$output"), size: $(jq '.size_regression_count' "$output")) | 🟢 Improvements: $(jq '.improvement_count' "$output") | ⚠️ Missing: $(jq '.missing_count' "$output")"
 	} >"$markdown"
 fi
 

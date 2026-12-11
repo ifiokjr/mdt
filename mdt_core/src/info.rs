@@ -17,9 +17,10 @@ use crate::doctor::display_path;
 use crate::doctor::ratio_percent_string;
 use crate::project::ScanOptions;
 use crate::project::ValidationOptions;
+use crate::project::find_missing_providers;
 use crate::project::inspect_project_cache;
 use crate::project::relative_display_path;
-use crate::project::scan_project_with_config;
+use crate::project::scan_project_with_options;
 
 /// The config facts `mdt info` summarizes: where it was found, its data
 /// namespaces, and its configured template directories.
@@ -90,23 +91,19 @@ pub fn data_source_summary_fields(source: &crate::DataSource) -> (String, String
 	}
 }
 
-/// Load the config at `root` and summarize it for `mdt info`.
-pub fn load_config_summary(root: &Path) -> Result<ConfigSummary, MdtError> {
-	let config_path = MdtConfig::resolve_path(root);
-	let config = MdtConfig::load(root)?;
-
+fn summarize_config(config_path: Option<PathBuf>, config: Option<&MdtConfig>) -> ConfigSummary {
 	let Some(config) = config else {
-		return Ok(ConfigSummary::default());
+		return ConfigSummary::default();
 	};
 
 	let mut data_sources: Vec<_> = config
 		.data
-		.into_iter()
+		.iter()
 		.map(|(namespace, source)| {
-			let (format, explicit_format) = data_source_format(&source);
-			let (location, kind) = data_source_summary_fields(&source);
+			let (format, explicit_format) = data_source_format(source);
+			let (location, kind) = data_source_summary_fields(source);
 			DataSourceSummary {
-				namespace,
+				namespace: namespace.clone(),
 				location,
 				kind,
 				format,
@@ -120,15 +117,25 @@ pub fn load_config_summary(root: &Path) -> Result<ConfigSummary, MdtError> {
 			.then_with(|| a.location.cmp(&b.location))
 	});
 
-	let mut template_dirs = config.templates.paths;
+	let mut template_dirs = config.templates.paths.clone();
 	template_dirs.sort();
 	template_dirs.dedup();
 
-	Ok(ConfigSummary {
+	ConfigSummary {
 		path: config_path,
 		data_sources,
 		template_dirs,
-	})
+	}
+}
+
+/// Load the config at `root` and summarize it for `mdt info`.
+pub fn load_config_summary(root: &Path) -> Result<ConfigSummary, MdtError> {
+	let loaded = MdtConfig::load_with_path(root)?;
+	let (config_path, config) = match loaded {
+		Some((path, config)) => (Some(path), Some(config)),
+		None => (None, None),
+	};
+	Ok(summarize_config(config_path, config.as_ref()))
 }
 
 /// `path` with forward slashes and a trailing slash, for display.
@@ -264,20 +271,21 @@ pub struct InfoReport {
 /// diagnostics as errors or warnings. Rendering the report is up to the
 /// caller.
 pub fn info_report(root: &Path, options: &ValidationOptions) -> Result<InfoReport, MdtError> {
-	let config = load_config_summary(root)?;
-	let loaded_config = MdtConfig::load(root)?;
+	let loaded = MdtConfig::load_with_path(root)?;
+	let (config_path, loaded_config) = match loaded {
+		Some((path, config)) => (Some(path), Some(config)),
+		None => (None, None),
+	};
+	let config = summarize_config(config_path, loaded_config.as_ref());
 	let scan_options = ScanOptions::from_config(loaded_config.as_ref());
-	let ctx = scan_project_with_config(root)?;
+	let project = scan_project_with_options(root, &scan_options)?;
 
-	let provider_count = ctx.project.providers.len();
-	let consumer_count = ctx.project.consumers.len();
-	let orphan_consumer_count =
-		count_orphan_consumers(&ctx.project.providers, &ctx.project.consumers);
-	let unused_provider_count =
-		count_unused_providers(&ctx.project.providers, &ctx.project.consumers);
+	let provider_count = project.providers.len();
+	let consumer_count = project.consumers.len();
+	let orphan_consumer_count = count_orphan_consumers(&project.providers, &project.consumers);
+	let unused_provider_count = count_unused_providers(&project.providers, &project.consumers);
 
-	let template_files: Vec<String> = ctx
-		.project
+	let template_files: Vec<String> = project
 		.providers
 		.values()
 		.map(|entry| relative_display_path(&entry.file, root))
@@ -285,16 +293,15 @@ pub fn info_report(root: &Path, options: &ValidationOptions) -> Result<InfoRepor
 		.into_iter()
 		.collect();
 
-	let diagnostics_total = ctx.project.diagnostics.len();
-	let diagnostics_errors = ctx
-		.project
+	let diagnostics_total = project.diagnostics.len();
+	let diagnostics_errors = project
 		.diagnostics
 		.iter()
 		.filter(|diag| diag.is_error(options))
 		.count();
 	let diagnostics_warnings = diagnostics_total.saturating_sub(diagnostics_errors);
 
-	let mut missing_providers = ctx.find_missing_providers();
+	let mut missing_providers = find_missing_providers(&project);
 	missing_providers.sort();
 
 	let cache_inspection = inspect_project_cache(root, &scan_options);

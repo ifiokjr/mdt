@@ -6,16 +6,18 @@ usage() {
 Generate a deterministic benchmark workload for mdt.
 
 Usage:
-  scripts/benchmark/generate_workload.sh --output <dir> [--files <count>]
+  scripts/benchmark/generate_workload.sh --output <dir> [--files <count>] [--profile <standard|heavy-markdown>]
 
 Options:
-  --output <dir>   Target directory for generated workload (required).
-  --files <count>  Number of markdown files to generate (default: 180).
+  --output <dir>                        Target directory for generated workload (required).
+  --files <count>                       Number of markdown files to generate (default: 180 for standard, 24 for heavy-markdown).
+  --profile <standard|heavy-markdown>   Workload profile to generate (default: standard).
 USAGE
 }
 
 output_dir=""
-file_count=180
+file_count=""
+profile="standard"
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -25,6 +27,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--files)
 		file_count="${2:-}"
+		shift 2
+		;;
+	--profile)
+		profile="${2:-}"
 		shift 2
 		;;
 	-h | --help)
@@ -45,6 +51,23 @@ if [[ -z "$output_dir" ]]; then
 	exit 1
 fi
 
+case "$profile" in
+standard)
+	if [[ -z "$file_count" ]]; then
+		file_count=180
+	fi
+	;;
+heavy-markdown)
+	if [[ -z "$file_count" ]]; then
+		file_count=24
+	fi
+	;;
+*)
+	echo "unknown profile: $profile (expected standard or heavy-markdown)" >&2
+	exit 1
+	;;
+esac
+
 if ! [[ "$file_count" =~ ^[0-9]+$ ]]; then
 	echo "--files must be a positive integer" >&2
 	exit 1
@@ -56,7 +79,7 @@ if ((file_count < 1)); then
 fi
 
 rm -rf "$output_dir"
-mkdir -p "$output_dir/.templates" "$output_dir/modules"
+mkdir -p "$output_dir/.templates"
 
 cat >"$output_dir/package.json" <<'JSON'
 {
@@ -77,6 +100,48 @@ package = "package.json"
 before = 0
 after = 0
 TOML
+
+if [[ "$profile" == "heavy-markdown" ]]; then
+	mkdir -p "$output_dir/docs"
+
+	cat >"$output_dir/.templates/heavy.t.md" <<'TEMPLATE'
+<!-- {@summary} -->
+
+{{ package.name }} v{{ package.version }} — {{ package.description }}
+
+| Metric | Target | Notes |
+| --- | --- | --- |
+| Scanner | SIMD | Skips prose, fences, and inline code spans |
+| Cache | Binary | Split manifest and compact index |
+
+<!-- {/summary} -->
+TEMPLATE
+
+	perl -e '
+		use strict;
+		use warnings;
+		my ($dir, $count) = @ARGV;
+		my $para = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.\n\n";
+		my $fence = "```markdown\n<!-- {=ignoredInsideFence} -->\nexample fenced content\n<!-- {/ignoredInsideFence} -->\n```\n\n";
+		my $quote = "> Quoted prose with `inline <!-- {=ignoredInCodeSpan} -->` and escaped \\<!-- {=ignoredEscaped} --> text.\n\n";
+		my $table = "| Column A | Column B | Column C |\n| --- | :---: | ---: |\n" . ("| row_alpha | row_beta | 12345 |\n" x 12) . "\n";
+		my $chunk = ($para x 8) . $fence . $quote . $table . "<!-- plain html comment without mdt tag -->\n\n";
+		for my $i (1 .. $count) {
+			my $id = sprintf("%04d", $i);
+			open my $fh, ">", "$dir/docs/heavy-$id.md" or die "write failed: $!";
+			print $fh "# Heavy Document $id\n\n";
+			print $fh ($chunk x 6);
+			print $fh "<!-- {=summary|trim} -->\nstale summary $id\n<!-- {/summary} -->\n\n";
+			print $fh ($chunk x 4);
+			close $fh;
+		}
+	' "$output_dir" "$file_count"
+
+	echo "generated heavy-markdown workload at $output_dir with $file_count markdown files"
+	exit 0
+fi
+
+mkdir -p "$output_dir/modules"
 
 cat >"$output_dir/.templates/template.t.md" <<'TEMPLATE'
 <!-- {@overview} -->

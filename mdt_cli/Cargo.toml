@@ -22,15 +22,11 @@ clap_complete = { workspace = true, default-features = true }
 mdt_core = { workspace = true }
 mdt_lsp = { workspace = true }
 mdt_mcp = { workspace = true }
-miette = { workspace = true, features = ["fancy"], default-features = true }
+miette = { workspace = true, default-features = false }
 notify = { workspace = true, features = ["macos_fsevent"], default-features = true }
-owo-colors = { workspace = true, features = ["supports-colors"], default-features = true }
 serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = { workspace = true, default-features = true }
-similar = { workspace = true, default-features = true }
 supports-color = { workspace = true, default-features = true }
-tokio = { workspace = true, features = ["rt-multi-thread"], default-features = true }
-tracing-subscriber = { workspace = true, default-features = true }
 
 [dev-dependencies]
 assert_cmd = { workspace = true, default-features = true }

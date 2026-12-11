@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-use globset::Glob;
 use serde::Deserialize;
 use serde::Serialize;
 use tracing::debug;
@@ -14,6 +13,9 @@ use tracing::trace;
 
 use crate::MdtError;
 use crate::MdtResult;
+use crate::glob::Glob;
+use crate::glob::GlobError;
+use crate::glob::GlobMatcher;
 
 /// Default maximum file size in bytes (10 MB).
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -409,7 +411,7 @@ impl FormatterConfig {
 /// matchers across every file instead.
 #[derive(Debug, Clone, Default)]
 pub struct FormatterRuleSet {
-	matchers: Vec<(globset::GlobMatcher, bool)>,
+	matchers: Vec<(GlobMatcher, bool)>,
 }
 
 impl FormatterRuleSet {
@@ -580,7 +582,7 @@ fn validate_formatters(formatters: &[FormatterConfig]) -> MdtResult<()> {
 	Ok(())
 }
 
-fn validate_formatter_pattern(pattern: &str) -> Result<(), globset::Error> {
+fn validate_formatter_pattern(pattern: &str) -> Result<(), GlobError> {
 	let glob_pattern = pattern.strip_prefix('!').unwrap_or(pattern);
 	Glob::new(glob_pattern).map(|_| ())
 }
@@ -725,10 +727,10 @@ impl MdtConfig {
 			.find(|path| path.is_file())
 	}
 
-	/// Load the config from the first discovered config file at `root`.
-	/// Returns `None` if the file does not exist.
+	/// Load the config from the first discovered config file at `root`, returning
+	/// both the resolved config path and the parsed [`MdtConfig`].
 	#[instrument]
-	pub fn load(root: &Path) -> MdtResult<Option<MdtConfig>> {
+	pub(crate) fn load_with_path(root: &Path) -> MdtResult<Option<(PathBuf, MdtConfig)>> {
 		let Some(config_path) = Self::resolve_path(root) else {
 			trace!("no config file found");
 
@@ -751,26 +753,34 @@ impl MdtConfig {
 			})?;
 		}
 
-		Ok(Some(config))
+		Ok(Some((config_path, config)))
+	}
+
+	/// Load the config from the first discovered config file at `root`.
+	/// Returns `None` if the file does not exist.
+	pub fn load(root: &Path) -> MdtResult<Option<MdtConfig>> {
+		Ok(Self::load_with_path(root)?.map(|(_, config)| config))
 	}
 
 	/// Read each data file and parse it into a `serde_json::Value` keyed by
 	/// namespace.
 	#[instrument(skip(self), fields(data_sources = self.data.len()))]
 	pub fn load_data(&self, root: &Path) -> MdtResult<HashMap<String, serde_json::Value>> {
-		let mut data = HashMap::new();
-		let mut script_cache = load_script_cache(root);
-		script_cache.schema_version = DATA_CACHE_SCHEMA_VERSION;
-		let mut touched_script_cache = false;
+		if self.data.is_empty() {
+			return Ok(HashMap::new());
+		}
 
-		let mut namespaces: Vec<_> = self.data.keys().cloned().collect();
-		namespaces.sort();
+		let mut data = HashMap::with_capacity(self.data.len());
+		let mut script_cache: Option<DataScriptCache> = None;
+
+		let mut namespaces: Vec<&str> = self.data.keys().map(String::as_str).collect();
+		namespaces.sort_unstable();
 
 		for namespace in namespaces {
 			trace!(namespace = %namespace, "loading data namespace");
 			let source = self
 				.data
-				.get(&namespace)
+				.get(namespace)
 				.unwrap_or_else(|| panic!("missing namespace `{namespace}`"));
 
 			let value = match source {
@@ -802,16 +812,20 @@ impl MdtConfig {
 					parse_data_file(&content, format.as_str(), &rel_path.display().to_string())?
 				}
 				DataSource::Script(script) => {
-					touched_script_cache = true;
-					load_script_data_source(root, &namespace, script, &mut script_cache)?
+					let cache = script_cache.get_or_insert_with(|| {
+						let mut loaded = load_script_cache(root);
+						loaded.schema_version = DATA_CACHE_SCHEMA_VERSION;
+						loaded
+					});
+					load_script_data_source(root, namespace, script, cache)?
 				}
 			};
 
-			data.insert(namespace, value);
+			data.insert(namespace.to_string(), value);
 		}
 
-		if touched_script_cache {
-			save_script_cache(root, &script_cache);
+		if let Some(cache) = script_cache {
+			save_script_cache(root, &cache);
 		}
 
 		debug!(namespaces_loaded = data.len(), "data loading complete");
@@ -954,31 +968,9 @@ fn parse_data_file(
 			})?;
 			toml_to_json(toml_value, path_display)
 		}
-		"yaml" | "yml" => {
-			serde_saphyr::from_str(content).map_err(|e| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})
-		}
-		"kdl" => {
-			let doc: kdl::KdlDocument = content.parse().map_err(|e: kdl::KdlError| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})?;
-			kdl_document_to_value(&doc, path_display)
-		}
-		"ini" => {
-			serde_ini::from_str(content).map_err(|e| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})
-		}
+		"yaml" | "yml" => crate::data_parsers::parse_yaml(content, path_display),
+		"kdl" => crate::data_parsers::parse_kdl(content, path_display),
+		"ini" => crate::data_parsers::parse_ini(content, path_display),
 		other => Err(MdtError::UnsupportedDataFormat(other.to_string())),
 	}
 }
@@ -1016,109 +1008,4 @@ fn toml_to_json(value: toml::Value, path_display: &str) -> MdtResult<serde_json:
 	};
 
 	Ok(json)
-}
-
-/// Convert a KDL document to a `serde_json::Value`.
-fn kdl_document_to_value(
-	doc: &kdl::KdlDocument,
-	path_display: &str,
-) -> MdtResult<serde_json::Value> {
-	let mut map = serde_json::Map::new();
-	let mut repeated_names = std::collections::HashSet::new();
-
-	for node in doc.nodes() {
-		let value = kdl_node_to_value(node, path_display)?;
-		// Repeated sibling nodes (`dep "a"`, `dep "b"`) collect into an array
-		// instead of the last one silently winning.
-		match map.entry(node.name().to_string()) {
-			serde_json::map::Entry::Vacant(entry) => {
-				entry.insert(value);
-			}
-			serde_json::map::Entry::Occupied(mut entry) => {
-				if repeated_names.insert(entry.key().clone()) {
-					let first = entry.get_mut().take();
-					entry.insert(serde_json::Value::Array(vec![first, value]));
-				} else if let serde_json::Value::Array(items) = entry.get_mut() {
-					items.push(value);
-				}
-			}
-		}
-	}
-
-	Ok(serde_json::Value::Object(map))
-}
-
-/// Convert a KDL node to a `serde_json::Value`.
-fn kdl_node_to_value(node: &kdl::KdlNode, path_display: &str) -> MdtResult<serde_json::Value> {
-	// If the node has children, treat it as an object
-	if let Some(children) = node.children() {
-		return kdl_document_to_value(children, path_display);
-	}
-
-	// If the node has entries, collect them
-	let entries: Vec<&kdl::KdlEntry> = node.entries().iter().collect();
-
-	if entries.is_empty() {
-		return Ok(serde_json::Value::Null);
-	}
-
-	// If there's exactly one positional argument with no name, return it directly
-	if entries.len() == 1 && entries[0].name().is_none() {
-		return kdl_entry_value_to_json(entries[0].value(), path_display);
-	}
-
-	// If all entries are named, create an object
-	let all_named = entries.iter().all(|e| e.name().is_some());
-
-	if all_named {
-		let mut map = serde_json::Map::new();
-
-		for entry in &entries {
-			if let Some(name) = entry.name() {
-				map.insert(
-					name.to_string(),
-					kdl_entry_value_to_json(entry.value(), path_display)?,
-				);
-			}
-		}
-
-		return Ok(serde_json::Value::Object(map));
-	}
-
-	// Mixed or multiple positional: return an array
-	let values: MdtResult<Vec<serde_json::Value>> = entries
-		.iter()
-		.map(|e| kdl_entry_value_to_json(e.value(), path_display))
-		.collect();
-	Ok(serde_json::Value::Array(values?))
-}
-
-/// Convert a KDL entry value to a `serde_json::Value`.
-fn kdl_entry_value_to_json(
-	value: &kdl::KdlValue,
-	path_display: &str,
-) -> MdtResult<serde_json::Value> {
-	match value {
-		kdl::KdlValue::String(s) => Ok(serde_json::Value::String(s.clone())),
-		kdl::KdlValue::Integer(i) => {
-			// KDL integers are 128-bit; keep the rare value that JSON numbers
-			// cannot hold exactly as its decimal string rather than rounding.
-			Ok(serde_json::Number::from_i128(*i).map_or_else(
-				|| serde_json::Value::String(i.to_string()),
-				serde_json::Value::Number,
-			))
-		}
-		kdl::KdlValue::Float(f) => {
-			Ok(serde_json::Value::Number(
-				serde_json::Number::from_f64(*f).ok_or_else(|| {
-					MdtError::UnconvertibleFloat {
-						path: path_display.to_string(),
-						value: f.to_string(),
-					}
-				})?,
-			))
-		}
-		kdl::KdlValue::Bool(b) => Ok(serde_json::Value::Bool(*b)),
-		kdl::KdlValue::Null => Ok(serde_json::Value::Null),
-	}
 }

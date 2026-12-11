@@ -1,5 +1,7 @@
 use std::fmt::Display;
 use std::ops::Bound;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::ops::Range;
 use std::ops::RangeBounds;
 use std::ops::RangeFrom;
@@ -7,11 +9,24 @@ use std::ops::RangeInclusive;
 use std::ops::RangeTo;
 use std::ops::RangeToInclusive;
 
-use derive_more::Deref;
-use derive_more::DerefMut;
-use float_cmp::approx_eq;
-
 use crate::Position;
+
+/// Approximate `f64` equality using epsilon and ULP tolerance (matching
+/// `float_cmp::approx_eq!`).
+#[inline]
+pub(crate) fn approx_eq_f64(a: f64, b: f64, ulps: i64) -> bool {
+	if (a - b).abs() <= f64::EPSILON {
+		return true;
+	}
+	if a.is_nan() || b.is_nan() || a.is_infinite() || b.is_infinite() {
+		return false;
+	}
+	if a.is_sign_negative() != b.is_sign_negative() {
+		return false;
+	}
+	let diff = (a.to_bits() as i64).wrapping_sub(b.to_bits() as i64).abs();
+	diff <= ulps
+}
 
 /// Only tokenize the blocks, not the content inside them or anything else.
 #[derive(Debug, Clone)]
@@ -70,7 +85,7 @@ impl PartialEq for Token {
 			(Token::Ident(value), Token::Ident(other_value)) => value == other_value,
 			(Token::Int(value), Token::Int(other_value)) => value == other_value,
 			(Token::Float(value), Token::Float(other_value)) => {
-				approx_eq!(f64, *value, *other_value, ulps = 2)
+				approx_eq_f64(*value, *other_value, 2)
 			}
 			_ => false,
 		}
@@ -183,14 +198,23 @@ impl TokenGroup {
 
 /// A wrapper around a `RangeBounds<usize>` that provides uniform access to
 /// start and end bounds, normalizing inclusive/exclusive/unbounded variants.
-#[derive(Deref, DerefMut)]
-pub struct DynamicRange<B>(
-	#[deref]
-	#[deref_mut]
-	B,
-)
+pub struct DynamicRange<B>(B)
 where
 	B: RangeBounds<usize>;
+
+impl<B: RangeBounds<usize>> Deref for DynamicRange<B> {
+	type Target = B;
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl<B: RangeBounds<usize>> DerefMut for DynamicRange<B> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.0
+	}
+}
 
 impl<B> From<B> for DynamicRange<B>
 where

@@ -17,11 +17,12 @@ use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ValidationOptions;
 use mdt_core::project::relative_display_path;
-use rmcp::model::CallToolResult;
-use rmcp::model::ContentBlock;
 use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
+
+use crate::protocol::CallToolResult;
+use crate::protocol::ContentBlock;
 
 /// A failure that stopped a tool from performing its action.
 #[derive(Debug, Serialize)]
