@@ -20,6 +20,7 @@ use mdt_cli::AssistOutputFormat;
 use mdt_cli::Assistant;
 use mdt_cli::Commands;
 use mdt_cli::DoctorOutputFormat;
+use mdt_cli::FetchOutputFormat;
 use mdt_cli::HookCommand;
 use mdt_cli::InfoOutputFormat;
 use mdt_cli::ListOutputFormat;
@@ -29,14 +30,17 @@ use mdt_cli::UpdateOutputFormat;
 use mdt_core::BlockType;
 use mdt_core::MdtConfig;
 use mdt_core::MdtError;
+use mdt_core::RemoteFetchOptions;
 use mdt_core::TemplateWarning;
 use mdt_core::UpdateScope;
+use mdt_core::block_matches_pattern;
 use mdt_core::check_project;
 use mdt_core::compute_updates;
 use mdt_core::doctor::DoctorStatus;
 use mdt_core::doctor::display_path;
 use mdt_core::doctor::orphan_description;
 use mdt_core::doctor::sorted_render_errors;
+use mdt_core::fetch_remote_namespaces;
 use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ProjectDiagnostic;
@@ -44,7 +48,7 @@ use mdt_core::project::ValidationOptions;
 use mdt_core::project::normalize_lexically;
 use mdt_core::project::relative_display_path;
 use mdt_core::project::resolve_root as resolve_root_path;
-use mdt_core::project::scan_project_with_config;
+use mdt_core::project::scan_project_with_config_and_remote_options;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::write_updates;
 
@@ -117,13 +121,6 @@ macro_rules! styled {
 			format!("{}", $text)
 		}
 	};
-	(stderr, $text:expr,green) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[32m{}\x1b[39m", $text)
-		} else {
-			format!("{}", $text)
-		}
-	};
 	(stderr, $text:expr,yellow) => {
 		if color_enabled(ColorStream::Stderr) {
 			format!("\x1b[33m{}\x1b[39m", $text)
@@ -181,6 +178,7 @@ fn main() {
 		Commands::Init
 		| Commands::Check { .. }
 		| Commands::Update { .. }
+		| Commands::Fetch { .. }
 		| Commands::List { .. }
 		| Commands::Info { .. }
 		| Commands::Doctor { .. }
@@ -196,6 +194,7 @@ fn main() {
 		args.command,
 		Commands::Check { .. }
 			| Commands::Update { .. }
+			| Commands::Fetch { .. }
 			| Commands::List { .. }
 			| Commands::Info { .. }
 			| Commands::Doctor { .. }
@@ -221,9 +220,25 @@ fn main() {
 				watch,
 				ref block,
 				ref file,
+				refresh,
 				format,
-			} => run_update_with_root(&args, root_ref(), dry_run, watch, block, file, format),
-			Commands::List { format } => run_list(&args, root_ref(), format),
+			} => {
+				run_update_with_root(
+					&args,
+					root_ref(),
+					dry_run,
+					watch,
+					block,
+					file,
+					refresh,
+					format,
+				)
+			}
+			Commands::Fetch { frozen, format } => run_fetch(&args, root_ref(), frozen, format),
+			Commands::List {
+				ref namespace,
+				format,
+			} => run_list(&args, root_ref(), namespace.as_deref(), format),
 			Commands::Info { format } => run_info(&args, root_ref(), format),
 			Commands::Doctor { format } => run_doctor(&args, root_ref(), format),
 			Commands::Assist { assistant, format } => run_assist(assistant, format),
@@ -444,8 +459,25 @@ fn validation_options(args: &MdtCli) -> ValidationOptions {
 	}
 }
 
+fn remote_options_from_args(args: &MdtCli, refresh: bool) -> RemoteFetchOptions {
+	RemoteFetchOptions {
+		offline: args.offline,
+		refresh,
+		frozen: false,
+	}
+}
+
 fn scan(args: &MdtCli, root: &Path) -> Result<ProjectContext, Box<dyn std::error::Error>> {
-	let ctx = scan_project_with_config(root)?;
+	scan_with_refresh(args, root, false)
+}
+
+fn scan_with_refresh(
+	args: &MdtCli,
+	root: &Path,
+	refresh: bool,
+) -> Result<ProjectContext, Box<dyn std::error::Error>> {
+	let ctx =
+		scan_project_with_config_and_remote_options(root, remote_options_from_args(args, refresh))?;
 
 	if args.verbose {
 		println!(
@@ -1112,41 +1144,59 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 		}
 	}
 
-	let sorted_stale = sorted_stale_entries(result, root);
+	let use_color = color_enabled(ColorStream::Stderr);
+	let sorted_stale = sorted_stale_entries_with_rel(result, root);
 
 	if !sorted_stale.is_empty() {
 		let _ = writeln!(err);
 		let _ = writeln!(err, "{}", styled!(stderr, "Stale consumers:", yellow_bold));
 
-		for entry in sorted_stale {
-			let rel = relative_display_path(&entry.file, root);
-			let _ = writeln!(
-				err,
-				"  block {} at {}:{}:{}",
-				styled!(stderr, format!("`{}`", entry.block_name), yellow),
-				styled!(stderr, rel, cyan),
-				entry.line,
-				entry.column
-			);
+		for (rel, entry) in sorted_stale {
+			if use_color {
+				let _ = writeln!(
+					err,
+					"  block \x1b[33m`{}`\x1b[39m at \x1b[36m{rel}\x1b[39m:{}:{}",
+					entry.block_name, entry.line, entry.column
+				);
+			} else {
+				let _ = writeln!(
+					err,
+					"  block `{}` at {rel}:{}:{}",
+					entry.block_name, entry.line, entry.column
+				);
+			}
 
 			if show_diff {
-				write_diff(&mut err, &entry.current_content, &entry.expected_content);
+				write_diff(
+					&mut err,
+					&entry.current_content,
+					&entry.expected_content,
+					use_color,
+				);
 			}
 		}
 	}
 
-	let sorted_stale_files = sorted_stale_files(result, root);
+	let sorted_stale_files = sorted_stale_files_with_rel(result, root);
 
 	if !sorted_stale_files.is_empty() {
 		let _ = writeln!(err);
 		let _ = writeln!(err, "{}", styled!(stderr, "Stale files:", yellow_bold));
 
-		for entry in sorted_stale_files {
-			let rel = relative_display_path(&entry.file, root);
-			let _ = writeln!(err, "  file {}", styled!(stderr, rel, cyan));
+		for (rel, entry) in sorted_stale_files {
+			if use_color {
+				let _ = writeln!(err, "  file \x1b[36m{rel}\x1b[39m");
+			} else {
+				let _ = writeln!(err, "  file {rel}");
+			}
 
 			if show_diff {
-				write_diff(&mut err, &entry.current_content, &entry.expected_content);
+				write_diff(
+					&mut err,
+					&entry.current_content,
+					&entry.expected_content,
+					use_color,
+				);
 			}
 		}
 	}
@@ -1203,14 +1253,18 @@ fn check_summary(result: &mdt_core::CheckResult) -> String {
 	format!("{}. {fix_text}.", problems.join(" and "))
 }
 
-fn sorted_stale_entries<'a>(
+fn sorted_stale_entries_with_rel<'a>(
 	result: &'a mdt_core::CheckResult,
 	root: &Path,
-) -> Vec<&'a mdt_core::StaleEntry> {
-	let mut stale_entries: Vec<_> = result.stale.iter().collect();
-	stale_entries.sort_by(|a, b| {
-		relative_display_path(&a.file, root)
-			.cmp(&relative_display_path(&b.file, root))
+) -> Vec<(String, &'a mdt_core::StaleEntry)> {
+	let mut stale_entries: Vec<_> = result
+		.stale
+		.iter()
+		.map(|entry| (relative_display_path(&entry.file, root), entry))
+		.collect();
+	stale_entries.sort_unstable_by(|(rel_a, a), (rel_b, b)| {
+		rel_a
+			.cmp(rel_b)
 			.then_with(|| a.line.cmp(&b.line))
 			.then_with(|| a.column.cmp(&b.column))
 			.then_with(|| a.block_name.cmp(&b.block_name))
@@ -1218,15 +1272,37 @@ fn sorted_stale_entries<'a>(
 	stale_entries
 }
 
+fn sorted_stale_entries<'a>(
+	result: &'a mdt_core::CheckResult,
+	root: &Path,
+) -> Vec<&'a mdt_core::StaleEntry> {
+	sorted_stale_entries_with_rel(result, root)
+		.into_iter()
+		.map(|(_, entry)| entry)
+		.collect()
+}
+
+fn sorted_stale_files_with_rel<'a>(
+	result: &'a mdt_core::CheckResult,
+	root: &Path,
+) -> Vec<(String, &'a mdt_core::StaleFileEntry)> {
+	let mut stale_files: Vec<_> = result
+		.stale_files
+		.iter()
+		.map(|entry| (relative_display_path(&entry.file, root), entry))
+		.collect();
+	stale_files.sort_unstable_by(|(rel_a, _), (rel_b, _)| rel_a.cmp(rel_b));
+	stale_files
+}
+
 fn sorted_stale_files<'a>(
 	result: &'a mdt_core::CheckResult,
 	root: &Path,
 ) -> Vec<&'a mdt_core::StaleFileEntry> {
-	let mut stale_files: Vec<_> = result.stale_files.iter().collect();
-	stale_files.sort_by(|a, b| {
-		relative_display_path(&a.file, root).cmp(&relative_display_path(&b.file, root))
-	});
-	stale_files
+	sorted_stale_files_with_rel(result, root)
+		.into_iter()
+		.map(|(_, entry)| entry)
+		.collect()
 }
 
 /// How a single `mdt update` run ended.
@@ -1251,9 +1327,10 @@ fn run_update(
 	format: UpdateOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let root = resolve_root(args);
-	run_update_with_root(args, &root, dry_run, watch, blocks, files, format)
+	run_update_with_root(args, &root, dry_run, watch, blocks, files, false, format)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_update_with_root(
 	args: &MdtCli,
 	root: &Path,
@@ -1261,9 +1338,10 @@ fn run_update_with_root(
 	watch: bool,
 	blocks: &[String],
 	files: &[PathBuf],
+	refresh: bool,
 	format: UpdateOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let status = run_update_once(args, root, dry_run, blocks, files, format)?;
+	let status = run_update_once(args, root, dry_run, blocks, files, refresh, format)?;
 
 	if !watch {
 		match status {
@@ -1281,7 +1359,7 @@ fn run_update_with_root(
 	let _watcher = spawn_watcher(root, tx)?;
 
 	watch_loop(&mut rx, "updating", || {
-		run_update_once(args, root, false, blocks, files, format).map(|_| ())
+		run_update_once(args, root, false, blocks, files, false, format).map(|_| ())
 	});
 
 	Ok(())
@@ -1436,15 +1514,17 @@ fn orphan_json_entries(ctx: &ProjectContext, root: &Path) -> Vec<serde_json::Val
 
 /// Run a single update. Returns [`UpdateStatus::PartialFailure`] when some
 /// consumers could not be updated because their provider failed to render.
+#[allow(clippy::too_many_arguments)]
 fn run_update_once(
 	args: &MdtCli,
 	root: &Path,
 	dry_run: bool,
 	blocks: &[String],
 	files: &[PathBuf],
+	refresh: bool,
 	format: UpdateOutputFormat,
 ) -> Result<UpdateStatus, Box<dyn std::error::Error>> {
-	let ctx = match (scan(args, root), format) {
+	let ctx = match (scan_with_refresh(args, root, refresh), format) {
 		(Ok(ctx), _) => ctx,
 		(Err(error), UpdateOutputFormat::Text) => return Err(error),
 		// Machine output reports scan failures (bad config, duplicate
@@ -1653,12 +1733,72 @@ fn run_update_once(
 	})
 }
 
+fn run_fetch(
+	args: &MdtCli,
+	root: &Path,
+	frozen: bool,
+	format: FetchOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let options = RemoteFetchOptions {
+		offline: args.offline,
+		refresh: !args.offline && !frozen,
+		frozen,
+	};
+	let report = fetch_remote_namespaces(root, options)?;
+
+	match format {
+		FetchOutputFormat::Json => {
+			println!("{}", serde_json::to_string_pretty(&report)?);
+		}
+		FetchOutputFormat::Text => {
+			if report.namespaces.is_empty() {
+				println!("No remote template namespaces configured.");
+				return Ok(());
+			}
+			for entry in &report.namespaces {
+				let status = if entry.from_cache {
+					"cached"
+				} else {
+					"fetched"
+				};
+				let pin = entry
+					.resolved_rev
+					.as_deref()
+					.map(|r| format!(" @{}", &r[..r.len().min(12)]))
+					.or_else(|| {
+						entry
+							.sha256
+							.as_deref()
+							.map(|s| format!(" sha256:{}", &s[..s.len().min(12)]))
+					})
+					.unwrap_or_default();
+				println!(
+					"  {} [{}] {}{} ({})",
+					styled!(stdout, &entry.namespace, bold),
+					entry.kind,
+					entry.source,
+					pin,
+					status
+				);
+			}
+			if report.lockfile_updated {
+				if let Some(lockfile) = &report.lockfile_path {
+					println!("Updated {lockfile}.");
+				}
+			}
+		}
+	}
+
+	Ok(())
+}
+
 /// List every block. Validation errors are reported but never hide the
 /// listing — it is the tool for diagnosing them — and still exit with
 /// status 2 afterwards.
 fn run_list(
 	args: &MdtCli,
 	root: &Path,
+	namespace_filter: Option<&str>,
 	format: ListOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	use std::io::Write as _;
@@ -1667,6 +1807,13 @@ fn run_list(
 	let has_errors = match format {
 		ListOutputFormat::Text => report_diagnostics(args, &ctx, root),
 		ListOutputFormat::Json => has_error_diagnostics(args, &ctx),
+	};
+
+	let filter_pattern = namespace_filter.map(|ns| format!("{ns}.*"));
+	let matches_ns = |name: &str| {
+		filter_pattern
+			.as_deref()
+			.is_none_or(|pattern| block_matches_pattern(name, pattern))
 	};
 
 	if matches!(format, ListOutputFormat::Json) {
@@ -1688,20 +1835,34 @@ fn run_list(
 			}
 		}
 
-		let mut provider_names: Vec<_> = ctx.project.providers.keys().collect();
+		let mut provider_names: Vec<_> = ctx
+			.project
+			.providers
+			.keys()
+			.filter(|name| matches_ns(name))
+			.collect();
 		provider_names.sort();
 
 		let providers: Vec<_> = provider_names
 			.into_iter()
 			.map(|name| {
 				let entry = &ctx.project.providers[name];
-				serde_json::json!({
+				let mut obj = serde_json::json!({
 					"name": name,
 					"file": relative_display_path(&entry.file, root),
 					"line": entry.block.opening.start.line,
 					"column": entry.block.opening.start.column,
 					"consumers": consumer_counts.get(name.as_str()).copied().unwrap_or(0),
-				})
+				});
+				if let Some(map) = obj.as_object_mut() {
+					if let Some(ns) = &entry.namespace {
+						map.insert("namespace".to_string(), serde_json::json!(ns));
+					}
+					if entry.origin != mdt_core::TemplateOrigin::Local {
+						map.insert("origin".to_string(), serde_json::json!(entry.origin));
+					}
+				}
+				obj
 			})
 			.collect();
 
@@ -1709,6 +1870,7 @@ fn run_list(
 			.project
 			.consumers
 			.iter()
+			.filter(|consumer| matches_ns(&consumer.block.name))
 			.map(|consumer| {
 				let (kind, status) = match consumer.block.r#type {
 					BlockType::Consumer => {
@@ -1742,8 +1904,8 @@ fn run_list(
 			"providers": providers,
 			"consumers": consumers,
 			"summary": {
-				"providers": ctx.project.providers.len(),
-				"consumers": ctx.project.consumers.len(),
+				"providers": providers.len(),
+				"consumers": consumers.len(),
 			},
 			"diagnostics": diagnostics,
 		});
@@ -1759,7 +1921,22 @@ fn run_list(
 	let stdout = std::io::stdout();
 	let mut out = std::io::BufWriter::new(stdout.lock());
 
-	if ctx.project.providers.is_empty() && ctx.project.consumers.is_empty() {
+	let mut provider_names: Vec<_> = ctx
+		.project
+		.providers
+		.keys()
+		.filter(|name| matches_ns(name))
+		.collect();
+	provider_names.sort();
+
+	let filtered_consumers: Vec<_> = ctx
+		.project
+		.consumers
+		.iter()
+		.filter(|consumer| matches_ns(&consumer.block.name))
+		.collect();
+
+	if provider_names.is_empty() && filtered_consumers.is_empty() {
 		writeln!(out, "No provider or consumer blocks found.")?;
 		out.flush()?;
 
@@ -1771,7 +1948,7 @@ fn run_list(
 	}
 
 	// Providers
-	if !ctx.project.providers.is_empty() {
+	if !provider_names.is_empty() {
 		writeln!(out, "{}", styled!(stdout, "Providers:", bold))?;
 		// One pass over consumers instead of a scan per provider.
 		let mut consumer_counts: HashMap<&str, usize> = HashMap::new();
@@ -1784,11 +1961,8 @@ fn run_list(
 			}
 		}
 
-		let mut names: Vec<_> = ctx.project.providers.keys().collect();
-		names.sort();
-
-		for name in names {
-			let entry = &ctx.project.providers[name];
+		for name in &provider_names {
+			let entry = &ctx.project.providers[*name];
 			let rel = relative_display_path(&entry.file, root);
 			let line = entry.block.opening.start.line;
 			let consumer_count = consumer_counts.get(name.as_str()).copied().unwrap_or(0);
@@ -1797,15 +1971,26 @@ fn run_list(
 	}
 
 	// Consumers
-	if !ctx.project.consumers.is_empty() {
-		if !ctx.project.providers.is_empty() {
+	if !filtered_consumers.is_empty() {
+		if !provider_names.is_empty() {
 			writeln!(out)?;
 		}
 
 		writeln!(out, "{}", styled!(stdout, "Consumers:", bold))?;
 
-		for consumer in &ctx.project.consumers {
-			let rel = relative_display_path(&consumer.file, root);
+		let mut last_file: Option<(&Path, String)> = None;
+
+		for consumer in &filtered_consumers {
+			let rel = match &last_file {
+				Some((prev_path, prev_rel)) if *prev_path == consumer.file.as_path() => {
+					prev_rel.as_str()
+				}
+				_ => {
+					let computed = relative_display_path(&consumer.file, root);
+					last_file = Some((consumer.file.as_path(), computed));
+					last_file.as_ref().map_or("", |(_, path)| path.as_str())
+				}
+			};
 
 			let (sigil, status) = match consumer.block.r#type {
 				BlockType::Consumer => {
@@ -1817,23 +2002,21 @@ fn run_list(
 				BlockType::Provider => ("@", "provider"),
 				_ => ("?", "unknown"),
 			};
-			let transformers = if consumer.block.transformers.is_empty() {
-				String::new()
-			} else {
-				let described: Vec<String> = consumer
-					.block
-					.transformers
-					.iter()
-					.map(describe_transformer)
-					.collect();
-				format!(" |{}", described.join("|"))
-			};
 
-			writeln!(
+			write!(
 				out,
-				"  {sigil}{} {rel}:{}{transformers} [{status}]",
+				"  {sigil}{} {rel}:{}",
 				consumer.block.name, consumer.block.opening.start.line
 			)?;
+			for (idx, transformer) in consumer.block.transformers.iter().enumerate() {
+				if idx == 0 {
+					out.write_all(b" |")?;
+				} else {
+					out.write_all(b"|")?;
+				}
+				write_transformer(&mut out, transformer)?;
+			}
+			writeln!(out, " [{status}]")?;
 		}
 	}
 
@@ -1841,8 +2024,8 @@ fn run_list(
 	writeln!(
 		out,
 		"\n{} provider(s), {} consumer(s)",
-		ctx.project.providers.len(),
-		ctx.project.consumers.len()
+		provider_names.len(),
+		filtered_consumers.len()
 	)?;
 	out.flush()?;
 
@@ -1850,6 +2033,23 @@ fn run_list(
 		return Err(validation_failed());
 	}
 
+	Ok(())
+}
+
+/// Write a transformer as written in a tag, e.g. `linePrefix:"/// ":true`.
+fn write_transformer(
+	out: &mut impl std::io::Write,
+	transformer: &mdt_core::Transformer,
+) -> std::io::Result<()> {
+	write!(out, "{}", transformer.r#type)?;
+	for argument in &transformer.args {
+		match argument {
+			mdt_core::Argument::String(value) => write!(out, ":{value:?}")?,
+			mdt_core::Argument::Number(value) => write!(out, ":{value}")?,
+			mdt_core::Argument::Boolean(value) => write!(out, ":{value}")?,
+			_ => write!(out, ":?")?,
+		}
+	}
 	Ok(())
 }
 
@@ -1874,7 +2074,11 @@ fn run_info(
 	format: InfoOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
-	let report = mdt_core::info::info_report(root, &options)?;
+	let report = mdt_core::info::info_report_with_remote_options(
+		root,
+		&options,
+		remote_options_from_args(args, false),
+	)?;
 
 	let configured_template_dirs_display = if report.templates.configured_dirs.is_empty() {
 		"default scan (*.t.md)".to_string()
@@ -1919,6 +2123,27 @@ fn run_info(
 				"Canonical hints",
 				report.templates.canonical_hints.join(", "),
 			);
+			if !report.templates.namespaces.is_empty() {
+				print_field("Namespaces", report.templates.namespaces.len());
+				for ns in &report.templates.namespaces {
+					let mut details = format!("{} [{}] -> {}", ns.namespace, ns.kind, ns.location);
+					if let Some(rev) = &ns.resolved_rev {
+						let short = &rev[..rev.len().min(12)];
+						details.push_str(" (");
+						details.push_str(short);
+						details.push(')');
+					} else if let Some(sha) = &ns.sha256 {
+						let short = &sha[..sha.len().min(12)];
+						details.push_str(" (sha256:");
+						details.push_str(short);
+						details.push(')');
+					}
+					if let Some(cached) = ns.cached {
+						details.push_str(if cached { " [cached]" } else { " [not cached]" });
+					}
+					println!("{:<28} {details}", "namespace");
+				}
+			}
 			if report.templates.discovered_files.is_empty() {
 				print_field("Discovered files", "none");
 			} else {
@@ -2033,7 +2258,11 @@ fn run_doctor(
 	format: DoctorOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
-	let report = mdt_core::doctor::doctor_report(root, &options);
+	let report = mdt_core::doctor::doctor_report_with_remote_options(
+		root,
+		&options,
+		remote_options_from_args(args, false),
+	);
 
 	match format {
 		DoctorOutputFormat::Json => {
@@ -2406,24 +2635,24 @@ fn print_template_warnings(warnings: &[TemplateWarning], root: &Path) {
 }
 
 /// Write a unified diff between two strings, colorized, into `out`.
-fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str) {
+fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str, use_color: bool) {
 	for change in diff::diff_lines(current, expected) {
 		let line = change.value;
 		let suffix = if line.ends_with('\n') { "" } else { "\n" };
 		match change.tag {
 			diff::ChangeTag::Delete => {
-				let _ = write!(
-					out,
-					"  {}{suffix}",
-					styled!(stderr, format!("-{line}"), red)
-				);
+				if use_color {
+					let _ = write!(out, "  \x1b[31m-{line}\x1b[39m{suffix}");
+				} else {
+					let _ = write!(out, "  -{line}{suffix}");
+				}
 			}
 			diff::ChangeTag::Insert => {
-				let _ = write!(
-					out,
-					"  {}{suffix}",
-					styled!(stderr, format!("+{line}"), green)
-				);
+				if use_color {
+					let _ = write!(out, "  \x1b[32m+{line}\x1b[39m{suffix}");
+				} else {
+					let _ = write!(out, "  +{line}{suffix}");
+				}
 			}
 			diff::ChangeTag::Equal => {
 				let _ = write!(out, "   {line}{suffix}");

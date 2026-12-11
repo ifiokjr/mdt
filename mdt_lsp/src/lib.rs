@@ -25,6 +25,7 @@
 //! It communicates over stdin/stdout and uses the editor's workspace folder as the project root.
 //! <!-- {/mdtLspOverview} -->
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -46,9 +47,12 @@ use mdt_core::project::ConsumerEntry;
 use mdt_core::project::Project;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ProviderEntry;
+use mdt_core::project::TemplateOrigin;
 use mdt_core::project::extract_content_between_tags;
 use mdt_core::project::is_markdown_path;
+use mdt_core::project::normalize_lexically;
 use mdt_core::project::normalize_line_endings;
+use mdt_core::project::resolve_namespace_for_file;
 use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 
@@ -106,6 +110,8 @@ fn empty_project_context() -> ProjectContext {
 		markdown_codeblocks: CodeBlockFilter::default(),
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	}
 }
 
@@ -113,6 +119,46 @@ impl WorkspaceState {
 	/// Store the result of a successful project scan.
 	fn apply_scan(&mut self, ctx: ProjectContext) {
 		self.ctx = ctx;
+	}
+
+	/// Resolve the configured template namespace and origin for `file_path`.
+	fn resolve_provider_mount(&self, file_path: &Path) -> (Option<String>, TemplateOrigin) {
+		if !self.ctx.root.as_os_str().is_empty() {
+			if let Some((ns, origin)) =
+				resolve_namespace_for_file(&self.ctx.root, file_path, &self.ctx.template_namespaces)
+			{
+				return (Some(ns), origin);
+			}
+		}
+
+		if let Some(existing) = self
+			.ctx
+			.project
+			.providers
+			.values()
+			.find(|entry| entry.file == file_path)
+		{
+			return (existing.namespace.clone(), existing.origin);
+		}
+
+		let origin = if self.ctx.root.as_os_str().is_empty()
+			|| normalize_lexically(file_path).starts_with(&self.ctx.root)
+		{
+			TemplateOrigin::Local
+		} else {
+			TemplateOrigin::External
+		};
+		(None, origin)
+	}
+
+	/// Qualify a raw provider block name from `uri` with its mounted namespace
+	/// (if any).
+	fn qualified_provider_name(&self, uri: &Uri, raw_name: &str) -> String {
+		let file_path = document_path(uri);
+		match self.resolve_provider_mount(&file_path).0 {
+			Some(ns) => format!("{ns}.{raw_name}"),
+			None => raw_name.to_string(),
+		}
 	}
 
 	/// Synchronous project scan used by tests. The server itself scans on
@@ -147,6 +193,8 @@ impl WorkspaceState {
 			.and_then(|name| name.to_str())
 			.is_some_and(|name| name.ends_with(".t.md"));
 
+		let (namespace, origin) = self.resolve_provider_mount(&file_path);
+
 		if is_template {
 			// Drop this file's previous providers first: providers removed or
 			// renamed in the document would otherwise linger (and power
@@ -162,29 +210,33 @@ impl WorkspaceState {
 			let block_content = extract_content_between_tags(&doc.content, block);
 
 			if block.r#type == BlockType::Provider && is_template {
-				self.ctx.project.providers.insert(
-					block.name.clone(),
-					ProviderEntry {
-						block: block.clone(),
-						file: file_path.clone(),
-						content: block_content,
-					},
-				);
-			}
-		}
-
-		// Update consumers for this file: remove existing then re-add.
-		let consumers = &mut self.ctx.project.consumers;
-		consumers.retain(|c| c.file != file_path);
-
-		for block in &doc.blocks {
-			if matches!(block.r#type, BlockType::Consumer | BlockType::Inline) {
-				let block_content = extract_content_between_tags(&doc.content, block);
-				consumers.push(ConsumerEntry {
+				let entry = ProviderEntry {
 					block: block.clone(),
 					file: file_path.clone(),
 					content: block_content,
-				});
+					namespace: namespace.clone(),
+					origin,
+				};
+				let qualified_name = entry.qualified_name().into_owned();
+				self.ctx.project.providers.insert(qualified_name, entry);
+			}
+		}
+
+		// Update consumers for this file: remove existing then re-add (only for
+		// local project files, matching `mdt_core` scan behavior).
+		let consumers = &mut self.ctx.project.consumers;
+		consumers.retain(|c| c.file != file_path);
+
+		if origin == TemplateOrigin::Local {
+			for block in &doc.blocks {
+				if matches!(block.r#type, BlockType::Consumer | BlockType::Inline) {
+					let block_content = extract_content_between_tags(&doc.content, block);
+					consumers.push(ConsumerEntry {
+						block: block.clone(),
+						file: file_path.clone(),
+						content: block_content,
+					});
+				}
 			}
 		}
 	}
@@ -227,9 +279,14 @@ fn parse_document_content(
 	result.unwrap_or_default()
 }
 
-/// Count provider definitions for `name` in the current document and collect
-/// conflicting provider files from other documents and cached project state.
-fn provider_conflicts_for(state: &WorkspaceState, uri: &Uri, name: &str) -> (usize, Vec<PathBuf>) {
+/// Count provider definitions for `qualified_name` in the current document and
+/// collect conflicting provider files from other documents and cached project
+/// state.
+fn provider_conflicts_for(
+	state: &WorkspaceState,
+	uri: &Uri,
+	qualified_name: &str,
+) -> (usize, Vec<PathBuf>) {
 	let mut current_count = 0;
 	let mut other_files: Vec<PathBuf> = Vec::new();
 
@@ -244,10 +301,24 @@ fn provider_conflicts_for(state: &WorkspaceState, uri: &Uri, name: &str) -> (usi
 			continue;
 		}
 
+		let doc_ns = state.resolve_provider_mount(&document_path(doc_uri)).0;
 		let count = doc
 			.blocks
 			.iter()
-			.filter(|block| block.r#type == BlockType::Provider && block.name == name)
+			.filter(|block| {
+				if block.r#type != BlockType::Provider {
+					return false;
+				}
+				match &doc_ns {
+					Some(ns) => {
+						qualified_name
+							.strip_prefix(ns.as_str())
+							.and_then(|rest| rest.strip_prefix('.'))
+							== Some(block.name.as_str())
+					}
+					None => block.name == qualified_name,
+				}
+			})
 			.count();
 
 		if count == 0 {
@@ -268,7 +339,7 @@ fn provider_conflicts_for(state: &WorkspaceState, uri: &Uri, name: &str) -> (usi
 		}
 	}
 
-	if let Some(provider) = state.ctx.project.providers.get(name) {
+	if let Some(provider) = state.ctx.project.providers.get(qualified_name) {
 		if let Some(provider_uri) = path_to_uri(&provider.file) {
 			if provider_uri != *uri && !other_uris.contains(&provider_uri) {
 				other_uris.push(provider_uri);
@@ -433,6 +504,7 @@ impl MdtLanguageServer {
 						"=".to_string(),
 						"@".to_string(),
 						"|".to_string(),
+						".".to_string(),
 					]),
 					..Default::default()
 				}),
@@ -898,8 +970,13 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 			}
 			BlockType::Provider => {
 				if is_template {
+					let (namespace, origin) = state.resolve_provider_mount(&doc_path);
+					let qualified_name = match &namespace {
+						Some(ns) => format!("{ns}.{}", block.name),
+						None => block.name.clone(),
+					};
 					let (current_count, other_files) =
-						provider_conflicts_for(state, uri, &block.name);
+						provider_conflicts_for(state, uri, &qualified_name);
 
 					if current_count > 1 || !other_files.is_empty() {
 						let mut details = Vec::new();
@@ -919,9 +996,8 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 							severity: Some(DiagnosticSeverity::ERROR),
 							source: Some("mdt".to_string()),
 							message: format!(
-								"Duplicate provider block `{}`. Provider names are global; \
-								 conflicts found in {}",
-								block.name,
+								"Duplicate provider block `{qualified_name}`. Provider names are \
+								 global; conflicts found in {}",
 								details.join(", ")
 							),
 							..Default::default()
@@ -930,20 +1006,24 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 					}
 
 					// Unused providers do not fail `mdt check`; they are
-					// warnings.
-					let has_consumers = state.ctx.project.consumers.iter().any(|consumer| {
-						consumer.block.r#type == BlockType::Consumer
-							&& consumer.block.name == block.name
-					});
-
-					if !has_consumers {
-						diagnostics.push(Diagnostic {
-							range: to_lsp_range(&block.opening),
-							severity: Some(DiagnosticSeverity::WARNING),
-							source: Some("mdt".to_string()),
-							message: format!("Provider block `{}` has no consumers", block.name),
-							..Default::default()
+					// warnings. Only warn for local project templates.
+					if origin == TemplateOrigin::Local {
+						let has_consumers = state.ctx.project.consumers.iter().any(|consumer| {
+							consumer.block.r#type == BlockType::Consumer
+								&& consumer.block.name == qualified_name
 						});
+
+						if !has_consumers {
+							diagnostics.push(Diagnostic {
+								range: to_lsp_range(&block.opening),
+								severity: Some(DiagnosticSeverity::WARNING),
+								source: Some("mdt".to_string()),
+								message: format!(
+									"Provider block `{qualified_name}` has no consumers"
+								),
+								..Default::default()
+							});
+						}
 					}
 				} else {
 					diagnostics.push(Diagnostic {
@@ -1035,6 +1115,18 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 					"\n**Provider source:** `{}`",
 					provider.file.display()
 				));
+				if let Some(ns) = &provider.namespace {
+					parts.push(format!("\n**Namespace:** `{ns}`"));
+				}
+				match provider.origin {
+					TemplateOrigin::External => {
+						parts.push("\n**Origin:** external".to_string());
+					}
+					TemplateOrigin::Remote => {
+						parts.push("\n**Origin:** remote (read-only)".to_string());
+					}
+					_ => {}
+				}
 				parts.extend(transformer_chain(block));
 			}
 
@@ -1073,8 +1165,16 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 			parts.join("")
 		}
 		BlockType::Provider => {
+			let (namespace, _) = state.resolve_provider_mount(&document_path(uri));
+			let qualified_name = match &namespace {
+				Some(ns) => format!("{ns}.{}", block.name),
+				None => block.name.clone(),
+			};
 			let mut parts = Vec::new();
-			parts.push(format!("**Provider block:** `{}`", block.name));
+			parts.push(format!("**Provider block:** `{qualified_name}`"));
+			if let Some(ns) = &namespace {
+				parts.push(format!("\n**Namespace:** `{ns}`"));
+			}
 
 			let content = extract_content_between_tags(&doc.content, block);
 			let consumer_count = state
@@ -1082,7 +1182,7 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 				.project
 				.consumers
 				.iter()
-				.filter(|c| c.block.name == block.name)
+				.filter(|c| c.block.r#type == BlockType::Consumer && c.block.name == qualified_name)
 				.count();
 
 			parts.push(format!("\n**Referenced by:** {consumer_count} consumer(s)"));
@@ -1093,7 +1193,7 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 				.project
 				.consumers
 				.iter()
-				.filter(|c| c.block.name == block.name)
+				.filter(|c| c.block.r#type == BlockType::Consumer && c.block.name == qualified_name)
 				.map(|c| format!("`{}`", c.file.display()))
 				.collect();
 
@@ -1140,6 +1240,22 @@ fn content_preview(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Completions
 // ---------------------------------------------------------------------------
+/// Extract the typed block name prefix immediately after the last `{=`, `{@`,
+/// `{~`, or `{/` sigil on the line, along with its UTF-16 start column.
+fn typed_block_name_prefix(before_cursor: &str) -> Option<(u32, &str)> {
+	let tag_start = ["{=", "{@", "{~", "{/"]
+		.iter()
+		.filter_map(|marker| before_cursor.rfind(marker).map(|idx| idx + marker.len()))
+		.max()?;
+	let typed = &before_cursor[tag_start..];
+	// Stop if the tag was already closed or moved past the block name.
+	if typed.contains(['}', '|', ':', ' ', '\t']) {
+		return None;
+	}
+	let start_col = utf16_len(&before_cursor[..tag_start]);
+	Some((start_col, typed))
+}
+
 /// Compute completion items at a position.
 fn compute_completions(
 	state: &WorkspaceState,
@@ -1166,7 +1282,7 @@ fn compute_completions(
 	};
 
 	// Check if we're in a context where block name completion makes sense:
-	// after `{=`, `{@`, or `{/`
+	// after `{=`, `{@`, `{~`, or `{/`
 	let in_tag_context = before_cursor.contains("{=")
 		|| before_cursor.contains("{@")
 		|| before_cursor.contains("{~")
@@ -1188,6 +1304,18 @@ fn compute_completions(
 	}
 
 	if in_tag_context {
+		if let Some((start_col, prefix)) = typed_block_name_prefix(before_cursor) {
+			if prefix.contains('.') {
+				let replace_range = Range {
+					start: Position {
+						line: position.line,
+						character: start_col,
+					},
+					end: position,
+				};
+				return block_name_completions_with_prefix(state, prefix, replace_range);
+			}
+		}
 		return block_name_completions(state);
 	}
 
@@ -1210,6 +1338,39 @@ fn block_name_completions(state: &WorkspaceState) -> Vec<CompletionItem> {
 					kind: MarkupKind::Markdown,
 					value: format!("```\n{}\n```", entry.content.trim()),
 				})),
+				..Default::default()
+			}
+		})
+		.collect()
+}
+
+/// Generate completion items filtered to a dot-qualified namespace prefix
+/// (e.g. `cli.`), attaching a `TextEdit` covering the already-typed prefix so
+/// editors replace `cli.` cleanly instead of inserting `cli.cli.install`.
+fn block_name_completions_with_prefix(
+	state: &WorkspaceState,
+	prefix: &str,
+	replace_range: Range,
+) -> Vec<CompletionItem> {
+	state
+		.ctx
+		.project
+		.providers
+		.iter()
+		.filter(|(name, _)| name.starts_with(prefix))
+		.map(|(name, entry)| {
+			CompletionItem {
+				label: name.clone(),
+				kind: Some(CompletionItemKind::REFERENCE),
+				detail: Some(format!("Provider from {}", entry.file.display())),
+				documentation: Some(Documentation::MarkupContent(MarkupContent {
+					kind: MarkupKind::Markdown,
+					value: format!("```\n{}\n```", entry.content.trim()),
+				})),
+				text_edit: Some(TextEdit {
+					range: replace_range,
+					new_text: name.clone(),
+				}),
 				..Default::default()
 			}
 		})
@@ -1320,13 +1481,14 @@ fn compute_goto_definition(
 			}))
 		}
 		BlockType::Provider => {
+			let qualified_name = state.qualified_provider_name(uri, &block.name);
 			// Navigate to all consumers of this provider.
 			let locations: Vec<Location> = state
 				.ctx
 				.project
 				.consumers
 				.iter()
-				.filter(|c| c.block.name == block.name)
+				.filter(|c| c.block.r#type == BlockType::Consumer && c.block.name == qualified_name)
 				.filter_map(|c| {
 					let consumer_uri = path_to_uri(&c.file)?;
 					Some(Location {
@@ -1501,14 +1663,18 @@ fn compute_references(
 ) -> Option<Vec<Location>> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
-	let name = &block.name;
+	let target_name = if block.r#type == BlockType::Provider {
+		state.qualified_provider_name(uri, &block.name)
+	} else {
+		block.name.clone()
+	};
 
 	let mut locations = Vec::new();
 
 	if block.r#type == BlockType::Inline {
 		// Inline blocks only reference other inline blocks of the same name.
 		for consumer in &state.ctx.project.consumers {
-			if consumer.block.r#type == BlockType::Inline && consumer.block.name == *name {
+			if consumer.block.r#type == BlockType::Inline && consumer.block.name == target_name {
 				if let Some(consumer_uri) = path_to_uri(&consumer.file) {
 					locations.push(Location {
 						uri: consumer_uri,
@@ -1519,7 +1685,7 @@ fn compute_references(
 		}
 	} else {
 		// Include the provider location if it exists.
-		if let Some(provider) = state.ctx.project.providers.get(name) {
+		if let Some(provider) = state.ctx.project.providers.get(&target_name) {
 			if let Some(provider_uri) = path_to_uri(&provider.file) {
 				locations.push(Location {
 					uri: provider_uri,
@@ -1530,7 +1696,7 @@ fn compute_references(
 
 		// Include all consumer locations.
 		for consumer in &state.ctx.project.consumers {
-			if consumer.block.r#type == BlockType::Consumer && consumer.block.name == *name {
+			if consumer.block.r#type == BlockType::Consumer && consumer.block.name == target_name {
 				if let Some(consumer_uri) = path_to_uri(&consumer.file) {
 					locations.push(Location {
 						uri: consumer_uri,
@@ -1623,8 +1789,43 @@ fn extract_tag_text<'a>(content: &'a str, tag_pos: &mdt_core::Position) -> &'a s
 	}
 }
 
-/// Compute `prepare_rename`: validate the cursor is on a block name and return
-/// its range.
+/// Build opening and closing tag rename edits for a single block.
+fn rename_edits_for_block(
+	content: &str,
+	blk: &Block,
+	old_tag_name: &str,
+	new_tag_name: &str,
+) -> Vec<TextEdit> {
+	let mut edits = Vec::new();
+
+	let open_text = extract_tag_text(content, &blk.opening);
+	if let Some(range) =
+		find_name_range_in_tag(open_text, to_lsp_position(&blk.opening.start), old_tag_name)
+	{
+		edits.push(TextEdit {
+			range,
+			new_text: new_tag_name.to_string(),
+		});
+	}
+
+	let close_text = extract_tag_text(content, &blk.closing);
+	if let Some(range) = find_name_range_in_tag(
+		close_text,
+		to_lsp_position(&blk.closing.start),
+		old_tag_name,
+	) {
+		edits.push(TextEdit {
+			range,
+			new_text: new_tag_name.to_string(),
+		});
+	}
+
+	edits
+}
+
+/// Compute `prepare_rename`: validate the cursor is on a renameable block name
+/// and return its range. Refuses renaming providers owned by external or remote
+/// template namespaces.
 fn compute_prepare_rename(
 	state: &WorkspaceState,
 	uri: &Uri,
@@ -1632,6 +1833,18 @@ fn compute_prepare_rename(
 ) -> Option<PrepareRenameResponse> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
+
+	let target_name = if block.r#type == BlockType::Provider {
+		state.qualified_provider_name(uri, &block.name)
+	} else {
+		block.name.clone()
+	};
+
+	if let Some(provider) = state.ctx.project.providers.get(&target_name) {
+		if provider.origin != TemplateOrigin::Local {
+			return None;
+		}
+	}
 
 	let tag_text = extract_tag_text(&doc.content, &block.opening);
 	let name_range =
@@ -1641,6 +1854,10 @@ fn compute_prepare_rename(
 }
 
 /// Compute rename: rename a block name across all provider and consumer tags.
+/// For providers mounted under a local `[templates.namespaces]` entry, only
+/// the leaf name in the `.t.md` provider tags is edited while consumer tags
+/// receive the updated qualified name. External and remote providers cannot be
+/// renamed.
 fn compute_rename(
 	state: &WorkspaceState,
 	uri: &Uri,
@@ -1649,160 +1866,91 @@ fn compute_rename(
 ) -> Option<WorkspaceEdit> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
-	let old_name = &block.name;
+	let old_qualified = if block.r#type == BlockType::Provider {
+		state.qualified_provider_name(uri, &block.name)
+	} else {
+		block.name.clone()
+	};
 
-	let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
-
-	// Collect all blocks to rename: the provider + all consumers with this
-	// name.
-	let mut blocks_to_rename: Vec<(&Block, &str, Uri)> = Vec::new();
-
-	// Add the provider if it exists.
-	if let Some(provider) = state.ctx.project.providers.get(old_name) {
-		if let Some(provider_uri) = path_to_uri(&provider.file) {
-			blocks_to_rename.push((&provider.block, "", provider_uri));
-		}
+	let provider = state.ctx.project.providers.get(&old_qualified);
+	if provider.is_some_and(|p| p.origin != TemplateOrigin::Local) {
+		return None;
 	}
 
-	// Add all consumers with this name.
-	for consumer in &state.ctx.project.consumers {
-		if consumer.block.name == *old_name {
-			if let Some(consumer_uri) = path_to_uri(&consumer.file) {
-				blocks_to_rename.push((&consumer.block, "", consumer_uri));
+	let (new_provider_raw, new_qualified) =
+		if let Some(ns) = provider.and_then(|p| p.namespace.as_deref()) {
+			let prefix = format!("{ns}.");
+			if block.r#type == BlockType::Provider {
+				let raw = new_name.strip_prefix(&prefix).unwrap_or(new_name);
+				if raw.is_empty() {
+					return None;
+				}
+				(raw.to_string(), format!("{prefix}{raw}"))
+			} else if let Some(raw) = new_name.strip_prefix(&prefix) {
+				if raw.is_empty() {
+					return None;
+				}
+				(raw.to_string(), new_name.to_string())
+			} else if !new_name.contains('.') && !new_name.is_empty() {
+				(new_name.to_string(), format!("{prefix}{new_name}"))
+			} else {
+				// Changing a mounted provider's namespace prefix requires moving
+				// the template file between mounts; refuse to produce broken edits.
+				return None;
 			}
-		}
-	}
-
-	for (blk, _, blk_uri) in &blocks_to_rename {
-		// Get the document content for this block's file.
-		let content = if let Some(doc) = state.documents.get(blk_uri) {
-			&doc.content
 		} else {
-			// For files not currently open, we need to read the file content
-			// from the provider/consumer entry.
-			continue;
+			(new_name.to_string(), new_name.to_string())
 		};
 
-		let mut edits = Vec::new();
+	let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+	let mut disk_cache: HashMap<&Path, Option<String>> = HashMap::new();
 
-		// Rename in the opening tag.
-		let open_text = extract_tag_text(content, &blk.opening);
-
-		if let Some(range) =
-			find_name_range_in_tag(open_text, to_lsp_position(&blk.opening.start), old_name)
-		{
-			edits.push(TextEdit {
-				range,
-				new_text: new_name.to_string(),
-			});
-		}
-
-		// Rename in the closing tag.
-		let close_text = extract_tag_text(content, &blk.closing);
-
-		if let Some(range) =
-			find_name_range_in_tag(close_text, to_lsp_position(&blk.closing.start), old_name)
-		{
-			edits.push(TextEdit {
-				range,
-				new_text: new_name.to_string(),
-			});
-		}
-
-		if !edits.is_empty() {
-			changes.entry(blk_uri.clone()).or_default().extend(edits);
-		}
-	}
-
-	// Also handle files that are not currently open in the editor.
-	// For the provider file, if not open we can try reading from disk via
-	// the stored file path.
-	if let Some(provider) = state.ctx.project.providers.get(old_name) {
-		let provider_uri_opt = path_to_uri(&provider.file);
-
-		if let Some(provider_uri) = provider_uri_opt {
-			if !state.documents.contains_key(&provider_uri) {
-				// Read file from disk.
-				if let Ok(content) = std::fs::read_to_string(&provider.file) {
-					let mut edits = Vec::new();
-
-					let open_text = extract_tag_text(&content, &provider.block.opening);
-					if let Some(range) = find_name_range_in_tag(
-						open_text,
-						to_lsp_position(&provider.block.opening.start),
-						old_name,
-					) {
-						edits.push(TextEdit {
-							range,
-							new_text: new_name.to_string(),
-						});
-					}
-
-					let close_text = extract_tag_text(&content, &provider.block.closing);
-					if let Some(range) = find_name_range_in_tag(
-						close_text,
-						to_lsp_position(&provider.block.closing.start),
-						old_name,
-					) {
-						edits.push(TextEdit {
-							range,
-							new_text: new_name.to_string(),
-						});
-					}
-
-					if !edits.is_empty() {
-						changes.entry(provider_uri).or_default().extend(edits);
-					}
+	// Rename the provider tags if the provider exists.
+	if let Some(provider) = provider {
+		if let Some(provider_uri) = path_to_uri(&provider.file) {
+			let content = if let Some(open_doc) = state.documents.get(&provider_uri) {
+				Some(open_doc.content.as_str())
+			} else {
+				disk_cache
+					.entry(provider.file.as_path())
+					.or_insert_with(|| std::fs::read_to_string(&provider.file).ok())
+					.as_deref()
+			};
+			if let Some(content) = content {
+				let edits = rename_edits_for_block(
+					content,
+					&provider.block,
+					&provider.block.name,
+					&new_provider_raw,
+				);
+				if !edits.is_empty() {
+					changes.entry(provider_uri).or_default().extend(edits);
 				}
 			}
 		}
 	}
 
-	// For consumer files not currently open — read each unique file at most once.
-	let mut disk_cache: HashMap<&Path, Option<String>> = HashMap::new();
+	// Rename all consumers with this qualified name.
 	for consumer in &state.ctx.project.consumers {
-		if consumer.block.name != *old_name {
+		if consumer.block.name != old_qualified {
 			continue;
 		}
-
-		let consumer_uri_opt = path_to_uri(&consumer.file);
-
-		if let Some(consumer_uri) = consumer_uri_opt {
-			if !state.documents.contains_key(&consumer_uri) {
-				let content = disk_cache
-					.entry(consumer.file.as_path())
-					.or_insert_with(|| std::fs::read_to_string(&consumer.file).ok());
-				if let Some(content) = content.as_deref() {
-					let mut edits = Vec::new();
-
-					let open_text = extract_tag_text(content, &consumer.block.opening);
-					if let Some(range) = find_name_range_in_tag(
-						open_text,
-						to_lsp_position(&consumer.block.opening.start),
-						old_name,
-					) {
-						edits.push(TextEdit {
-							range,
-							new_text: new_name.to_string(),
-						});
-					}
-
-					let close_text = extract_tag_text(content, &consumer.block.closing);
-					if let Some(range) = find_name_range_in_tag(
-						close_text,
-						to_lsp_position(&consumer.block.closing.start),
-						old_name,
-					) {
-						edits.push(TextEdit {
-							range,
-							new_text: new_name.to_string(),
-						});
-					}
-
-					if !edits.is_empty() {
-						changes.entry(consumer_uri).or_default().extend(edits);
-					}
-				}
+		let Some(consumer_uri) = path_to_uri(&consumer.file) else {
+			continue;
+		};
+		let content = if let Some(open_doc) = state.documents.get(&consumer_uri) {
+			Some(open_doc.content.as_str())
+		} else {
+			disk_cache
+				.entry(consumer.file.as_path())
+				.or_insert_with(|| std::fs::read_to_string(&consumer.file).ok())
+				.as_deref()
+		};
+		if let Some(content) = content {
+			let edits =
+				rename_edits_for_block(content, &consumer.block, &old_qualified, &new_qualified);
+			if !edits.is_empty() {
+				changes.entry(consumer_uri).or_default().extend(edits);
 			}
 		}
 	}

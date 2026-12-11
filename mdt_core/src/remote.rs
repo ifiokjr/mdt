@@ -1,0 +1,1306 @@
+//! Remote template namespace materialization (Git repositories and HTTP(S) URLs),
+//! local cache management under `.mdt/cache/templates/`, optional `mdt.lock`
+//! pinning, and pure-Rust SHA-256 verification.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use serde::Serialize;
+use tracing::debug;
+
+use crate::MdtConfig;
+use crate::MdtError;
+use crate::MdtResult;
+use crate::config::GitTemplateSource;
+use crate::config::TemplateNamespaceSource;
+use crate::config::UrlTemplateSource;
+use crate::project::is_template_file;
+use crate::project::normalize_lexically;
+
+const REMOTE_STATE_FILE_NAME: &str = "state-v1.cache";
+const LOCKFILE_NAME: &str = "mdt.lock";
+const LOCKFILE_VERSION: u32 = 1;
+
+/// Options controlling how remote template namespaces are materialized.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteFetchOptions {
+	/// Never access the network; fail if a required remote template is not
+	/// already present in `.mdt/cache/templates/`.
+	pub offline: bool,
+	/// Re-fetch remote sources even when a cached copy exists.
+	pub refresh: bool,
+	/// Require every remote namespace to match an existing `mdt.lock` entry
+	/// (never update the lockfile or float to new upstream commits).
+	pub frozen: bool,
+}
+
+/// A materialized remote namespace ready to be scanned by the project scanner.
+#[derive(Debug, Clone)]
+pub struct MaterializedRemote {
+	/// Namespace key from `[templates.namespaces]`.
+	pub namespace: String,
+	/// Local cached directory or `*.t.md` file path to scan.
+	pub scan_path: PathBuf,
+	/// Resolved Git commit SHA (for Git sources).
+	pub resolved_rev: Option<String>,
+	/// Content SHA-256 hex digest (for URL sources).
+	pub sha256: Option<String>,
+	/// Whether this materialization reused the local cache without fetching.
+	pub from_cache: bool,
+}
+
+/// Summary of one namespace fetched by [`fetch_remote_namespaces`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchedNamespaceReport {
+	pub namespace: String,
+	pub kind: String,
+	pub source: String,
+	pub resolved_rev: Option<String>,
+	pub sha256: Option<String>,
+	pub from_cache: bool,
+	pub cache_path: String,
+}
+
+/// Result returned by [`fetch_remote_namespaces`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchReport {
+	pub namespaces: Vec<FetchedNamespaceReport>,
+	pub lockfile_updated: bool,
+	pub lockfile_path: Option<String>,
+}
+
+/// Read-only inspection of one cached remote namespace for `mdt info` / `mdt doctor`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteCacheStatus {
+	pub cached: bool,
+	pub resolved_rev: Option<String>,
+	pub sha256: Option<String>,
+	pub locked_rev: Option<String>,
+	pub locked_sha256: Option<String>,
+}
+
+/// Pinned remote template metadata persisted in `mdt.lock`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TemplateLockfile {
+	pub version: u32,
+	pub namespaces: BTreeMap<String, LockedNamespace>,
+}
+
+/// One locked namespace entry in `mdt.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedNamespace {
+	pub kind: String,
+	pub source: String,
+	pub rev: Option<String>,
+	pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RemoteStateCache {
+	entries: BTreeMap<String, RemoteStateEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteStateEntry {
+	config_hash: String,
+	kind: String,
+	source: String,
+	local_path: PathBuf,
+	resolved_rev: Option<String>,
+	sha256: Option<String>,
+	fetched_unix_ms: u64,
+}
+
+fn templates_cache_dir(root: &Path) -> PathBuf {
+	root.join(".mdt").join("cache").join("templates")
+}
+
+fn state_cache_path(root: &Path) -> PathBuf {
+	templates_cache_dir(root).join(REMOTE_STATE_FILE_NAME)
+}
+
+/// Path to `mdt.lock` at `root`.
+#[must_use]
+pub fn lockfile_path(root: &Path) -> PathBuf {
+	root.join(LOCKFILE_NAME)
+}
+
+/// Load `mdt.lock` from `root`, returning `Ok(None)` when no lockfile exists.
+#[cold]
+#[inline(never)]
+pub fn load_lockfile(root: &Path) -> MdtResult<Option<TemplateLockfile>> {
+	let path = lockfile_path(root);
+	if !path.is_file() {
+		return Ok(None);
+	}
+	let raw = std::fs::read_to_string(&path)?;
+	let lock = parse_lockfile(&raw).map_err(|reason| {
+		MdtError::ConfigParse(format!("{}: invalid lockfile: {reason}", path.display()))
+	})?;
+	if lock.version != LOCKFILE_VERSION {
+		return Err(MdtError::ConfigParse(format!(
+			"{}: unsupported lockfile version {} (expected {LOCKFILE_VERSION})",
+			path.display(),
+			lock.version
+		)));
+	}
+	Ok(Some(lock))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_lockfile(raw: &str) -> Result<TemplateLockfile, String> {
+	let mut version: Option<u32> = None;
+	let mut namespaces: BTreeMap<String, LockedNamespace> = BTreeMap::new();
+	let mut current_ns: Option<String> = None;
+	let mut cur_kind: Option<String> = None;
+	let mut cur_source: Option<String> = None;
+	let mut cur_rev: Option<String> = None;
+	let mut cur_sha: Option<String> = None;
+
+	let flush = |ns_opt: &mut Option<String>,
+	             kind: &mut Option<String>,
+	             source: &mut Option<String>,
+	             rev: &mut Option<String>,
+	             sha: &mut Option<String>,
+	             out: &mut BTreeMap<String, LockedNamespace>|
+	 -> Result<(), String> {
+		let Some(ns) = ns_opt.take() else {
+			return Ok(());
+		};
+		let kind = kind
+			.take()
+			.ok_or_else(|| format!("namespace `{ns}` missing `kind`"))?;
+		let source = source
+			.take()
+			.ok_or_else(|| format!("namespace `{ns}` missing `source`"))?;
+		out.insert(
+			ns,
+			LockedNamespace {
+				kind,
+				source,
+				rev: rev.take(),
+				sha256: sha.take(),
+			},
+		);
+		Ok(())
+	};
+
+	for (idx, raw_line) in raw.lines().enumerate() {
+		let line = raw_line.trim();
+		if line.is_empty() || line.starts_with('#') {
+			continue;
+		}
+		if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+			flush(
+				&mut current_ns,
+				&mut cur_kind,
+				&mut cur_source,
+				&mut cur_rev,
+				&mut cur_sha,
+				&mut namespaces,
+			)?;
+			let rest = header
+				.trim()
+				.strip_prefix("namespaces.")
+				.ok_or_else(|| format!("line {}: unexpected table `[{header}]`", idx + 1))?;
+			let ns = if rest.starts_with('"') {
+				unescape_toml_string(rest)
+					.ok_or_else(|| format!("line {}: invalid quoted namespace `{rest}`", idx + 1))?
+			} else {
+				rest.trim().to_string()
+			};
+			current_ns = Some(ns);
+			continue;
+		}
+		let Some((k, v)) = line.split_once('=') else {
+			return Err(format!("line {}: expected `key = value`", idx + 1));
+		};
+		let key = k.trim();
+		let val = v.trim();
+		if current_ns.is_none() {
+			if key == "version" {
+				version = Some(
+					val.parse::<u32>()
+						.map_err(|_| format!("line {}: invalid version `{val}`", idx + 1))?,
+				);
+			} else {
+				return Err(format!("line {}: unknown top-level key `{key}`", idx + 1));
+			}
+		} else {
+			let s = unescape_toml_string(val)
+				.ok_or_else(|| format!("line {}: expected quoted string for `{key}`", idx + 1))?;
+			match key {
+				"kind" => cur_kind = Some(s),
+				"source" => cur_source = Some(s),
+				"rev" => cur_rev = Some(s),
+				"sha256" => cur_sha = Some(s),
+				_ => return Err(format!("line {}: unknown field `{key}`", idx + 1)),
+			}
+		}
+	}
+
+	flush(
+		&mut current_ns,
+		&mut cur_kind,
+		&mut cur_source,
+		&mut cur_rev,
+		&mut cur_sha,
+		&mut namespaces,
+	)?;
+
+	Ok(TemplateLockfile {
+		version: version.ok_or_else(|| "missing `version` field".to_string())?,
+		namespaces,
+	})
+}
+
+fn unescape_toml_string(raw: &str) -> Option<String> {
+	let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+	let mut out = String::with_capacity(inner.len());
+	let mut chars = inner.chars();
+	while let Some(ch) = chars.next() {
+		if ch == '\\' {
+			match chars.next()? {
+				'\\' => out.push('\\'),
+				'"' => out.push('"'),
+				'n' => out.push('\n'),
+				'r' => out.push('\r'),
+				't' => out.push('\t'),
+				other => out.push(other),
+			}
+		} else {
+			out.push(ch);
+		}
+	}
+	Some(out)
+}
+
+/// Write `mdt.lock` deterministically and atomically.
+#[cold]
+#[inline(never)]
+pub fn write_lockfile(root: &Path, lock: &TemplateLockfile) -> MdtResult<()> {
+	let path = lockfile_path(root);
+	let mut out = String::from(
+		"# Generated by `mdt fetch`. Commit this file for reproducible remote templates.\nversion \
+		 = 1\n",
+	);
+
+	for (namespace, entry) in &lock.namespaces {
+		out.push('\n');
+		if namespace.contains('.') {
+			out.push_str("[namespaces.\"");
+			push_escaped(&mut out, namespace);
+			out.push_str("\"]\n");
+		} else {
+			out.push_str("[namespaces.");
+			out.push_str(namespace);
+			out.push_str("]\n");
+		}
+		out.push_str("kind = \"");
+		push_escaped(&mut out, &entry.kind);
+		out.push_str("\"\nsource = \"");
+		push_escaped(&mut out, &entry.source);
+		out.push_str("\"\n");
+		if let Some(rev) = &entry.rev {
+			out.push_str("rev = \"");
+			push_escaped(&mut out, rev);
+			out.push_str("\"\n");
+		}
+		if let Some(sha) = &entry.sha256 {
+			out.push_str("sha256 = \"");
+			push_escaped(&mut out, sha);
+			out.push_str("\"\n");
+		}
+	}
+
+	write_file_atomic(&path, out.as_bytes())
+}
+
+fn push_escaped(out: &mut String, value: &str) {
+	for ch in value.chars() {
+		match ch {
+			'\\' => out.push_str("\\\\"),
+			'"' => out.push_str("\\\""),
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'\t' => out.push_str("\\t"),
+			other => out.push(other),
+		}
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn load_state_cache(root: &Path) -> RemoteStateCache {
+	let Ok(raw) = std::fs::read_to_string(state_cache_path(root)) else {
+		return RemoteStateCache::default();
+	};
+	let mut lines = raw.lines();
+	let Some(header) = lines.next() else {
+		return RemoteStateCache::default();
+	};
+	if header != "v1" {
+		return RemoteStateCache::default();
+	}
+	let mut entries = BTreeMap::new();
+	for line in lines {
+		let mut parts = line.split('\t');
+		let (
+			Some(ns),
+			Some(config_hash),
+			Some(kind),
+			Some(source),
+			Some(local_path),
+			Some(rev),
+			Some(sha),
+			Some(ts),
+		) = (
+			parts.next(),
+			parts.next(),
+			parts.next(),
+			parts.next(),
+			parts.next(),
+			parts.next(),
+			parts.next(),
+			parts.next(),
+		)
+		else {
+			continue;
+		};
+		let Ok(fetched_unix_ms) = ts.parse::<u64>() else {
+			continue;
+		};
+		entries.insert(
+			ns.to_string(),
+			RemoteStateEntry {
+				config_hash: config_hash.to_string(),
+				kind: kind.to_string(),
+				source: source.to_string(),
+				local_path: PathBuf::from(local_path),
+				resolved_rev: (!rev.is_empty()).then(|| rev.to_string()),
+				sha256: (!sha.is_empty()).then(|| sha.to_string()),
+				fetched_unix_ms,
+			},
+		);
+	}
+	RemoteStateCache { entries }
+}
+
+#[cold]
+#[inline(never)]
+fn save_state_cache(root: &Path, cache: &RemoteStateCache) {
+	let path = state_cache_path(root);
+	let Some(parent) = path.parent() else {
+		return;
+	};
+	if std::fs::create_dir_all(parent).is_err() {
+		return;
+	}
+	let mut out = String::from("v1\n");
+	for (ns, entry) in &cache.entries {
+		out.push_str(ns);
+		out.push('\t');
+		out.push_str(&entry.config_hash);
+		out.push('\t');
+		out.push_str(&entry.kind);
+		out.push('\t');
+		out.push_str(&entry.source);
+		out.push('\t');
+		out.push_str(&entry.local_path.to_string_lossy());
+		out.push('\t');
+		if let Some(rev) = &entry.resolved_rev {
+			out.push_str(rev);
+		}
+		out.push('\t');
+		if let Some(sha) = &entry.sha256 {
+			out.push_str(sha);
+		}
+		out.push('\t');
+		out.push_str(&entry.fetched_unix_ms.to_string());
+		out.push('\n');
+	}
+	let _ = write_file_atomic(&path, out.as_bytes());
+}
+
+#[cold]
+#[inline(never)]
+fn write_file_atomic(target: &Path, payload: &[u8]) -> MdtResult<()> {
+	if let Some(parent) = target.parent() {
+		std::fs::create_dir_all(parent)?;
+	}
+	let temp = target.with_extension(format!("tmp-{}-{}", std::process::id(), now_unix_nanos()));
+	std::fs::write(&temp, payload)?;
+	if let Err(err) = std::fs::rename(&temp, target) {
+		let _ = std::fs::remove_file(&temp);
+		return Err(err.into());
+	}
+	Ok(())
+}
+
+fn now_unix_ms() -> u64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn now_unix_nanos() -> u128 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |d| d.as_nanos())
+}
+
+/// Inspect cached + locked status of a single remote namespace without
+/// performing any network operations.
+#[must_use]
+pub fn inspect_remote_namespace(
+	root: &Path,
+	namespace: &str,
+	source: &TemplateNamespaceSource,
+) -> RemoteCacheStatus {
+	let state = load_state_cache(root);
+	let lock = load_lockfile(root).ok().flatten();
+	let locked = lock
+		.as_ref()
+		.and_then(|l| l.namespaces.get(namespace))
+		.filter(|entry| lock_matches_source(entry, source));
+
+	let expected_hash = remote_config_hash(namespace, source);
+	let cached_entry = state
+		.entries
+		.get(namespace)
+		.filter(|entry| cache_entry_matches(entry, &expected_hash, locked));
+
+	RemoteCacheStatus {
+		cached: cached_entry.is_some(),
+		resolved_rev: cached_entry.and_then(|e| e.resolved_rev.clone()),
+		sha256: cached_entry.and_then(|e| e.sha256.clone()),
+		locked_rev: locked.and_then(|l| l.rev.clone()),
+		locked_sha256: locked.and_then(|l| l.sha256.clone()),
+	}
+}
+
+fn cache_entry_matches(
+	entry: &RemoteStateEntry,
+	config_hash: &str,
+	locked: Option<&LockedNamespace>,
+) -> bool {
+	if entry.config_hash != config_hash || !entry.local_path.exists() {
+		return false;
+	}
+	if let Some(lock) = locked {
+		if let Some(rev) = lock.rev.as_deref() {
+			if entry.resolved_rev.as_deref() != Some(rev) {
+				return false;
+			}
+		}
+		if let Some(sha) = lock.sha256.as_deref() {
+			if !entry
+				.sha256
+				.as_deref()
+				.is_some_and(|cached| cached.eq_ignore_ascii_case(sha))
+			{
+				return false;
+			}
+		}
+	}
+	true
+}
+
+/// Materialize all remote (`git` and `url`) entries in `namespaces` into
+/// `.mdt/cache/templates/`. Returns an empty map immediately with zero disk
+/// I/O when `namespaces` contains no remote sources.
+#[cold]
+#[inline(never)]
+pub(crate) fn materialize_remote_namespaces(
+	root: &Path,
+	namespaces: &BTreeMap<String, TemplateNamespaceSource>,
+	options: RemoteFetchOptions,
+) -> MdtResult<BTreeMap<String, MaterializedRemote>> {
+	if !namespaces.values().any(TemplateNamespaceSource::is_remote) {
+		return Ok(BTreeMap::new());
+	}
+
+	let mut lock = load_lockfile(root)?;
+	let mut lock_dirty = false;
+	let mut state = load_state_cache(root);
+	let mut state_dirty = false;
+	let mut results = BTreeMap::new();
+
+	for (namespace, source) in namespaces {
+		if !source.is_remote() {
+			continue;
+		}
+
+		let locked = lock
+			.as_ref()
+			.and_then(|l| l.namespaces.get(namespace))
+			.filter(|entry| lock_matches_source(entry, source))
+			.cloned();
+
+		if options.frozen && locked.is_none() {
+			return Err(MdtError::RemoteTemplate {
+				namespace: namespace.clone(),
+				location: source.display_location(),
+				reason: "missing or outdated entry in `mdt.lock` while `--frozen` is set; run \
+				         `mdt fetch` to update `mdt.lock`"
+					.to_string(),
+			});
+		}
+
+		let effective_lock = if options.refresh && !options.frozen {
+			None
+		} else {
+			locked.as_ref()
+		};
+		let config_hash = remote_config_hash(namespace, source);
+
+		// Fast path: reuse cache when not refreshing (or when immutably pinned).
+		let is_immutably_pinned = match source {
+			TemplateNamespaceSource::Git(git) => git.rev.is_some() || effective_lock.is_some(),
+			TemplateNamespaceSource::Url(url) => url.sha256.is_some() || effective_lock.is_some(),
+			TemplateNamespaceSource::Path(_) | TemplateNamespaceSource::Local(_) => true,
+		};
+		if (!options.refresh || is_immutably_pinned)
+			&& state
+				.entries
+				.get(namespace)
+				.is_some_and(|e| cache_entry_matches(e, &config_hash, effective_lock))
+		{
+			if let Some(entry) = state.entries.get(namespace) {
+				// For URLs with a checksum, verify cached bytes still match on refresh.
+				let checksum_ok = if options.refresh {
+					if let Some(expected) = entry.sha256.as_deref() {
+						std::fs::read(&entry.local_path)
+							.is_ok_and(|bytes| sha256_hex(&bytes).eq_ignore_ascii_case(expected))
+					} else {
+						true
+					}
+				} else {
+					true
+				};
+
+				if checksum_ok {
+					debug!(namespace = %namespace, "reusing cached remote template namespace");
+					results.insert(
+						namespace.clone(),
+						MaterializedRemote {
+							namespace: namespace.clone(),
+							scan_path: entry.local_path.clone(),
+							resolved_rev: entry.resolved_rev.clone(),
+							sha256: entry.sha256.clone(),
+							from_cache: true,
+						},
+					);
+					continue;
+				}
+			}
+		}
+
+		if options.offline {
+			return Err(MdtError::RemoteTemplate {
+				namespace: namespace.clone(),
+				location: source.display_location(),
+				reason: "remote template is not cached and `--offline` was specified; run `mdt \
+				         fetch` while online first"
+					.to_string(),
+			});
+		}
+
+		let materialized = match source {
+			TemplateNamespaceSource::Git(git) => {
+				fetch_git_namespace(root, namespace, git, effective_lock, &config_hash)?
+			}
+			TemplateNamespaceSource::Url(url) => {
+				fetch_url_namespace(root, namespace, url, effective_lock, &config_hash)?
+			}
+			TemplateNamespaceSource::Path(_) | TemplateNamespaceSource::Local(_) => continue,
+		};
+
+		state.entries.insert(
+			namespace.clone(),
+			RemoteStateEntry {
+				config_hash,
+				kind: source.kind_label().to_string(),
+				source: remote_source_id(source),
+				local_path: materialized.scan_path.clone(),
+				resolved_rev: materialized.resolved_rev.clone(),
+				sha256: materialized.sha256.clone(),
+				fetched_unix_ms: now_unix_ms(),
+			},
+		);
+		state_dirty = true;
+
+		// Keep an existing `mdt.lock` consistent when `--refresh` resolves a new revision.
+		if options.refresh && !options.frozen {
+			if let Some(existing_lock) = lock.as_mut() {
+				existing_lock.namespaces.insert(
+					namespace.clone(),
+					LockedNamespace {
+						kind: source.kind_label().to_string(),
+						source: remote_source_id(source),
+						rev: materialized.resolved_rev.clone(),
+						sha256: materialized.sha256.clone(),
+					},
+				);
+				lock_dirty = true;
+			}
+		}
+
+		results.insert(namespace.clone(), materialized);
+	}
+
+	if state_dirty {
+		save_state_cache(root, &state);
+	}
+	if lock_dirty {
+		if let Some(updated_lock) = &lock {
+			write_lockfile(root, updated_lock)?;
+		}
+	}
+
+	Ok(results)
+}
+
+/// Explicitly fetch / refresh all configured remote template namespaces and
+/// (unless `options.frozen` is set) write/update `mdt.lock`.
+#[cold]
+#[inline(never)]
+pub fn fetch_remote_namespaces(root: &Path, options: RemoteFetchOptions) -> MdtResult<FetchReport> {
+	let Some(config) = MdtConfig::load(root)? else {
+		return Ok(FetchReport {
+			namespaces: Vec::new(),
+			lockfile_updated: false,
+			lockfile_path: None,
+		});
+	};
+
+	let remote_count = config
+		.templates
+		.namespaces
+		.values()
+		.filter(|source| source.is_remote())
+		.count();
+	if remote_count == 0 {
+		return Ok(FetchReport {
+			namespaces: Vec::new(),
+			lockfile_updated: false,
+			lockfile_path: None,
+		});
+	}
+
+	let materialized = materialize_remote_namespaces(root, &config.templates.namespaces, options)?;
+
+	let mut next_lock = TemplateLockfile {
+		version: LOCKFILE_VERSION,
+		namespaces: BTreeMap::new(),
+	};
+	let mut reports = Vec::with_capacity(materialized.len());
+
+	for (namespace, mat) in materialized {
+		let source = &config.templates.namespaces[&namespace];
+		let source_id = remote_source_id(source);
+
+		next_lock.namespaces.insert(
+			namespace.clone(),
+			LockedNamespace {
+				kind: source.kind_label().to_string(),
+				source: source_id.clone(),
+				rev: mat.resolved_rev.clone(),
+				sha256: mat.sha256.clone(),
+			},
+		);
+
+		reports.push(FetchedNamespaceReport {
+			namespace,
+			kind: source.kind_label().to_string(),
+			source: source_id,
+			resolved_rev: mat.resolved_rev,
+			sha256: mat.sha256,
+			from_cache: mat.from_cache,
+			cache_path: crate::project::relative_display_path(&mat.scan_path, root),
+		});
+	}
+
+	let lockfile_updated = if options.frozen {
+		false
+	} else {
+		let existing = load_lockfile(root)?;
+		if existing.as_ref() == Some(&next_lock) {
+			false
+		} else {
+			write_lockfile(root, &next_lock)?;
+			true
+		}
+	};
+
+	Ok(FetchReport {
+		namespaces: reports,
+		lockfile_updated,
+		lockfile_path: Some(LOCKFILE_NAME.to_string()),
+	})
+}
+
+fn remote_source_id(source: &TemplateNamespaceSource) -> String {
+	match source {
+		TemplateNamespaceSource::Git(git) => git.git.clone(),
+		TemplateNamespaceSource::Url(url) => url.url.clone(),
+		TemplateNamespaceSource::Path(path) => path.display().to_string(),
+		TemplateNamespaceSource::Local(local) => local.path.display().to_string(),
+	}
+}
+
+fn lock_matches_source(entry: &LockedNamespace, source: &TemplateNamespaceSource) -> bool {
+	match source {
+		TemplateNamespaceSource::Git(git) => {
+			entry.kind == "git"
+				&& entry.source == git.git
+				&& entry.rev.is_some()
+				&& git
+					.rev
+					.as_deref()
+					.is_none_or(|explicit| entry.rev.as_deref() == Some(explicit))
+		}
+		TemplateNamespaceSource::Url(url) => {
+			entry.kind == "url"
+				&& entry.source == url.url
+				&& entry.sha256.is_some()
+				&& url.sha256.as_deref().is_none_or(|explicit| {
+					entry
+						.sha256
+						.as_deref()
+						.is_some_and(|locked| locked.eq_ignore_ascii_case(explicit))
+				})
+		}
+		TemplateNamespaceSource::Path(_) | TemplateNamespaceSource::Local(_) => false,
+	}
+}
+
+fn remote_config_hash(namespace: &str, source: &TemplateNamespaceSource) -> String {
+	let key = format!("{namespace}|{}", source.cache_key_fragment());
+	sha256_hex(key.as_bytes())
+}
+
+fn resolve_git_repo_spec(root: &Path, raw: &str) -> String {
+	// URLs (`https://`, `ssh://`, `file://`, `git://`) and SCP-style SSH
+	// (`git@host:org/repo.git`) are passed verbatim to `git`. Relative local
+	// paths (useful for tests and local mirrors) resolve against `root`.
+	let is_url = raw.contains("://");
+	let is_scp = !is_url
+		&& raw.contains(':')
+		&& !Path::new(raw).is_absolute()
+		&& raw
+			.split_once(':')
+			.is_some_and(|(host, _)| !host.contains('/') && !host.contains('\\') && host.len() > 1);
+	if is_url || is_scp || Path::new(raw).is_absolute() {
+		raw.to_string()
+	} else {
+		normalize_lexically(&root.join(raw)).display().to_string()
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn run_git(args: &[&str], namespace: &str, source_display: &str) -> MdtResult<String> {
+	let output = Command::new("git")
+		.args(args)
+		.env("GIT_TERMINAL_PROMPT", "0")
+		.output()
+		.map_err(|err| {
+			MdtError::RemoteTemplate {
+				namespace: namespace.to_string(),
+				location: source_display.to_string(),
+				reason: format!("failed to execute `git`: {err}"),
+			}
+		})?;
+
+	if !output.status.success() {
+		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+		let reason = if stderr.is_empty() {
+			format!("`git {}` exited with {}", args.join(" "), output.status)
+		} else {
+			stderr
+		};
+		return Err(MdtError::RemoteTemplate {
+			namespace: namespace.to_string(),
+			location: source_display.to_string(),
+			reason,
+		});
+	}
+
+	Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn fetch_git_namespace(
+	root: &Path,
+	namespace: &str,
+	git: &GitTemplateSource,
+	locked: Option<&LockedNamespace>,
+	config_hash: &str,
+) -> MdtResult<MaterializedRemote> {
+	let cache_root = templates_cache_dir(root);
+	std::fs::create_dir_all(&cache_root)?;
+
+	let short_hash = &config_hash[..16];
+	let dest_dir = cache_root.join(format!("git-{short_hash}"));
+	let tmp_dir = cache_root.join(format!(
+		".tmp-git-{short_hash}-{}-{}",
+		std::process::id(),
+		now_unix_nanos()
+	));
+	let repo_spec = resolve_git_repo_spec(root, git.git.trim());
+	let source_display = git.git.as_str();
+
+	let result = (|| -> MdtResult<String> {
+		let tmp_str = tmp_dir.to_string_lossy().into_owned();
+		let target_rev = git
+			.rev
+			.as_deref()
+			.or_else(|| locked.and_then(|l| l.rev.as_deref()));
+
+		if let Some(rev) = target_rev {
+			std::fs::create_dir_all(&tmp_dir)?;
+			run_git(&["init", "--quiet", &tmp_str], namespace, source_display)?;
+			run_git(
+				&["-C", &tmp_str, "remote", "add", "origin", "--", &repo_spec],
+				namespace,
+				source_display,
+			)?;
+			// Try shallow direct-SHA fetch first; fall back to full fetch when
+			// servers disallow unadvertised SHA depth-1 fetches.
+			let shallow = run_git(
+				&[
+					"-C", &tmp_str, "fetch", "--depth", "1", "--quiet", "origin", rev,
+				],
+				namespace,
+				source_display,
+			);
+			if shallow.is_ok() {
+				run_git(
+					&[
+						"-C",
+						&tmp_str,
+						"checkout",
+						"--quiet",
+						"--detach",
+						"FETCH_HEAD",
+					],
+					namespace,
+					source_display,
+				)?;
+			} else {
+				run_git(
+					&["-C", &tmp_str, "fetch", "--quiet", "origin"],
+					namespace,
+					source_display,
+				)?;
+				run_git(
+					&["-C", &tmp_str, "checkout", "--quiet", "--detach", rev],
+					namespace,
+					source_display,
+				)?;
+			}
+		} else if let Some(ref_name) = git.tag.as_deref().or(git.branch.as_deref()) {
+			run_git(
+				&[
+					"clone",
+					"--depth",
+					"1",
+					"--branch",
+					ref_name,
+					"--single-branch",
+					"--quiet",
+					"--",
+					&repo_spec,
+					&tmp_str,
+				],
+				namespace,
+				source_display,
+			)?;
+		} else {
+			run_git(
+				&[
+					"clone", "--depth", "1", "--quiet", "--", &repo_spec, &tmp_str,
+				],
+				namespace,
+				source_display,
+			)?;
+		}
+
+		let resolved_rev = run_git(
+			&["-C", &tmp_str, "rev-parse", "HEAD"],
+			namespace,
+			source_display,
+		)?;
+
+		// Validate optional subpath inside the checkout and guard against symlink escape.
+		if let Some(subpath) = &git.path {
+			let candidate = tmp_dir.join(subpath);
+			let Ok(meta) = std::fs::metadata(&candidate) else {
+				return Err(MdtError::RemoteTemplate {
+					namespace: namespace.to_string(),
+					location: source_display.to_string(),
+					reason: format!(
+						"subpath `{}` does not exist in repository",
+						subpath.display()
+					),
+				});
+			};
+			if !(meta.is_dir() || (meta.is_file() && is_template_file(&candidate))) {
+				return Err(MdtError::RemoteTemplate {
+					namespace: namespace.to_string(),
+					location: source_display.to_string(),
+					reason: format!(
+						"subpath `{}` must be a directory or `*.t.md` file",
+						subpath.display()
+					),
+				});
+			}
+			if let (Ok(canon_root), Ok(canon_sub)) =
+				(tmp_dir.canonicalize(), candidate.canonicalize())
+			{
+				if !canon_sub.starts_with(&canon_root) {
+					return Err(MdtError::RemoteTemplate {
+						namespace: namespace.to_string(),
+						location: source_display.to_string(),
+						reason: format!(
+							"subpath `{}` escapes the repository root",
+							subpath.display()
+						),
+					});
+				}
+			}
+		}
+
+		// Drop `.git/` metadata to keep `.mdt/cache/templates/` compact.
+		let git_dir = tmp_dir.join(".git");
+		if git_dir.exists() {
+			remove_dir_all_force(&git_dir);
+		}
+
+		if dest_dir.exists() {
+			remove_dir_all_force(&dest_dir);
+		}
+		std::fs::rename(&tmp_dir, &dest_dir)?;
+
+		Ok(resolved_rev)
+	})();
+
+	match result {
+		Ok(resolved_rev) => {
+			let scan_path = match &git.path {
+				Some(subpath) => dest_dir.join(subpath),
+				None => dest_dir,
+			};
+			Ok(MaterializedRemote {
+				namespace: namespace.to_string(),
+				scan_path,
+				resolved_rev: Some(resolved_rev),
+				sha256: None,
+				from_cache: false,
+			})
+		}
+		Err(err) => {
+			remove_dir_all_force(&tmp_dir);
+			Err(err)
+		}
+	}
+}
+
+/// Remove a directory tree, clearing read-only file attributes first if needed
+/// (Git marks `.git/objects/` files read-only on Windows).
+#[cold]
+#[inline(never)]
+fn remove_dir_all_force(path: &Path) {
+	if std::fs::remove_dir_all(path).is_ok() {
+		return;
+	}
+	clear_readonly_recursive(path);
+	let _ = std::fs::remove_dir_all(path);
+}
+
+#[cold]
+#[inline(never)]
+fn clear_readonly_recursive(path: &Path) {
+	if let Ok(meta) = std::fs::symlink_metadata(path) {
+		let mut perms = meta.permissions();
+		if perms.readonly() {
+			#[allow(clippy::permissions_set_readonly_false)]
+			perms.set_readonly(false);
+			let _ = std::fs::set_permissions(path, perms);
+		}
+		if meta.is_dir() {
+			if let Ok(entries) = std::fs::read_dir(path) {
+				for entry in entries.flatten() {
+					clear_readonly_recursive(&entry.path());
+				}
+			}
+		}
+	}
+}
+
+fn url_template_filename(url: &str) -> String {
+	let without_query = url.split(['?', '#']).next().unwrap_or(url);
+	let segment = without_query.rsplit('/').next().unwrap_or("template");
+	let stem = segment
+		.strip_suffix(".t.md")
+		.or_else(|| segment.strip_suffix(".md"))
+		.unwrap_or(segment);
+	let clean: String = stem
+		.chars()
+		.filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+		.take(48)
+		.collect();
+	if clean.is_empty() {
+		"template.t.md".to_string()
+	} else {
+		format!("{clean}.t.md")
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn fetch_url_namespace(
+	root: &Path,
+	namespace: &str,
+	url_source: &UrlTemplateSource,
+	locked: Option<&LockedNamespace>,
+	config_hash: &str,
+) -> MdtResult<MaterializedRemote> {
+	let url = url_source.url.trim();
+	let output = Command::new("curl")
+		.args(["-fsSL", "--max-time", "30", "--", url])
+		.output()
+		.map_err(|err| {
+			MdtError::RemoteTemplate {
+				namespace: namespace.to_string(),
+				location: url.to_string(),
+				reason: format!("failed to execute `curl`: {err}"),
+			}
+		})?;
+
+	if !output.status.success() {
+		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+		let reason = if stderr.is_empty() {
+			format!("HTTP fetch failed with {}", output.status)
+		} else {
+			stderr
+		};
+		return Err(MdtError::RemoteTemplate {
+			namespace: namespace.to_string(),
+			location: url.to_string(),
+			reason,
+		});
+	}
+
+	let bytes = output.stdout;
+	if std::str::from_utf8(&bytes).is_err() {
+		return Err(MdtError::RemoteTemplate {
+			namespace: namespace.to_string(),
+			location: url.to_string(),
+			reason: "downloaded template is not valid UTF-8 text".to_string(),
+		});
+	}
+
+	let actual_sha = sha256_hex(&bytes);
+	let expected_sha = url_source
+		.sha256
+		.as_deref()
+		.or_else(|| locked.and_then(|l| l.sha256.as_deref()));
+
+	if let Some(expected) = expected_sha {
+		if !actual_sha.eq_ignore_ascii_case(expected) {
+			return Err(MdtError::RemoteTemplate {
+				namespace: namespace.to_string(),
+				location: url.to_string(),
+				reason: format!("SHA-256 mismatch: expected `{expected}`, got `{actual_sha}`"),
+			});
+		}
+	}
+
+	let short_hash = &config_hash[..16];
+	let dir = templates_cache_dir(root).join(format!("url-{short_hash}"));
+	let file_path = dir.join(url_template_filename(url));
+	write_file_atomic(&file_path, &bytes)?;
+
+	Ok(MaterializedRemote {
+		namespace: namespace.to_string(),
+		scan_path: file_path,
+		resolved_rev: None,
+		sha256: Some(actual_sha),
+		from_cache: false,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency safe Rust SHA-256 (FIPS 180-4)
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+	0x428a_2f98,
+	0x7137_4491,
+	0xb5c0_fbcf,
+	0xe9b5_dba5,
+	0x3956_c25b,
+	0x59f1_11f1,
+	0x923f_82a4,
+	0xab1c_5ed5,
+	0xd807_aa98,
+	0x1283_5b01,
+	0x2431_85be,
+	0x550c_7dc3,
+	0x72be_5d74,
+	0x80de_b1fe,
+	0x9bdc_06a7,
+	0xc19b_f174,
+	0xe49b_69c1,
+	0xefbe_4786,
+	0x0fc1_9dc6,
+	0x240c_a1cc,
+	0x2de9_2c6f,
+	0x4a74_84aa,
+	0x5cb0_a9dc,
+	0x76f9_88da,
+	0x983e_5152,
+	0xa831_c66d,
+	0xb003_27c8,
+	0xbf59_7fc7,
+	0xc6e0_0bf3,
+	0xd5a7_9147,
+	0x06ca_6351,
+	0x1429_2967,
+	0x27b7_0a85,
+	0x2e1b_2138,
+	0x4d2c_6dfc,
+	0x5338_0d13,
+	0x650a_7354,
+	0x766a_0abb,
+	0x81c2_c92e,
+	0x9272_2c85,
+	0xa2bf_e8a1,
+	0xa81a_664b,
+	0xc24b_8b70,
+	0xc76c_51a3,
+	0xd192_e819,
+	0xd699_0624,
+	0xf40e_3585,
+	0x106a_a070,
+	0x19a4_c116,
+	0x1e37_6c08,
+	0x2748_774c,
+	0x34b0_bcb5,
+	0x391c_0cb3,
+	0x4ed8_aa4a,
+	0x5b9c_ca4f,
+	0x682e_6ff3,
+	0x748f_82ee,
+	0x78a5_636f,
+	0x84c8_7814,
+	0x8cc7_0208,
+	0x90be_fffa,
+	0xa450_6ceb,
+	0xbef9_a3f7,
+	0xc671_78f2,
+];
+
+/// Compute the lowercase hex SHA-256 digest of `data`.
+#[must_use]
+#[cold]
+#[inline(never)]
+pub fn sha256_hex(data: &[u8]) -> String {
+	let mut h: [u32; 8] = [
+		0x6a09_e667,
+		0xbb67_ae85,
+		0x3c6e_f372,
+		0xa54f_f53a,
+		0x510e_527f,
+		0x9b05_688c,
+		0x1f83_d9ab,
+		0x5be0_cd19,
+	];
+
+	let bit_len = (data.len() as u64).wrapping_mul(8);
+	let mut chunks = data.chunks_exact(64);
+	for chunk in &mut chunks {
+		sha256_compress(&mut h, chunk);
+	}
+
+	let rem = chunks.remainder();
+	let mut tail = [0u8; 128];
+	tail[..rem.len()].copy_from_slice(rem);
+	tail[rem.len()] = 0x80;
+
+	let padded_len = if rem.len() < 56 { 64 } else { 128 };
+	tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
+
+	sha256_compress(&mut h, &tail[..64]);
+	if padded_len == 128 {
+		sha256_compress(&mut h, &tail[64..128]);
+	}
+
+	const HEX: &[u8; 16] = b"0123456789abcdef";
+	let mut out = String::with_capacity(64);
+	for word in h {
+		for byte in word.to_be_bytes() {
+			out.push(HEX[(byte >> 4) as usize] as char);
+			out.push(HEX[(byte & 0x0f) as usize] as char);
+		}
+	}
+	out
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::many_single_char_names)]
+fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+	let mut w = [0u32; 64];
+	for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)).take(16) {
+		*word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+	}
+	for i in 16..64 {
+		let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+		let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+		w[i] = w[i - 16]
+			.wrapping_add(s0)
+			.wrapping_add(w[i - 7])
+			.wrapping_add(s1);
+	}
+
+	let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+	for i in 0..64 {
+		let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+		let ch = (e & f) ^ ((!e) & g);
+		let temp1 = h
+			.wrapping_add(s1)
+			.wrapping_add(ch)
+			.wrapping_add(SHA256_K[i])
+			.wrapping_add(w[i]);
+		let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+		let maj = (a & b) ^ (a & c) ^ (b & c);
+		let temp2 = s0.wrapping_add(maj);
+
+		h = g;
+		g = f;
+		f = e;
+		e = d.wrapping_add(temp1);
+		d = c;
+		c = b;
+		b = a;
+		a = temp1.wrapping_add(temp2);
+	}
+
+	state[0] = state[0].wrapping_add(a);
+	state[1] = state[1].wrapping_add(b);
+	state[2] = state[2].wrapping_add(c);
+	state[3] = state[3].wrapping_add(d);
+	state[4] = state[4].wrapping_add(e);
+	state[5] = state[5].wrapping_add(f);
+	state[6] = state[6].wrapping_add(g);
+	state[7] = state[7].wrapping_add(h);
+}

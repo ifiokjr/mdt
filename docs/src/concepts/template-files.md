@@ -81,14 +81,26 @@ paths = [".github/templates", "../../.templates"]
 
 Each path is relative to the project root and may point outside it. mdt reads only the `*.t.md` files from listed directories; other files there are not treated as consumers. `paths` adds directories and never restricts where else providers are found. Providers read from a directory outside the project are never reported as unused. A listed path that is not a directory is a `mdt::templates_path` error.
 
-## Multiple template files
+## Multiple template files and namespaces
 
-A project can have any number of template files. Provider names must be unique across all of them; a second provider with the same name stops `check` and `update` with exit code 2:
+A project can have any number of template files. Provider names must be unique across the project; a second provider with the same qualified name stops `check` and `update` with exit code 2:
 
 ```text
 mdt::duplicate_provider
 
   x duplicate provider `installGuide`: defined in `.templates/api.t.md:3` and
   | `.templates/docs.t.md:1`
-  help: each provider block name must be unique across the project
+  help: each provider block name must be unique across the project; rename one
+        block or mount its directory under `[templates.namespaces]` in mdt.toml
 ```
+
+To organize templates by package, subsystem, or upstream source without renaming every block inside your `*.t.md` files, mount directories, individual `*.t.md` files, Git repositories, or remote HTTP(S) URLs under `[templates.namespaces]`:
+
+```toml
+[templates.namespaces]
+cli = ".templates/cli"
+lsp = ".templates/lsp"
+org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".templates", vars = { org = "acme" } }
+```
+
+Inside `.templates/cli/install.t.md` and `.templates/lsp/install.t.md`, both files can define `{@install}` cleanly — consumers reference them as `{=cli.install}` and `{=lsp.install}`. Providers from external or remote namespaces are never reported as unused. See [`[templates.namespaces]`](../reference/configuration.md#templatesnamespaces).

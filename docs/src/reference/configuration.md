@@ -42,10 +42,11 @@ Config errors exit with status 2.
 | `[check] comparison`            | `"strict"`/`"lenient"` | `"strict"` | How `mdt check` compares consumer content                 |
 | `[data]`                        | table                  | none       | Namespaces for template variables in providers            |
 | `[exclude] patterns`            | array of strings       | `[]`       | Gitignore-style patterns for files to skip                |
-| `[exclude] blocks`              | array of strings       | `[]`       | Block names to ignore everywhere                          |
+| `[exclude] blocks`              | array of strings       | `[]`       | Block names or wildcards (`cli.*`, `*`) to ignore         |
 | `[exclude] markdown_codeblocks` | bool, string, or array | `false`    | Ignore tags in fenced code blocks in source-file comments |
 | `[include] patterns`            | array of strings       | `[]`       | Extra files to scan                                       |
-| `[templates] paths`             | array of strings       | `[]`       | Extra directories to read `*.t.md` providers from         |
+| `[templates] paths`             | array of strings       | `[]`       | Extra directories to read global `*.t.md` providers from  |
+| `[templates.namespaces]`        | table                  | none       | Namespaced local, Git, and HTTP(S) template mounts        |
 | `[[formatters]]`                | array of tables        | none       | Formatter commands run by `mdt update` and `mdt check`    |
 
 Top-level keys (`max_file_size`, `disable_gitignore`) must appear before the first `[table]` header.
@@ -63,10 +64,10 @@ It always skips hidden directories (except `.templates`), `node_modules/`, `targ
 The scan configuration then applies in this order:
 
 1. `[include] patterns` add files.
-2. `[templates] paths` add `*.t.md` files from other directories.
+2. `[templates] paths` and `[templates.namespaces]` add `*.t.md` files from local, external, or cached remote sources.
 3. Git ignore rules and `[exclude] patterns` remove files.
 
-mdt writes its cache to `.mdt/` in the project root. Add `.mdt/` to `.gitignore`; `mdt init` does this in git repositories.
+mdt writes its cache to `.mdt/` in the project root. Add `.mdt/` to `.gitignore`; `mdt init` does this in git repositories. Commit `mdt.lock` when using remote `[templates.namespaces]` sources for reproducible CI builds.
 
 ## `max_file_size`
 
@@ -233,7 +234,7 @@ markdown_codeblocks = true
 
 **`patterns`**: gitignore-style patterns relative to the project root, with `!` negation, trailing `/` for directories, `*`, `**`, and character classes. As in git, a file inside an excluded directory cannot be re-included: exclude the directory's contents (`generated/*`) rather than the directory (`generated/`) when you need a `!` exception.
 
-**`blocks`**: block names to remove from the project. Providers and consumers with these names are ignored entirely: consumers are never filled or checked, and the blocks produce no diagnostics.
+**`blocks`**: block names or namespace wildcards (`cli.*`, `*`) to remove from the project. Providers and consumers matching these entries are ignored entirely: consumers are never filled or checked, and the blocks produce no diagnostics.
 
 **`markdown_codeblocks`**: ignore tags inside fenced code blocks that appear in **source-file comments**.
 
@@ -264,11 +265,49 @@ Included files that are not markdown are read with the source-file scanner, whic
 paths = [".github/templates", "../shared/templates"]
 ```
 
-**`paths`**: directories, relative to the project root, whose `*.t.md` files are read as providers. Only `*.t.md` files are added from these directories.
+**`paths`**: directories, relative to the project root, whose `*.t.md` files are read as global (un-namespaced) providers. Only `*.t.md` files are added from these directories.
 
 - `*.t.md` files inside the project are always providers; `paths` never restricts that.
 - Use it for hidden directories (other than `.templates`) and for providers shared from outside the project. Providers from a directory outside the project are never reported as unused, since other projects may consume them.
 - A path that is not a directory is an error (`mdt::templates_path`).
+
+### `[templates.namespaces]`
+
+Mounts local directories, single `*.t.md` files, Git repositories, or remote HTTP(S) `*.t.md` URLs under a dot-separated namespace prefix (mirroring `[data]`). Providers inside a mounted source keep their short names (`{@install}`), while consumers reference them by their qualified name (`{=cli.install}`, `{=org.badges.crate}`).
+
+```toml
+[templates.namespaces]
+# Local directory or *.t.md file shorthand
+cli = ".templates/cli"
+api = ".templates/api.t.md"
+
+# Local source with scoped variables and optional [data] allowlist
+lsp = { path = ".templates/lsp", vars = { binary = "mdt-lsp" }, data = ["package"] }
+
+# Nested dotted namespace (longest-prefix mount wins)
+"cli.sub" = ".templates/cli/sub"
+
+# Remote Git repository (specify at most one of rev, tag, branch; optional subpath)
+org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".templates", vars = { org = "acme" } }
+
+# Remote HTTP(S) *.t.md file (optional 64-char hex sha256 checksum)
+legal = { url = "https://example.com/license.t.md", sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+```
+
+| Entry form                                                                        | Meaning                                                                 |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `"path"`                                                                          | Local directory or `*.t.md` file relative to the project root           |
+| `{ path = "...", vars = { ... }, data = [...] }`                                  | Local directory or file with scoped template variables / data allowlist |
+| `{ git = "...", rev\|tag\|branch = "...", path = "...", vars = ..., data = ... }` | Git repository checkout (optional subdirectory or `*.t.md` file)        |
+| `{ url = "https://...", sha256 = "...", vars = ..., data = ... }`                 | Remote HTTP(S) `*.t.md` file with optional SHA-256 verification         |
+
+Rules and behavior:
+
+- **Namespace keys**: must match `ident ('.' ident)*` (`[A-Za-z_][A-Za-z0-9_-]*` segments separated by `.`).
+- **Templating & variable precedence**: providers in any namespace (local or remote) render with minijinja using project `[data]` (filtered by `data` if set), overlaid with namespace `vars`, overlaid with consumer block arguments (`[data]` < `vars` < block args). Transformers apply as usual.
+- **No accidental collisions or double-scanning**: a local path cannot appear in two namespaces or in both `[templates] paths` and `[templates.namespaces]`. If nested local mounts overlap (e.g. `.templates/cli` and `.templates/cli/sub`), the longest path prefix owns each file.
+- **Read-only external & remote libraries**: providers outside the project root or from remote Git/URL sources are never reported as unused, and any consumer blocks inside them are ignored.
+- **Caching & lockfile (`mdt.lock`)**: remote sources are fetched via system `git` or `curl` and cached under `.mdt/cache/templates/`. Run `mdt fetch` to populate/update `mdt.lock`, `mdt fetch --frozen` in CI to verify pinned commits/checksums without drifting, `mdt --offline ...` to run strictly from cache, and `mdt update --refresh` to refresh floating Git refs or remote URLs.
 
 ## `[[formatters]]`
 

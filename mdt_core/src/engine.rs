@@ -22,10 +22,14 @@ use crate::MdtResult;
 use crate::Transformer;
 use crate::TransformerType;
 use crate::config::PaddingConfig;
+use crate::parser::block_matches_pattern;
+use crate::parser::is_block_wildcard;
 use crate::parser::parse_with_diagnostics;
 use crate::project::ConsumerEntry;
+use crate::project::NamespaceRenderConfig;
 use crate::project::ProjectContext;
 use crate::project::ProviderEntry;
+use crate::project::TemplateOrigin;
 use crate::project::extract_content_between_tags;
 use crate::project::is_markdown_path;
 use crate::project::normalize_line_endings;
@@ -217,9 +221,14 @@ impl UpdateScope {
 
 	/// Whether `consumer` is selected: it must match every set dimension.
 	fn matches(&self, consumer: &ConsumerEntry) -> bool {
-		self.blocks
-			.as_ref()
-			.is_none_or(|blocks| blocks.contains(&consumer.block.name))
+		let block_ok = self.blocks.as_ref().is_none_or(|blocks| {
+			blocks.contains(&consumer.block.name)
+				|| blocks.iter().any(|pattern| {
+					is_block_wildcard(pattern)
+						&& block_matches_pattern(&consumer.block.name, pattern)
+				})
+		});
+		block_ok
 			&& self
 				.files
 				.as_ref()
@@ -227,16 +236,28 @@ impl UpdateScope {
 	}
 }
 
-/// Whether `name` matches a provider or any consumer block in the project —
-/// whether a scoped update can select it. Inline blocks have no provider, so
-/// consumer names count too.
+/// Whether `name` (an exact block name or a namespace wildcard such as
+/// `"cli.*"`) matches at least one provider or consumer block in the project.
+/// Inline blocks have no provider, so consumer names count too.
 pub fn has_block_named(ctx: &ProjectContext, name: &str) -> bool {
-	ctx.project.providers.contains_key(name)
-		|| ctx
-			.project
-			.consumers
-			.iter()
-			.any(|consumer| consumer.block.name == name)
+	if is_block_wildcard(name) {
+		ctx.project
+			.providers
+			.keys()
+			.any(|provider_name| block_matches_pattern(provider_name, name))
+			|| ctx
+				.project
+				.consumers
+				.iter()
+				.any(|consumer| block_matches_pattern(&consumer.block.name, name))
+	} else {
+		ctx.project.providers.contains_key(name)
+			|| ctx
+				.project
+				.consumers
+				.iter()
+				.any(|consumer| consumer.block.name == name)
+	}
 }
 
 /// Reject block names that select nothing. Each unknown name is reported with
@@ -384,7 +405,11 @@ fn undeclared_variables_with_env(
 		return Vec::new();
 	}
 
-	let env = env.get_or_insert_with(template_environment);
+	let env = env.get_or_insert_with(|| {
+		let mut e = template_environment();
+		e.set_undefined_behavior(minijinja::UndefinedBehavior::Chainable);
+		e
+	});
 	let Ok(template) = env.template_from_str(content) else {
 		return Vec::new();
 	};
@@ -508,6 +533,45 @@ pub fn build_render_context<S: BuildHasher + Clone>(
 	Some(data)
 }
 
+/// Build the effective data map for a template namespace by applying its
+/// optional `[data]` allowlist and overlaying its scoped `vars`.
+pub(crate) fn effective_data_for_namespace(
+	base_data: &HashMap<String, serde_json::Value>,
+	ns_cfg: &NamespaceRenderConfig,
+) -> HashMap<String, serde_json::Value> {
+	let mut merged = match &ns_cfg.data_allowlist {
+		Some(allowlist) => {
+			let mut filtered = HashMap::with_capacity(allowlist.len() + ns_cfg.vars.len());
+			for key in allowlist {
+				if let Some(value) = base_data.get(key) {
+					filtered.insert(key.clone(), value.clone());
+				}
+			}
+			filtered
+		}
+		None => base_data.clone(),
+	};
+	for (key, value) in &ns_cfg.vars {
+		merged.insert(key.clone(), value.clone());
+	}
+	merged
+}
+
+/// Render a non-parameterized provider block with `ctx`'s `[data]` and any
+/// namespace-scoped `vars` / `data` allowlist.
+pub fn render_provider_for_context(
+	ctx: &ProjectContext,
+	provider: &ProviderEntry,
+) -> MdtResult<String> {
+	if let Some(ns) = provider.namespace.as_deref() {
+		if let Some(ns_cfg) = ctx.namespace_contexts.get(ns) {
+			let scoped = effective_data_for_namespace(&ctx.data, ns_cfg);
+			return render_template(&provider.content, &scoped);
+		}
+	}
+	render_template(&provider.content, &ctx.data)
+}
+
 type PaddedConsumerEntry<'a> = (String, &'a [Transformer], String);
 
 /// Caches compiled template environment, converted base context, normalized
@@ -515,14 +579,20 @@ type PaddedConsumerEntry<'a> = (String, &'a [Transformer], String);
 /// single check/update run.
 struct RenderCache<'a> {
 	data: &'a HashMap<String, serde_json::Value>,
+	namespace_contexts: &'a HashMap<String, NamespaceRenderConfig>,
 	format: crate::config::ResolvedFormatRules,
 	padding: &'a PaddingConfig,
 	env: Option<minijinja::Environment<'static>>,
 	base_ctx: Option<minijinja::Value>,
-	/// Normalized rendered content per non-parameterized provider name.
+	/// Lazily built `(effective_data, minijinja_ctx)` per namespace that has
+	/// custom `vars` or a `data` allowlist.
+	namespace_data:
+		HashMap<&'a str, (HashMap<String, serde_json::Value>, Option<minijinja::Value>)>,
+	/// Normalized rendered content per non-parameterized qualified provider name.
 	normalized_providers: HashMap<&'a str, Result<String, String>>,
 	/// Final transformed + padded output for non-parameterized consumers,
-	/// bucketed by `provider_name` and matched on `(closing_prefix, transformers)`.
+	/// bucketed by qualified provider name and matched on
+	/// `(closing_prefix, transformers)`.
 	padded_consumers: HashMap<&'a str, Vec<PaddedConsumerEntry<'a>>>,
 }
 
@@ -530,13 +600,59 @@ impl<'a> RenderCache<'a> {
 	fn new(ctx: &'a ProjectContext) -> Self {
 		Self {
 			data: &ctx.data,
+			namespace_contexts: &ctx.namespace_contexts,
 			format: ctx.format,
 			padding: effective_padding(ctx),
 			env: None,
 			base_ctx: None,
+			namespace_data: HashMap::new(),
 			normalized_providers: HashMap::new(),
 			padded_consumers: HashMap::new(),
 		}
+	}
+
+	fn ensure_namespace_data(&mut self, namespace: &'a str) {
+		if !self.namespace_data.contains_key(namespace) {
+			if let Some(ns_cfg) = self.namespace_contexts.get(namespace) {
+				let merged = effective_data_for_namespace(self.data, ns_cfg);
+				self.namespace_data.insert(namespace, (merged, None));
+			}
+		}
+	}
+
+	fn active_namespace(&self, provider: &'a ProviderEntry) -> Option<&'a str> {
+		if self.namespace_contexts.is_empty() {
+			return None;
+		}
+		provider
+			.namespace
+			.as_deref()
+			.filter(|ns| self.namespace_contexts.contains_key(*ns))
+	}
+
+	fn render_for_provider(
+		&mut self,
+		content: &str,
+		namespace: Option<&'a str>,
+	) -> Result<String, String> {
+		if !has_template_syntax(content) {
+			return Ok(content.to_string());
+		}
+		if let Some(ns) = namespace {
+			self.ensure_namespace_data(ns);
+			let (scoped_data, scoped_ctx) = self
+				.namespace_data
+				.get_mut(ns)
+				.unwrap_or_else(|| panic!("missing initialized namespace data for `{ns}`"));
+			if scoped_data.is_empty() {
+				return Ok(content.to_string());
+			}
+			let ctx = scoped_ctx.get_or_insert_with(|| {
+				minijinja::Value::from(minijinja::value::Serde(&*scoped_data))
+			});
+			return render_with_env(&mut self.env, content, ctx).map_err(render_error_message);
+		}
+		self.render_with_base_data(content)
 	}
 
 	fn render_with_base_data(&mut self, content: &str) -> Result<String, String> {
@@ -573,7 +689,9 @@ impl<'a> RenderCache<'a> {
 	) -> ExpectedContentCow<'b> {
 		match consumer.block.r#type {
 			BlockType::Consumer => {
-				let Some(provider) = ctx.project.providers.get(&consumer.block.name) else {
+				let Some((provider_key, provider)) =
+					ctx.project.providers.get_key_value(&consumer.block.name)
+				else {
 					return ExpectedContentCow::NoProvider;
 				};
 				let param_count = provider.block.arguments.len();
@@ -587,12 +705,14 @@ impl<'a> RenderCache<'a> {
 					));
 				}
 
+				let active_ns = self.active_namespace(provider);
+
 				if provider.block.arguments.is_empty() {
-					let provider_name = provider.block.name.as_str();
+					let provider_name = provider_key.as_str();
 					let transformers = consumer.block.transformers.as_slice();
 
-					// Fast cache lookup for identical (provider, prefix, transformers) with
-					// zero heap allocations.
+					// Fast cache lookup for identical (qualified_provider, prefix, transformers)
+					// with zero heap allocations.
 					let hit_idx = self.padded_consumers.get(provider_name).and_then(|bucket| {
 						bucket
 							.iter()
@@ -606,14 +726,23 @@ impl<'a> RenderCache<'a> {
 
 					// Ensure normalized rendered provider exists in cache.
 					if !self.normalized_providers.contains_key(provider_name) {
-						let rendered = self.render_with_base_data(&provider.content).map(|s| {
-							match crate::format::normalize_cow(&s, self.format) {
-								Cow::Borrowed(_) => s,
-								Cow::Owned(norm) => norm,
-							}
-						});
+						let rendered =
+							self.render_for_provider(&provider.content, active_ns)
+								.map(|s| {
+									match crate::format::normalize_cow(&s, self.format) {
+										Cow::Borrowed(_) => s,
+										Cow::Owned(norm) => norm,
+									}
+								});
 						self.normalized_providers.insert(provider_name, rendered);
 					}
+
+					if let Some(ns) = active_ns {
+						self.ensure_namespace_data(ns);
+					}
+					let active_data = active_ns
+						.and_then(|ns| self.namespace_data.get(ns).map(|(d, _)| d))
+						.unwrap_or(self.data);
 
 					let normalized = match &self.normalized_providers[provider_name] {
 						Ok(s) => s.as_str(),
@@ -623,7 +752,7 @@ impl<'a> RenderCache<'a> {
 					};
 
 					let transformed =
-						apply_transformers_cow(normalized, transformers, Some(self.data));
+						apply_transformers_cow(normalized, transformers, Some(active_data));
 					let padded =
 						pad_content_with_config(&transformed, closing_prefix, self.padding);
 
@@ -633,7 +762,15 @@ impl<'a> RenderCache<'a> {
 					return ExpectedContentCow::Rendered(Cow::Borrowed(stored.as_str()));
 				}
 
-				let Some(render_data) = build_render_context(self.data, provider, consumer) else {
+				if let Some(ns) = active_ns {
+					self.ensure_namespace_data(ns);
+				}
+				let active_data = active_ns
+					.and_then(|ns| self.namespace_data.get(ns).map(|(d, _)| d))
+					.unwrap_or(self.data);
+
+				let Some(render_data) = build_render_context(active_data, provider, consumer)
+				else {
 					return ExpectedContentCow::RenderFailed(format!(
 						"argument count mismatch: provider `{}` declares {} parameter(s), but \
 						 consumer passes {}",
@@ -691,7 +828,9 @@ impl<'a> RenderCache<'a> {
 	) -> ExpectedContent {
 		match consumer.block.r#type {
 			BlockType::Consumer => {
-				let Some(provider) = ctx.project.providers.get(&consumer.block.name) else {
+				let Some((provider_key, provider)) =
+					ctx.project.providers.get_key_value(&consumer.block.name)
+				else {
 					return ExpectedContent::NoProvider;
 				};
 				let param_count = provider.block.arguments.len();
@@ -705,17 +844,28 @@ impl<'a> RenderCache<'a> {
 					));
 				}
 
+				let active_ns = self.active_namespace(provider);
+
 				if provider.block.arguments.is_empty() {
-					let provider_name = provider.block.name.as_str();
+					let provider_name = provider_key.as_str();
 					if !self.normalized_providers.contains_key(provider_name) {
-						let rendered = self.render_with_base_data(&provider.content).map(|s| {
-							match crate::format::normalize_cow(&s, self.format) {
-								Cow::Borrowed(_) => s,
-								Cow::Owned(norm) => norm,
-							}
-						});
+						let rendered =
+							self.render_for_provider(&provider.content, active_ns)
+								.map(|s| {
+									match crate::format::normalize_cow(&s, self.format) {
+										Cow::Borrowed(_) => s,
+										Cow::Owned(norm) => norm,
+									}
+								});
 						self.normalized_providers.insert(provider_name, rendered);
 					}
+
+					if let Some(ns) = active_ns {
+						self.ensure_namespace_data(ns);
+					}
+					let active_data = active_ns
+						.and_then(|ns| self.namespace_data.get(ns).map(|(d, _)| d))
+						.unwrap_or(self.data);
 
 					let normalized = match &self.normalized_providers[provider_name] {
 						Ok(s) => s.as_str(),
@@ -724,7 +874,7 @@ impl<'a> RenderCache<'a> {
 					let transformed = apply_transformers_cow(
 						normalized,
 						&consumer.block.transformers,
-						Some(self.data),
+						Some(active_data),
 					);
 					return ExpectedContent::Rendered(pad_content_with_config(
 						&transformed,
@@ -733,7 +883,15 @@ impl<'a> RenderCache<'a> {
 					));
 				}
 
-				let Some(render_data) = build_render_context(self.data, provider, consumer) else {
+				if let Some(ns) = active_ns {
+					self.ensure_namespace_data(ns);
+				}
+				let active_data = active_ns
+					.and_then(|ns| self.namespace_data.get(ns).map(|(d, _)| d))
+					.unwrap_or(self.data);
+
+				let Some(render_data) = build_render_context(active_data, provider, consumer)
+				else {
 					return ExpectedContent::RenderFailed(format!(
 						"argument count mismatch: provider `{}` declares {} parameter(s), but \
 						 consumer passes {}",
@@ -994,7 +1152,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	let mut stale_files = Vec::new();
 	let mut render_errors = Vec::new();
 	let mut orphans = Vec::new();
-	let warnings = collect_template_warnings(ctx, &UpdateScope::all());
+	let warnings = collect_template_warnings(ctx, &UpdateScope::all(), &mut render_cache.env);
 	debug!(warnings = warnings.len(), "collected template warnings");
 
 	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
@@ -1141,7 +1299,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
 	let mut updated_count = 0;
 	let mut render_errors = Vec::new();
-	let warnings = collect_template_warnings(ctx, scope);
+	let warnings = collect_template_warnings(ctx, scope, &mut render_cache.env);
 	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
 
 	for (file, consumers) in consumers_by_file {
@@ -1240,12 +1398,12 @@ fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResu
 	let mut stale = Vec::new();
 	let mut render_errors = Vec::new();
 	let mut orphans = Vec::new();
-	let warnings = collect_template_warnings(ctx, &UpdateScope::all());
 
 	// Lazily populated only for rare single-line commented source blocks where
 	// the closing-tag prefix precedes the opening tag on the same line.
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
 	let mut render_cache = RenderCache::new(ctx);
+	let warnings = collect_template_warnings(ctx, &UpdateScope::all(), &mut render_cache.env);
 
 	for consumer in &ctx.project.consumers {
 		let prefix = resolve_closing_prefix(consumer, &mut file_contents)?;
@@ -1274,6 +1432,55 @@ fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResu
 	})
 }
 
+fn splice_file_updates(
+	file: &Path,
+	mut pending_edits: Vec<(&ConsumerEntry, String)>,
+) -> MdtResult<Option<(PathBuf, String, usize)>> {
+	let raw = std::fs::read_to_string(file)?;
+	let original = normalize_line_endings_cow(&raw);
+	pending_edits.sort_by_key(|(c, _)| c.block.opening.end.offset);
+
+	let delta_est: isize = pending_edits
+		.iter()
+		.map(|(c, new_c)| {
+			new_c.len() as isize
+				- c.block
+					.closing
+					.start
+					.offset
+					.saturating_sub(c.block.opening.end.offset) as isize
+		})
+		.sum();
+	let cap = (original.len() as isize + delta_est).max(0) as usize;
+	let mut out = String::with_capacity(cap);
+	let mut cursor = 0usize;
+	let mut file_updated = 0usize;
+
+	for (consumer, new_content) in pending_edits {
+		let start = consumer.block.opening.end.offset;
+		let end = consumer.block.closing.start.offset;
+
+		if start >= cursor && start <= end && end <= original.len() {
+			out.push_str(&original[cursor..start]);
+			out.push_str(&new_content);
+			cursor = end;
+			file_updated += 1;
+		}
+	}
+
+	if file_updated == 0 {
+		return Ok(None);
+	}
+
+	out.push_str(&original[cursor..]);
+	let final_content = if memchr::memchr(b'\r', raw.as_bytes()).is_some() {
+		restore_line_endings(&out, &raw)
+	} else {
+		out
+	};
+	Ok(Some((file.to_path_buf(), final_content, file_updated)))
+}
+
 fn compute_updates_without_formatters(
 	ctx: &ProjectContext,
 	scope: &UpdateScope,
@@ -1281,81 +1488,110 @@ fn compute_updates_without_formatters(
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
 	let mut updated_count = 0;
 	let mut render_errors = Vec::new();
-	let warnings = collect_template_warnings(ctx, scope);
-	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
 	let mut render_cache = RenderCache::new(ctx);
+	let warnings = collect_template_warnings(ctx, scope, &mut render_cache.env);
 	let mut lazy_file_cache: HashMap<PathBuf, String> = HashMap::new();
+	let mut dirty_by_file: HashMap<&Path, Vec<(&ConsumerEntry, String)>> = HashMap::new();
 
-	for (file, consumers) in consumers_by_file {
-		let mut pending_edits: Vec<(&ConsumerEntry, String)> = Vec::new();
-
-		for consumer in consumers {
-			if !scope.matches(consumer) {
-				continue;
-			}
-
-			let prefix = resolve_closing_prefix(consumer, &mut lazy_file_cache)?;
-
-			let expected = match render_cache.expected_content(ctx, consumer, prefix) {
-				ExpectedContentCow::Rendered(expected) => expected,
-				ExpectedContentCow::NoProvider => continue,
-				ExpectedContentCow::RenderFailed(message) => {
-					render_errors.push(render_error(consumer, message));
-					continue;
-				}
-			};
-
-			if consumer.content != *expected {
-				pending_edits.push((consumer, expected.into_owned()));
-			}
-		}
-
-		// Clean files need zero disk reads and zero allocations.
-		if pending_edits.is_empty() {
+	for consumer in &ctx.project.consumers {
+		if !scope.matches(consumer) {
 			continue;
 		}
 
-		let raw = std::fs::read_to_string(file)?;
-		let original = normalize_line_endings_cow(&raw);
-		pending_edits.sort_by_key(|(c, _)| c.block.opening.end.offset);
+		let prefix = resolve_closing_prefix(consumer, &mut lazy_file_cache)?;
 
-		let delta_est: isize = pending_edits
-			.iter()
-			.map(|(c, new_c)| {
-				new_c.len() as isize
-					- c.block
-						.closing
-						.start
-						.offset
-						.saturating_sub(c.block.opening.end.offset) as isize
-			})
-			.sum();
-		let cap = (original.len() as isize + delta_est).max(0) as usize;
-		let mut out = String::with_capacity(cap);
-		let mut cursor = 0usize;
-		let mut had_update = false;
+		let expected = match render_cache.expected_content(ctx, consumer, prefix) {
+			ExpectedContentCow::Rendered(expected) => expected,
+			ExpectedContentCow::NoProvider => continue,
+			ExpectedContentCow::RenderFailed(message) => {
+				render_errors.push(render_error(consumer, message));
+				continue;
+			}
+		};
 
-		for (consumer, new_content) in pending_edits {
-			let start = consumer.block.opening.end.offset;
-			let end = consumer.block.closing.start.offset;
+		// Clean consumers need zero disk reads and zero map/vec allocations.
+		if consumer.content != *expected {
+			dirty_by_file
+				.entry(consumer.file.as_path())
+				.or_default()
+				.push((consumer, expected.into_owned()));
+		}
+	}
 
-			if start >= cursor && start <= end && end <= original.len() {
-				out.push_str(&original[cursor..start]);
-				out.push_str(&new_content);
-				cursor = end;
-				had_update = true;
-				updated_count += 1;
+	type DirtyFileEdits<'a> = (&'a Path, Vec<(&'a ConsumerEntry, String)>);
+
+	let dirty_files: Vec<DirtyFileEdits<'_>> = dirty_by_file.into_iter().collect();
+
+	let workers = if dirty_files.len() < 12 {
+		1
+	} else {
+		crate::project::cached_parallelism().min(dirty_files.len() / 4)
+	};
+
+	if workers <= 1 {
+		for (file, pending_edits) in dirty_files {
+			if let Some((path, content, count)) = splice_file_updates(file, pending_edits)? {
+				updated_count += count;
+				file_contents.insert(path, content);
 			}
 		}
+	} else {
+		let chunk_size = dirty_files.len().div_ceil(workers);
+		let mut chunks: Vec<Vec<DirtyFileEdits<'_>>> = Vec::with_capacity(workers);
+		let mut iter = dirty_files.into_iter();
+		loop {
+			let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+			if chunk.is_empty() {
+				break;
+			}
+			chunks.push(chunk);
+		}
 
-		if had_update {
-			out.push_str(&original[cursor..]);
-			let final_content = if memchr::memchr(b'\r', raw.as_bytes()).is_some() {
-				restore_line_endings(&out, &raw)
-			} else {
-				out
-			};
-			file_contents.insert(file.to_path_buf(), final_content);
+		let results: Vec<MdtResult<Vec<(PathBuf, String, usize)>>> = std::thread::scope(|scope| {
+			let mut iter = chunks.into_iter();
+			let first = iter.next();
+			let handles: Vec<_> = iter
+				.map(|chunk| {
+					scope.spawn(move || {
+						let mut out = Vec::with_capacity(chunk.len());
+						for (file, edits) in chunk {
+							if let Some(item) = splice_file_updates(file, edits)? {
+								out.push(item);
+							}
+						}
+						Ok(out)
+					})
+				})
+				.collect();
+
+			let mut all = Vec::with_capacity(handles.len() + 1);
+			if let Some(chunk) = first {
+				let res = (|| -> MdtResult<Vec<(PathBuf, String, usize)>> {
+					let mut out = Vec::with_capacity(chunk.len());
+					for (file, edits) in chunk {
+						if let Some(item) = splice_file_updates(file, edits)? {
+							out.push(item);
+						}
+					}
+					Ok(out)
+				})();
+				all.push(res);
+			}
+			for handle in handles {
+				all.push(
+					handle
+						.join()
+						.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+				);
+			}
+			all
+		});
+
+		for batch in results {
+			for (path, content, count) in batch? {
+				updated_count += count;
+				file_contents.insert(path, content);
+			}
 		}
 	}
 
@@ -1413,20 +1649,24 @@ fn replace_block_content(result: &mut String, block: &Block, new_content: &str) 
 	*result = buf;
 }
 
-/// Providers whose content changes under `[format] tables` normalization,
-/// paired with the normalized content.
-fn unnormalized_providers(ctx: &ProjectContext) -> Vec<(&ProviderEntry, String)> {
+/// Local providers whose content changes under `[format] tables` normalization,
+/// paired with their qualified name and normalized content. External and remote
+/// provider libraries are read-only and never rewritten.
+fn unnormalized_providers(ctx: &ProjectContext) -> Vec<(&str, &ProviderEntry, String)> {
 	if !ctx.format.tables && !ctx.format.trailing_whitespace {
 		return Vec::new();
 	}
 
 	ctx.project
 		.providers
-		.values()
-		.filter_map(|provider| {
+		.iter()
+		.filter(|(_, provider)| {
+			provider.origin == TemplateOrigin::Local && provider.file.starts_with(&ctx.root)
+		})
+		.filter_map(|(qualified_name, provider)| {
 			match crate::format::normalize_cow(&provider.content, ctx.format) {
 				Cow::Owned(normalized) if normalized != provider.content => {
-					Some((provider, normalized))
+					Some((qualified_name.as_str(), provider, normalized))
 				}
 				Cow::Borrowed(_) | Cow::Owned(_) => None,
 			}
@@ -1435,10 +1675,14 @@ fn unnormalized_providers(ctx: &ProjectContext) -> Vec<(&ProviderEntry, String)>
 }
 
 /// Staleness report for a provider block whose tables are not aligned.
-fn provider_stale_entry(provider: &ProviderEntry, expected_content: String) -> StaleEntry {
+fn provider_stale_entry(
+	qualified_name: &str,
+	provider: &ProviderEntry,
+	expected_content: String,
+) -> StaleEntry {
 	StaleEntry {
 		file: provider.file.clone(),
-		block_name: provider.block.name.clone(),
+		block_name: qualified_name.to_string(),
 		current_content: provider.content.clone(),
 		expected_content,
 		line: provider.block.opening.start.line,
@@ -1448,8 +1692,8 @@ fn provider_stale_entry(provider: &ProviderEntry, expected_content: String) -> S
 
 /// Report provider blocks whose tables are not aligned as stale.
 fn check_provider_tables(ctx: &ProjectContext, stale: &mut Vec<StaleEntry>) {
-	for (provider, normalized) in unnormalized_providers(ctx) {
-		stale.push(provider_stale_entry(provider, normalized));
+	for (qualified_name, provider, normalized) in unnormalized_providers(ctx) {
+		stale.push(provider_stale_entry(qualified_name, provider, normalized));
 	}
 }
 
@@ -1460,6 +1704,8 @@ fn check_provider_tables(ctx: &ProjectContext, stale: &mut Vec<StaleEntry>) {
 /// in-memory candidate when the consumer pass already rewrote the file, the
 /// file on disk otherwise — because the formatter pipeline may have shifted
 /// offsets after the scan.
+#[cold]
+#[inline(never)]
 fn apply_provider_table_updates(
 	ctx: &ProjectContext,
 	file_contents: &mut HashMap<PathBuf, String>,
@@ -1467,7 +1713,7 @@ fn apply_provider_table_updates(
 ) -> MdtResult<()> {
 	let mut updates_by_file: HashMap<PathBuf, Vec<(&ProviderEntry, String)>> = HashMap::new();
 
-	for (provider, normalized) in unnormalized_providers(ctx) {
+	for (_, provider, normalized) in unnormalized_providers(ctx) {
 		updates_by_file
 			.entry(provider.file.clone())
 			.or_default()
@@ -1506,6 +1752,8 @@ fn apply_provider_table_updates(
 	Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn apply_formatter_pipeline(
 	pipeline: &FormatterPipeline,
 	ctx: &ProjectContext,
@@ -1589,6 +1837,8 @@ fn shell_variable_reference(name: &str) -> String {
 	}
 }
 
+#[cold]
+#[inline(never)]
 fn run_formatter_command(
 	ctx: &ProjectContext,
 	file: &Path,
@@ -1763,10 +2013,19 @@ fn parse_candidate_consumer_contents(
 /// that have at least one consumer in `scope`. Each provider is checked at
 /// most once even if it has multiple consumers. Checks pass
 /// [`UpdateScope::all`] so they keep reporting on the whole project.
-fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<TemplateWarning> {
+fn collect_template_warnings(
+	ctx: &ProjectContext,
+	scope: &UpdateScope,
+	env: &mut Option<minijinja::Environment<'static>>,
+) -> Vec<TemplateWarning> {
+	let provider_count = ctx.project.providers.len();
+	if provider_count == 0 {
+		return Vec::new();
+	}
+
 	let mut warnings = Vec::new();
-	let mut checked_providers: HashSet<&str> = HashSet::new();
-	let mut env: Option<minijinja::Environment<'static>> = None;
+	let mut checked_providers: HashSet<&str> = HashSet::with_capacity(provider_count);
+	let mut checked_found = 0usize;
 
 	// Only check providers that are actually referenced by consumers.
 	for consumer in &ctx.project.consumers {
@@ -1783,28 +2042,50 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 		let Some(provider) = ctx.project.providers.get(name) else {
 			continue;
 		};
+		checked_found += 1;
 
 		if !has_template_syntax(&provider.content) {
+			if checked_found == provider_count {
+				break;
+			}
 			continue;
 		}
 
-		let undeclared = undeclared_variables_with_env(&mut env, &provider.content);
+		let undeclared = undeclared_variables_with_env(env, &provider.content);
 		if undeclared.is_empty() {
+			if checked_found == provider_count {
+				break;
+			}
 			continue;
 		}
 
-		let template_rendered = !ctx.data.is_empty() || !provider.block.arguments.is_empty();
+		let ns_cfg = provider
+			.namespace
+			.as_deref()
+			.and_then(|ns| ctx.namespace_contexts.get(ns));
+		let has_allowed_project_data = match ns_cfg.and_then(|cfg| cfg.data_allowlist.as_deref()) {
+			Some(allowlist) => allowlist.iter().any(|key| ctx.data.contains_key(key)),
+			None => !ctx.data.is_empty(),
+		};
+		let has_ns_vars = ns_cfg.is_some_and(|cfg| !cfg.vars.is_empty());
+		let template_rendered =
+			has_allowed_project_data || has_ns_vars || !provider.block.arguments.is_empty();
 		let undefined: Vec<String> = if template_rendered {
 			undeclared
 				.into_iter()
 				.filter(|var| {
 					let root_var = var.split('.').next().unwrap_or(var);
-					!ctx.data.contains_key(root_var)
-						&& !provider
-							.block
-							.arguments
-							.iter()
-							.any(|param| param == root_var)
+					let in_ns_vars = ns_cfg.is_some_and(|cfg| cfg.vars.contains_key(root_var));
+					let in_project_data = ctx.data.contains_key(root_var)
+						&& ns_cfg
+							.and_then(|cfg| cfg.data_allowlist.as_deref())
+							.is_none_or(|allow| allow.iter().any(|key| key == root_var));
+					let in_args = provider
+						.block
+						.arguments
+						.iter()
+						.any(|param| param == root_var);
+					!in_ns_vars && !in_project_data && !in_args
 				})
 				.collect()
 		} else {
@@ -1822,6 +2103,10 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 				template_rendered,
 			});
 		}
+
+		if checked_found == provider_count {
+			break;
+		}
 	}
 
 	warnings
@@ -1829,16 +2114,79 @@ fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<T
 
 /// Write the updated contents back to disk.
 ///
-/// Writes run sequentially rather than in parallel because concurrent
-/// temp-file creation and `rename` calls in the same directory contend on the
-/// parent directory inode lock (`i_rwsem`) and filesystem journal, slowing
-/// large same-directory updates.
+/// When multiple directories have updated files, writes are partitioned by
+/// parent directory across workers so distinct directories write concurrently
+/// while files within the same directory remain strictly serialized (avoiding
+/// parent directory inode `i_rwsem` contention on Linux).
 #[instrument(skip(updates), fields(file_count = updates.updated_files.len()))]
 pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
 	let pid = std::process::id();
+	if updates.updated_files.len() < 8 {
+		for (path, content) in &updates.updated_files {
+			trace!(path = %path.display(), "writing updated file");
+			write_file_atomically(path, content, pid)?;
+		}
+		return Ok(());
+	}
+
+	let mut by_dir: HashMap<&Path, Vec<(&Path, &str)>> = HashMap::new();
 	for (path, content) in &updates.updated_files {
-		trace!(path = %path.display(), "writing updated file");
-		write_file_atomically(path, content, pid)?;
+		let parent = path.parent().unwrap_or_else(|| Path::new(""));
+		by_dir
+			.entry(parent)
+			.or_default()
+			.push((path.as_path(), content.as_str()));
+	}
+
+	let workers = crate::project::cached_parallelism().min(by_dir.len());
+	if workers <= 1 {
+		for (path, content) in &updates.updated_files {
+			trace!(path = %path.display(), "writing updated file");
+			write_file_atomically(path, content, pid)?;
+		}
+		return Ok(());
+	}
+
+	let mut groups: Vec<Vec<(&Path, &str)>> = by_dir.into_values().collect();
+	groups.sort_unstable_by_key(|group| Reverse(group.len()));
+	let next_group = std::sync::atomic::AtomicUsize::new(0);
+	let aborted = std::sync::atomic::AtomicBool::new(false);
+
+	let run_worker = || -> MdtResult<()> {
+		loop {
+			if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+				return Ok(());
+			}
+			let idx = next_group.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let Some(group) = groups.get(idx) else {
+				return Ok(());
+			};
+			for &(path, content) in group {
+				trace!(path = %path.display(), "writing updated file");
+				if let Err(err) = write_file_atomically(path, content, pid) {
+					aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+					return Err(err);
+				}
+			}
+		}
+	};
+
+	let results: Vec<MdtResult<()>> = std::thread::scope(|scope| {
+		let handles: Vec<_> = (1..workers).map(|_| scope.spawn(run_worker)).collect();
+		let mut out = Vec::with_capacity(workers);
+		out.push(run_worker());
+		for handle in handles {
+			out.push(
+				handle
+					.join()
+					.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+			);
+		}
+		out
+	});
+
+	for result in results {
+		result?;
 	}
 
 	Ok(())

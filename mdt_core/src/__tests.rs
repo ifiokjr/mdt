@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -678,6 +679,8 @@ fn check_project_with_matching_content() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let result = check_project(&ctx)?;
 	assert!(result.is_ok());
@@ -708,6 +711,8 @@ fn check_project_detects_stale() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let result = check_project(&ctx)?;
 	assert!(!result.is_ok());
@@ -766,6 +771,8 @@ fn compute_updates_replaces_content() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 1);
@@ -802,6 +809,8 @@ fn compute_updates_preserves_crlf_line_endings() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 1);
@@ -834,6 +843,8 @@ fn compute_updates_preserves_crlf_line_endings() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert!(updates.updated_files.is_empty());
@@ -1043,6 +1054,8 @@ fn compute_updates_multiple_consumers_same_file() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 2);
@@ -1082,6 +1095,8 @@ fn compute_updates_skips_missing_provider() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	// Only the existing consumer should be updated
@@ -1113,6 +1128,8 @@ fn compute_updates_noop_when_in_sync() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 0);
@@ -1145,6 +1162,8 @@ fn compute_updates_idempotent() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	write_updates(&updates)?;
@@ -1160,6 +1179,8 @@ fn compute_updates_idempotent() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 0);
@@ -1197,6 +1218,8 @@ fn project_context_at(root: &Path) -> MdtResult<ProjectContext> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: root.to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	})
 }
 
@@ -2062,12 +2085,16 @@ fn parse_reports_blocks_inside_consumers(#[case] content: &str, #[case] expected
 
 #[rstest]
 #[case::space_before_sigil("<!-- { @name } -->\n", vec!["invalid <!-- { @name } --> L1:1"])]
-#[case::dotted_name("text\n\n<!-- {=my.block} -->\n", vec!["invalid <!-- {=my.block} --> L3:1"])]
+#[case::slash_name("text\n\n<!-- {=my/block} -->\n", vec!["invalid <!-- {=my/block} --> L3:1"])]
+#[case::leading_dot("<!-- {=.block} -->\n", vec!["invalid <!-- {=.block} --> L1:1"])]
+#[case::trailing_dot("<!-- {=block.} -->\n", vec!["invalid <!-- {=block.} --> L1:1"])]
+#[case::double_dot("<!-- {=a..b} -->\n", vec!["invalid <!-- {=a..b} --> L1:1"])]
+#[case::segment_leading_digit("<!-- {=ns.1block} -->\n", vec!["invalid <!-- {=ns.1block} --> L1:1"])]
 #[case::leading_digit("<!-- {~1v:\"x\"} -->x<!-- {/1v} -->\n", vec![
 	"invalid <!-- {~1v:\"x\"} --> L1:1",
 	"invalid <!-- {/1v} --> L1:20",
 ])]
-#[case::valid_tags("<!-- {@a} -->\n\nx\n\n<!-- {/a} -->\n<!-- {=b-c|trim} -->\n<!-- {/b-c} -->\n", vec![])]
+#[case::valid_tags("<!-- {@a} -->\n\nx\n\n<!-- {/a} -->\n<!-- {=b-c|trim} -->\n<!-- {/b-c} -->\n<!-- {=cli.install} -->\n<!-- {/cli.install} -->\n", vec![])]
 #[case::fenced_example("```md\n<!-- { @name } -->\n```\n", vec![])]
 #[case::ordinary_comment("<!-- TODO: {not a tag} -->\n", vec![])]
 fn parse_reports_tag_like_comments_that_do_not_parse(
@@ -4148,6 +4175,8 @@ fn parse_multiple_consumers_same_provider() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 2);
@@ -5234,6 +5263,8 @@ fn default_padding_puts_content_on_next_line() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
 	assert_eq!(updates.updated_count, 1);
@@ -7332,6 +7363,8 @@ fn project_context_find_missing_providers() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let missing = ctx.find_missing_providers();
 	assert_eq!(missing, vec!["missing1"]);
@@ -8480,6 +8513,8 @@ fn scan_project_crlf_content_normalized() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	assert_eq!(ctx.project.providers.len(), 1);
 	assert_eq!(ctx.project.consumers.len(), 1);
@@ -10063,6 +10098,8 @@ fn build_render_context_merges_args() {
 		},
 		file: PathBuf::from("template.t.md"),
 		content: "badge for {{ crate_name }}".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 	let consumer = ConsumerEntry {
 		block: Block {
@@ -10103,6 +10140,8 @@ fn build_render_context_preserves_base_data() {
 		},
 		file: PathBuf::from("template.t.md"),
 		content: String::new(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 	let consumer = ConsumerEntry {
 		block: Block {
@@ -10142,6 +10181,8 @@ fn build_render_context_returns_none_on_count_mismatch() {
 		},
 		file: PathBuf::from("template.t.md"),
 		content: String::new(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 	let consumer = ConsumerEntry {
 		block: Block {
@@ -10176,6 +10217,8 @@ fn build_render_context_no_args_returns_base_data() {
 		},
 		file: PathBuf::from("template.t.md"),
 		content: String::new(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 	let consumer = ConsumerEntry {
 		block: Block {
@@ -10220,6 +10263,8 @@ fn block_arguments_end_to_end() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
@@ -10271,6 +10316,8 @@ fn block_arguments_multiple_consumers_different_args() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
@@ -10364,6 +10411,8 @@ fn check_project_reports_argument_count_mismatch() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let result = check_project(&ctx)?;
 	assert!(
@@ -10396,6 +10445,8 @@ fn block_arguments_with_transformers_end_to_end() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 
 	let updates = compute_updates(&ctx, &UpdateScope::all())?;
@@ -10439,6 +10490,8 @@ fn block_arguments_up_to_date_consumer() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let result = check_project(&ctx)?;
 	assert!(
@@ -12541,6 +12594,8 @@ fn tracing_check_project_creates_span_and_events() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let _result = check_project(&ctx)?;
 
@@ -12608,6 +12663,8 @@ fn tracing_compute_updates_creates_span_and_events() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let _updates = compute_updates(&ctx, &UpdateScope::all())?;
 
@@ -12950,6 +13007,8 @@ fn tracing_check_project_has_formatters_flag() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let _result = check_project(&ctx)?;
 
@@ -12983,6 +13042,8 @@ fn tracing_compute_updates_has_formatters_flag() -> MdtResult<()> {
 		format: ResolvedFormatRules::default(),
 		comparison: ComparisonMode::default(),
 		root: tmp.path().to_path_buf(),
+		namespace_contexts: HashMap::new(),
+		template_namespaces: BTreeMap::new(),
 	};
 	let _updates = compute_updates(&ctx, &UpdateScope::all())?;
 
@@ -13605,5 +13666,691 @@ inside`` and \\<!-- {=escaped} --> and <!-- {=real} -->.
 		assert_eq!(comments[0].0, "<!-- {=a} -->");
 		assert_eq!(comments[1].0, "<!-- {/a} -->");
 		assert_eq!(comments[1].1.start.offset, 14);
+	}
+}
+
+mod template_namespaces_tests {
+	use std::io::Read as _;
+	use std::io::Write as _;
+	use std::net::TcpListener;
+	use std::process::Command;
+
+	use similar_asserts::assert_eq;
+
+	use super::*;
+	use crate::config::MdtConfig;
+	use crate::doctor::DoctorStatus;
+	use crate::doctor::doctor_report_with_remote_options;
+	use crate::info::info_report_with_remote_options;
+	use crate::parser::block_matches_pattern;
+	use crate::parser::split_qualified_name;
+	use crate::project::TemplateOrigin;
+	use crate::project::scan_project_with_config;
+	use crate::project::scan_project_with_config_and_remote_options;
+	use crate::remote::RemoteFetchOptions;
+	use crate::remote::fetch_remote_namespaces;
+	use crate::remote::load_lockfile;
+	use crate::remote::sha256_hex;
+
+	fn offline_opts() -> RemoteFetchOptions {
+		RemoteFetchOptions {
+			offline: true,
+			..Default::default()
+		}
+	}
+
+	fn frozen_opts() -> RemoteFetchOptions {
+		RemoteFetchOptions {
+			frozen: true,
+			..Default::default()
+		}
+	}
+
+	fn refresh_opts() -> RemoteFetchOptions {
+		RemoteFetchOptions {
+			refresh: true,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn dotted_block_names_parse_and_validate() {
+		assert!(is_valid_block_name("install"));
+		assert!(is_valid_block_name("cli.install"));
+		assert!(is_valid_block_name("org.badges.crate_v2"));
+		assert!(!is_valid_block_name(""));
+		assert!(!is_valid_block_name(".install"));
+		assert!(!is_valid_block_name("cli."));
+		assert!(!is_valid_block_name("cli..install"));
+		assert!(!is_valid_block_name("cli.1install"));
+		assert!(!is_valid_block_name("cli/install"));
+
+		let md = "\
+<!-- {@cli.install:\"crate\"} -->
+Run `cargo install {{ crate }}`.
+<!-- {/cli.install} -->
+
+<!-- {=cli.install:\"mdt\"|trim} -->
+old
+<!-- {/cli.install} -->
+
+<!-- {~org.meta.ver:\"v{{ v }}\"} -->old<!-- {/org.meta.ver} -->
+";
+		let (blocks, diags) =
+			parse_with_diagnostics(md).unwrap_or_else(|e| panic!("parse failed: {e}"));
+		assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+		assert_eq!(blocks.len(), 3);
+		assert_eq!(blocks[0].name, "cli.install");
+		assert_eq!(blocks[0].namespace(), Some("cli"));
+		assert_eq!(blocks[0].short_name(), "install");
+		assert_eq!(blocks[1].name, "cli.install");
+		assert_eq!(blocks[1].transformers.len(), 1);
+		assert_eq!(blocks[2].name, "org.meta.ver");
+		assert_eq!(blocks[2].namespace(), Some("org.meta"));
+		assert_eq!(blocks[2].short_name(), "ver");
+
+		assert_eq!(split_qualified_name("install"), (None, "install"));
+		assert_eq!(split_qualified_name("a.b.c"), (Some("a.b"), "c"));
+	}
+
+	#[test]
+	fn block_wildcard_matching() {
+		assert!(block_matches_pattern("cli.install", "cli.install"));
+		assert!(!block_matches_pattern("cli.install", "cli.usage"));
+		assert!(block_matches_pattern("cli.install", "cli.*"));
+		assert!(block_matches_pattern("cli.sub.install", "cli.*"));
+		assert!(!block_matches_pattern("cli", "cli.*"));
+		assert!(!block_matches_pattern("cli2.install", "cli.*"));
+		assert!(block_matches_pattern("anything", "*"));
+		assert!(block_matches_pattern("cli.install", "*"));
+	}
+
+	#[test]
+	fn sha256_nist_vectors() {
+		assert_eq!(
+			sha256_hex(b""),
+			"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		);
+		assert_eq!(
+			sha256_hex(b"abc"),
+			"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+		);
+		assert_eq!(
+			sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+			"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+		);
+	}
+
+	#[test]
+	fn config_validation_rejects_invalid_template_namespaces() {
+		let cases = [
+			(
+				"invalid namespace key",
+				"[templates.namespaces]\n\"cli..bad\" = \".templates/cli\"\n",
+			),
+			(
+				"multiple git refs",
+				"[templates.namespaces]\norg = { git = \"https://example.com/repo.git\", rev = \
+				 \"abc\", tag = \"v1\" }\n",
+			),
+			(
+				"git ref flag injection",
+				"[templates.namespaces]\norg = { git = \"https://example.com/repo.git\", branch = \
+				 \"--upload-pack=evil\" }\n",
+			),
+			(
+				"git subpath parent traversal",
+				"[templates.namespaces]\norg = { git = \"https://example.com/repo.git\", path = \
+				 \"../secret\" }\n",
+			),
+			(
+				"unsupported url scheme",
+				"[templates.namespaces]\norg = { url = \"ftp://example.com/a.t.md\" }\n",
+			),
+			(
+				"invalid sha256 length",
+				"[templates.namespaces]\norg = { url = \"https://example.com/a.t.md\", sha256 = \
+				 \"deadbeef\" }\n",
+			),
+			(
+				"duplicate local path across namespaces",
+				"[templates.namespaces]\na = \".templates/shared\"\nb = \".templates/shared\"\n",
+			),
+			(
+				"overlap with templates.paths",
+				"[templates]\npaths = [\".templates/cli\"]\n[templates.namespaces]\ncli = \
+				 \".templates/cli\"\n",
+			),
+		];
+
+		for (label, toml_text) in cases {
+			let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+			std::fs::write(tmp.path().join("mdt.toml"), toml_text)
+				.unwrap_or_else(|e| panic!("write: {e}"));
+			let result = MdtConfig::load(tmp.path());
+			assert!(
+				result.is_err(),
+				"case `{label}` should have failed config validation"
+			);
+		}
+	}
+
+	#[test]
+	fn local_nested_and_external_namespaces_with_vars_and_data_allowlist() -> MdtResult<()> {
+		let workspace = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		let shared_dir = workspace.path().join("shared_templates");
+		let project_dir = workspace.path().join("app");
+		std::fs::create_dir_all(&shared_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+		std::fs::create_dir_all(project_dir.join(".templates/cli/sub"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+		std::fs::create_dir_all(project_dir.join(".templates/lsp"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+		// Global template
+		std::fs::write(
+			project_dir.join(".templates/root.t.md"),
+			"<!-- {@intro} -->\nGlobal {{ pkg.name }}\n<!-- {/intro} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		// Two local mounted namespaces defining the SAME leaf name `install`
+		std::fs::write(
+			project_dir.join(".templates/cli/install.t.md"),
+			"<!-- {@install:\"bin\"} -->\nInstall CLI {{ bin }} ({{ pkg.name }}, {{ channel \
+			 }})\n<!-- {/install} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		// Nested mount inside `.templates/cli/sub` (longest prefix wins!)
+		std::fs::write(
+			project_dir.join(".templates/cli/sub/extra.t.md"),
+			"<!-- {@tip} -->\nNested tip\n<!-- {/tip} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		// `lsp` namespace restricts `[data]` to `[]` (no project data) and uses `vars`
+		std::fs::write(
+			project_dir.join(".templates/lsp/install.t.md"),
+			"<!-- {@install} -->\nInstall LSP {{ editor }} (pkg={{ pkg.name | default(\"hidden\") \
+			 }})\n<!-- {/install} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		// External single-file template mount with an unused provider AND a consumer inside it
+		// (external files must not trigger unused-provider warnings or register consumers)
+		std::fs::write(
+			shared_dir.join("badges.t.md"),
+			"<!-- {@ci} -->\nCI for {{ org }}/{{ pkg.name }}\n<!-- {/ci} -->\n<!-- \
+			 {@unused_external} -->\nNever used\n<!-- {/unused_external} -->\n<!-- \
+			 {=ignored_external_consumer} -->\nignored\n<!-- {/ignored_external_consumer} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		std::fs::write(
+			project_dir.join("pkg.json"),
+			r#"{"name": "demo-app", "version": "1.2.3"}"#,
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			project_dir.join("mdt.toml"),
+			r#"
+[data]
+pkg = "pkg.json"
+
+[templates.namespaces]
+cli = { path = ".templates/cli", vars = { channel = "stable", bin = "default-bin" } }
+"cli.sub" = ".templates/cli/sub"
+lsp = { path = ".templates/lsp", data = [], vars = { editor = "neovim" } }
+shared = { path = "../shared_templates/badges.t.md", vars = { org = "acme" } }
+"#,
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		std::fs::write(
+			project_dir.join("README.md"),
+			"\
+<!-- {=intro} -->
+old
+<!-- {/intro} -->
+<!-- {=cli.install:\"my-cli\"} -->
+old
+<!-- {/cli.install} -->
+<!-- {=cli.sub.tip} -->
+old
+<!-- {/cli.sub.tip} -->
+<!-- {=lsp.install} -->
+old
+<!-- {/lsp.install} -->
+<!-- {=shared.ci} -->
+old
+<!-- {/shared.ci} -->
+",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		let ctx = scan_project_with_config(&project_dir)?;
+		assert!(ctx.project.providers.contains_key("intro"));
+		assert!(ctx.project.providers.contains_key("cli.install"));
+		assert!(ctx.project.providers.contains_key("cli.sub.tip"));
+		assert!(ctx.project.providers.contains_key("lsp.install"));
+		assert!(ctx.project.providers.contains_key("shared.ci"));
+		// Must NOT double-register mounted files under raw leaf name
+		assert!(!ctx.project.providers.contains_key("install"));
+		assert!(!ctx.project.providers.contains_key("tip"));
+		// External template consumers must not be registered
+		assert!(
+			ctx.project
+				.consumers
+				.iter()
+				.all(|c| c.block.name != "ignored_external_consumer")
+		);
+		// External unused provider must NOT produce an UnusedProvider warning
+		assert!(
+			ctx.project.diagnostics.is_empty(),
+			"diags: {:?}",
+			ctx.project.diagnostics
+		);
+		assert_eq!(
+			ctx.project.providers["shared.ci"].origin,
+			TemplateOrigin::External
+		);
+		assert_eq!(
+			ctx.project.providers["cli.install"].origin,
+			TemplateOrigin::Local
+		);
+		assert_eq!(
+			ctx.project.providers["cli.install"].namespace.as_deref(),
+			Some("cli")
+		);
+
+		// Compute and write updates
+		let updates = compute_updates(&ctx, &UpdateScope::all())?;
+		assert!(
+			updates.render_errors.is_empty(),
+			"render errors: {:?}",
+			updates.render_errors
+		);
+		write_updates(&updates)?;
+
+		let readme = std::fs::read_to_string(project_dir.join("README.md"))
+			.unwrap_or_else(|e| panic!("read: {e}"));
+		assert!(readme.contains("Global demo-app"), "readme: {readme}");
+		// Consumer block arg `my-cli` overrides namespace var `bin = "default-bin"`
+		assert!(
+			readme.contains("Install CLI my-cli (demo-app, stable)"),
+			"readme: {readme}"
+		);
+		assert!(readme.contains("Nested tip"), "readme: {readme}");
+		// `lsp` namespace has `data = []`, so `pkg.name` is hidden and defaults to "hidden"
+		assert!(
+			readme.contains("Install LSP neovim (pkg=hidden)"),
+			"readme: {readme}"
+		);
+		assert!(readme.contains("CI for acme/demo-app"), "readme: {readme}");
+
+		// Rescan (warm binary cache v5!) and confirm check passes & preserves metadata
+		let ctx2 = scan_project_with_config(&project_dir)?;
+		assert_eq!(
+			ctx2.project.providers["shared.ci"].origin,
+			TemplateOrigin::External
+		);
+		assert_eq!(
+			ctx2.project.providers["cli.install"].namespace.as_deref(),
+			Some("cli")
+		);
+		let check = check_project(&ctx2)?;
+		assert!(check.is_ok(), "check failed: {check:?}");
+
+		Ok(())
+	}
+
+	#[test]
+	fn namespace_collision_between_global_and_mounted_fails() {
+		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		std::fs::create_dir_all(tmp.path().join(".templates/cli"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+		std::fs::write(
+			tmp.path().join("mdt.toml"),
+			"[templates.namespaces]\ncli = \".templates/cli\"\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			tmp.path().join(".templates/global.t.md"),
+			"<!-- {@cli.install} -->\nA\n<!-- {/cli.install} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			tmp.path().join(".templates/cli/docs.t.md"),
+			"<!-- {@install} -->\nB\n<!-- {/install} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		let err = scan_project_with_config(tmp.path())
+			.err()
+			.unwrap_or_else(|| panic!("expected duplicate provider error"));
+		assert!(
+			matches!(err, MdtError::DuplicateProvider { ref name, .. } if name == "cli.install"),
+			"unexpected error: {err:?}"
+		);
+	}
+
+	#[test]
+	fn wildcard_exclude_and_update_scope_and_leaf_suggestions() -> MdtResult<()> {
+		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		std::fs::create_dir_all(tmp.path().join(".templates/cli"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+		std::fs::create_dir_all(tmp.path().join(".templates/lsp"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+		std::fs::create_dir_all(tmp.path().join(".templates/draft"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+		std::fs::write(
+			tmp.path().join("mdt.toml"),
+			r#"
+[exclude]
+blocks = ["draft.*"]
+
+[templates.namespaces]
+cli = ".templates/cli"
+lsp = ".templates/lsp"
+draft = ".templates/draft"
+"#,
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			tmp.path().join(".templates/cli/docs.t.md"),
+			"<!-- {@install} -->\nCLI install\n<!-- {/install} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			tmp.path().join(".templates/lsp/docs.t.md"),
+			"<!-- {@install} -->\nLSP install\n<!-- {/install} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			tmp.path().join(".templates/draft/wip.t.md"),
+			"<!-- {@secret} -->\nWIP\n<!-- {/secret} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			tmp.path().join("README.md"),
+			"\
+<!-- {=cli.install} -->
+old cli
+<!-- {/cli.install} -->
+<!-- {=lsp.install} -->
+old lsp
+<!-- {/lsp.install} -->
+<!-- {=draft.secret} -->
+untouched draft
+<!-- {/draft.secret} -->
+",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		let ctx = scan_project_with_config(tmp.path())?;
+		assert!(!ctx.project.providers.contains_key("draft.secret"));
+		assert!(has_block_named(&ctx, "cli.*"));
+		assert!(!has_block_named(&ctx, "nope.*"));
+
+		// Scoped wildcard update only updates `cli.*`
+		let updates =
+			compute_updates(&ctx, &UpdateScope::all().with_blocks(["cli.*".to_string()]))?;
+		write_updates(&updates)?;
+		let readme = std::fs::read_to_string(tmp.path().join("README.md"))
+			.unwrap_or_else(|e| panic!("read: {e}"));
+		assert!(readme.contains("CLI install"));
+		assert!(readme.contains("old lsp"));
+		assert!(readme.contains("untouched draft"));
+
+		// Smart leaf suggestions for `{=install}`
+		let suggestions = suggest_similar_provider_names(
+			"install",
+			ctx.project.providers.keys().map(String::as_str),
+		);
+		assert_eq!(suggestions, vec!["cli.install", "lsp.install"]);
+
+		Ok(())
+	}
+
+	fn run_git(dir: &Path, args: &[&str]) {
+		let out = Command::new("git")
+			.args(args)
+			.current_dir(dir)
+			.env("GIT_AUTHOR_NAME", "Test")
+			.env("GIT_AUTHOR_EMAIL", "test@example.com")
+			.env("GIT_COMMITTER_NAME", "Test")
+			.env("GIT_COMMITTER_EMAIL", "test@example.com")
+			.output()
+			.unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+		assert!(
+			out.status.success(),
+			"git {args:?} failed: {}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+	}
+
+	#[test]
+	fn remote_git_namespace_fetch_lock_offline_frozen_and_refresh() -> MdtResult<()> {
+		let workspace = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		let upstream = workspace.path().join("upstream-repo");
+		let project = workspace.path().join("project");
+		std::fs::create_dir_all(upstream.join("templates"))
+			.unwrap_or_else(|e| panic!("mkdir: {e}"));
+		std::fs::create_dir_all(&project).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+		run_git(&upstream, &["init", "-b", "main"]);
+		std::fs::write(
+			upstream.join("templates/shared.t.md"),
+			"<!-- {@banner:\"crate\"} -->\n{{ org }} :: {{ crate }} v{{ pkg.version }}\n<!-- \
+			 {/banner} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		run_git(&upstream, &["add", "."]);
+		run_git(&upstream, &["commit", "-m", "v1"]);
+		run_git(&upstream, &["tag", "v1.0.0"]);
+
+		let upstream_norm = upstream.to_string_lossy().replace('\\', "/");
+		let upstream_url = if upstream_norm.starts_with('/') {
+			format!("file://{upstream_norm}")
+		} else {
+			format!("file:///{upstream_norm}")
+		};
+		std::fs::write(project.join("pkg.json"), r#"{"version": "2.0.0"}"#)
+			.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			project.join("mdt.toml"),
+			format!(
+				r#"
+[data]
+pkg = "pkg.json"
+
+[templates.namespaces]
+org = {{ git = "{upstream_url}", branch = "main", path = "templates", vars = {{ org = "Acme" }} }}
+"#
+			),
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			project.join("README.md"),
+			"<!-- {=org.banner:\"mdt\"} -->\nold\n<!-- {/org.banner} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		// --frozen fails before mdt.lock exists
+		let frozen_err = scan_project_with_config_and_remote_options(&project, frozen_opts());
+		assert!(frozen_err.is_err());
+
+		// --offline fails before cache is populated
+		let offline_err = scan_project_with_config_and_remote_options(&project, offline_opts());
+		assert!(offline_err.is_err());
+
+		// `mdt fetch` materializes cache and writes `mdt.lock`
+		let fetched = fetch_remote_namespaces(&project, RemoteFetchOptions::default())?;
+		assert_eq!(fetched.namespaces.len(), 1);
+		assert!(
+			fetched.namespaces[0]
+				.resolved_rev
+				.as_ref()
+				.is_some_and(|r| r.len() == 40)
+		);
+		assert!(project.join("mdt.lock").exists());
+		let lock1 = load_lockfile(&project)?.unwrap_or_else(|| panic!("lock expected"));
+		let rev1 = lock1.namespaces["org"].rev.clone();
+
+		// Scan + update renders remote template with project data, namespace vars, and consumer arg!
+		let ctx = scan_project_with_config(&project)?;
+		assert_eq!(
+			ctx.project.providers["org.banner"].origin,
+			TemplateOrigin::Remote
+		);
+		let updates = compute_updates(&ctx, &UpdateScope::all())?;
+		write_updates(&updates)?;
+		let readme = std::fs::read_to_string(project.join("README.md"))
+			.unwrap_or_else(|e| panic!("read: {e}"));
+		assert!(readme.contains("Acme :: mdt v2.0.0"), "readme: {readme}");
+
+		// `--frozen` now succeeds
+		let ctx_frozen = scan_project_with_config_and_remote_options(&project, frozen_opts())?;
+		assert!(check_project(&ctx_frozen)?.is_ok());
+
+		// Info and doctor report the remote namespace cleanly
+		let info = info_report_with_remote_options(
+			&project,
+			&ValidationOptions::default(),
+			offline_opts(),
+		)?;
+		assert_eq!(info.templates.namespaces.len(), 1);
+		assert_eq!(info.templates.namespaces[0].cached, Some(true));
+		let doctor = doctor_report_with_remote_options(
+			&project,
+			&ValidationOptions::default(),
+			offline_opts(),
+		);
+		assert!(
+			doctor
+				.checks
+				.iter()
+				.any(|c| c.id == "remote_templates" && c.status == DoctorStatus::Pass),
+			"doctor checks: {:?}",
+			doctor.checks
+		);
+
+		// Commit v2 upstream and refresh
+		std::fs::write(
+			upstream.join("templates/shared.t.md"),
+			"<!-- {@banner:\"crate\"} -->\nUPDATED {{ org }} :: {{ crate }} v{{ pkg.version \
+			 }}\n<!-- {/banner} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		run_git(&upstream, &["add", "."]);
+		run_git(&upstream, &["commit", "-m", "v2"]);
+
+		// Without refresh, cache stays pinned to v1
+		let ctx_cached = scan_project_with_config(&project)?;
+		assert!(check_project(&ctx_cached)?.is_ok());
+
+		// With refresh, pulls v2 and updates lockfile
+		let ctx_refreshed = scan_project_with_config_and_remote_options(&project, refresh_opts())?;
+		let check_stale = check_project(&ctx_refreshed)?;
+		assert!(!check_stale.is_ok());
+		let updates2 = compute_updates(&ctx_refreshed, &UpdateScope::all())?;
+		write_updates(&updates2)?;
+		let readme2 = std::fs::read_to_string(project.join("README.md"))
+			.unwrap_or_else(|e| panic!("read: {e}"));
+		assert!(
+			readme2.contains("UPDATED Acme :: mdt v2.0.0"),
+			"readme2: {readme2}"
+		);
+		let lock2 = load_lockfile(&project)?.unwrap_or_else(|| panic!("lock expected"));
+		assert_ne!(lock2.namespaces["org"].rev, rev1);
+
+		// Remove upstream completely — `--offline` MUST still work from local cache!
+		let renamed = workspace.path().join("upstream-moved");
+		std::fs::rename(&upstream, &renamed).unwrap_or_else(|e| panic!("move upstream: {e}"));
+		let ctx_offline = scan_project_with_config_and_remote_options(&project, offline_opts())?;
+		assert!(check_project(&ctx_offline)?.is_ok());
+
+		Ok(())
+	}
+
+	#[test]
+	fn remote_http_url_namespace_verifies_sha256_and_supports_offline() -> MdtResult<()> {
+		let body = "<!-- {@notice} -->\nHello from HTTP {{ site }}!\n<!-- {/notice} -->\n";
+		let good_sha = sha256_hex(body.as_bytes());
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind: {e}"));
+		let addr = listener
+			.local_addr()
+			.unwrap_or_else(|e| panic!("addr: {e}"));
+		let body_owned = body.to_string();
+		let server = std::thread::spawn(move || {
+			// Serve 2 requests (one for bad-sha test, one for good-sha test)
+			for _ in 0..2 {
+				if let Ok((mut stream, _)) = listener.accept() {
+					let mut buf = [0u8; 1024];
+					let _ = stream.read(&mut buf);
+					let resp = format!(
+						"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						body_owned.len(),
+						body_owned
+					);
+					let _ = stream.write_all(resp.as_bytes());
+				}
+			}
+		});
+
+		let url = format!("http://{addr}/notice.t.md");
+
+		// 1. Mismatched SHA-256 must fail!
+		let bad_proj = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		std::fs::write(
+			bad_proj.path().join("mdt.toml"),
+			format!(
+				"[templates.namespaces]\nweb = {{ url = \"{url}\", sha256 = \"{}\" }}\n",
+				"0".repeat(64)
+			),
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		let err = scan_project_with_config(bad_proj.path())
+			.err()
+			.unwrap_or_else(|| panic!("expected sha256 mismatch error"));
+		assert!(
+			err.to_string().contains("SHA-256 mismatch"),
+			"unexpected error: {err}"
+		);
+
+		// 2. Valid SHA-256 succeeds, renders namespace vars, and then works offline!
+		let ok_proj = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		std::fs::write(
+			ok_proj.path().join("mdt.toml"),
+			format!(
+				"[templates.namespaces]\nweb = {{ url = \"{url}\", sha256 = \"{good_sha}\", vars \
+				 = {{ site = \"mdt.dev\" }} }}\n"
+			),
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+		std::fs::write(
+			ok_proj.path().join("README.md"),
+			"<!-- {=web.notice} -->\nold\n<!-- {/web.notice} -->\n",
+		)
+		.unwrap_or_else(|e| panic!("write: {e}"));
+
+		let ctx = scan_project_with_config(ok_proj.path())?;
+		let updates = compute_updates(&ctx, &UpdateScope::all())?;
+		write_updates(&updates)?;
+		let readme = std::fs::read_to_string(ok_proj.path().join("README.md"))
+			.unwrap_or_else(|e| panic!("read: {e}"));
+		assert!(
+			readme.contains("Hello from HTTP mdt.dev!"),
+			"readme: {readme}"
+		);
+
+		// Join server thread — server is now shut down!
+		let _ = server.join();
+
+		// Offline check still passes from `.mdt/cache/templates/`
+		let ctx_offline =
+			scan_project_with_config_and_remote_options(ok_proj.path(), offline_opts())?;
+		assert!(check_project(&ctx_offline)?.is_ok());
+
+		Ok(())
 	}
 }

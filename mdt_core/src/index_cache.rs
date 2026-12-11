@@ -20,12 +20,13 @@ use crate::project::ConsumerEntry;
 use crate::project::DiagnosticKind;
 use crate::project::ProjectDiagnostic;
 use crate::project::ProviderEntry;
+use crate::project::TemplateOrigin;
 
 pub(crate) const CACHE_SCHEMA_VERSION: u32 = 3;
 const MANIFEST_FILE_NAME: &str = "index-v2.json";
 const BINARY_INDEX_FILE_NAME: &str = "index-v3.bin";
 const BINARY_MAGIC: &[u8; 4] = b"MDTC";
-const BINARY_FORMAT_VERSION: u32 = 4;
+const BINARY_FORMAT_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
@@ -310,6 +311,7 @@ const FLAG_HAS_HASH: u8 = 1 << 0;
 const FLAG_HAS_PROVIDERS: u8 = 1 << 1;
 const FLAG_HAS_CONSUMERS: u8 = 1 << 2;
 const FLAG_HAS_DIAGNOSTICS: u8 = 1 << 3;
+const FLAG_PROVIDER_META: u8 = 1 << 4;
 
 struct StringPool<'a> {
 	strings: Vec<&'a str>,
@@ -398,6 +400,14 @@ fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFile
 		}
 		if !entry.data.providers.is_empty() {
 			flags |= FLAG_HAS_PROVIDERS;
+			if entry
+				.data
+				.providers
+				.iter()
+				.any(|p| p.namespace.is_some() || p.origin != TemplateOrigin::Local)
+			{
+				flags |= FLAG_PROVIDER_META;
+			}
 		}
 		if !entry.data.consumers.is_empty() {
 			flags |= FLAG_HAS_CONSUMERS;
@@ -412,20 +422,56 @@ fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFile
 		}
 
 		if (flags & FLAG_HAS_PROVIDERS) != 0 {
+			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
 			write_varint(&mut body, entry.data.providers.len() as u64);
+			let mut prev_line = 0usize;
+			let mut prev_off = 0usize;
 			for provider in &entry.data.providers {
-				write_block(&mut body, &provider.block, &mut pool);
 				let id = pool.intern(&provider.content);
 				write_varint(&mut body, id);
+				write_block(
+					&mut body,
+					&provider.block,
+					provider.content.len(),
+					&mut prev_line,
+					&mut prev_off,
+					&mut pool,
+				);
+				if has_meta {
+					let origin_bits = match provider.origin {
+						TemplateOrigin::Local => 0u8,
+						TemplateOrigin::External => 1u8,
+						TemplateOrigin::Remote => 2u8,
+					};
+					let ns_bit = if provider.namespace.is_some() {
+						4u8
+					} else {
+						0u8
+					};
+					body.push(origin_bits | ns_bit);
+					if let Some(ns) = &provider.namespace {
+						let ns_id = pool.intern(ns);
+						write_varint(&mut body, ns_id);
+					}
+				}
 			}
 		}
 
 		if (flags & FLAG_HAS_CONSUMERS) != 0 {
 			write_varint(&mut body, entry.data.consumers.len() as u64);
+			let mut prev_line = 0usize;
+			let mut prev_off = 0usize;
 			for consumer in &entry.data.consumers {
-				write_block(&mut body, &consumer.block, &mut pool);
 				let id = pool.intern(&consumer.content);
 				write_varint(&mut body, id);
+				write_block(
+					&mut body,
+					&consumer.block,
+					consumer.content.len(),
+					&mut prev_line,
+					&mut prev_off,
+					&mut pool,
+				);
 			}
 		}
 
@@ -521,16 +567,44 @@ fn decode_binary_index(
 		};
 
 		let providers = if (flags & FLAG_HAS_PROVIDERS) != 0 {
+			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
 			let n = usize::try_from(cur.read_varint()?).ok()?;
 			let path = file_path.as_ref()?;
 			let mut vec = Vec::with_capacity(n.min(4096));
+			let mut prev_line = 0usize;
+			let mut prev_off = 0usize;
 			for _ in 0..n {
-				let block = read_block(&mut cur, &pool)?;
-				let content = read_pooled_str(&mut cur, &pool)?.to_string();
+				let content_str = read_pooled_str(&mut cur, &pool)?;
+				let block = read_block(
+					&mut cur,
+					content_str.len(),
+					&mut prev_line,
+					&mut prev_off,
+					&pool,
+				)?;
+				let (namespace, origin) = if has_meta {
+					let meta_byte = cur.read_u8()?;
+					let origin = match meta_byte & 0b11 {
+						0 => TemplateOrigin::Local,
+						1 => TemplateOrigin::External,
+						2 => TemplateOrigin::Remote,
+						_ => return None,
+					};
+					let namespace = if (meta_byte & 4) != 0 {
+						Some(read_pooled_str(&mut cur, &pool)?.to_string())
+					} else {
+						None
+					};
+					(namespace, origin)
+				} else {
+					(None, TemplateOrigin::Local)
+				};
 				vec.push(ProviderEntry {
 					block,
 					file: path.clone(),
-					content,
+					content: content_str.to_string(),
+					namespace,
+					origin,
 				});
 			}
 			vec
@@ -542,13 +616,21 @@ fn decode_binary_index(
 			let n = usize::try_from(cur.read_varint()?).ok()?;
 			let path = file_path.as_ref()?;
 			let mut vec = Vec::with_capacity(n.min(4096));
+			let mut prev_line = 0usize;
+			let mut prev_off = 0usize;
 			for _ in 0..n {
-				let block = read_block(&mut cur, &pool)?;
-				let content = read_pooled_str(&mut cur, &pool)?.to_string();
+				let content_str = read_pooled_str(&mut cur, &pool)?;
+				let block = read_block(
+					&mut cur,
+					content_str.len(),
+					&mut prev_line,
+					&mut prev_off,
+					&pool,
+				)?;
 				vec.push(ConsumerEntry {
 					block,
 					file: path.clone(),
-					content,
+					content: content_str.to_string(),
 				});
 			}
 			vec
@@ -598,7 +680,17 @@ fn read_pooled_str<'a>(cur: &mut Cursor<'_>, pool: &[&'a str]) -> Option<&'a str
 }
 
 #[inline]
-fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
+fn write_varint(buf: &mut Vec<u8>, v: u64) {
+	if v < 0x80 {
+		buf.push(v as u8);
+	} else {
+		write_varint_slow(buf, v);
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn write_varint_slow(buf: &mut Vec<u8>, mut v: u64) {
 	while v >= 0x80 {
 		buf.push((v as u8) | 0x80);
 		v >>= 7;
@@ -612,139 +704,296 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 	buf.extend_from_slice(s.as_bytes());
 }
 
-fn write_position(buf: &mut Vec<u8>, pos: Position) {
-	write_varint(buf, pos.start.line as u64);
-	write_varint(buf, pos.start.column as u64);
-	write_varint(buf, pos.start.offset as u64);
-	write_varint(buf, pos.end.line.saturating_sub(pos.start.line) as u64);
-	write_varint(buf, pos.end.column as u64);
-	write_varint(buf, pos.end.offset.saturating_sub(pos.start.offset) as u64);
-}
+const BLOCK_FLAG_HAS_TRANSFORMERS: u8 = 1 << 2;
+const BLOCK_FLAG_HAS_ARGUMENTS: u8 = 1 << 3;
+const BLOCK_FLAG_OPEN_SINGLE_LINE: u8 = 1 << 4;
+const BLOCK_FLAG_CLOSE_SINGLE_LINE: u8 = 1 << 5;
+const BLOCK_FLAG_CLOSE_MATCHES_CONTENT: u8 = 1 << 6;
+const BLOCK_FLAG_BOTH_COL_ONE: u8 = 1 << 7;
 
-fn read_position(cur: &mut Cursor<'_>) -> Option<Position> {
-	let start_line = usize::try_from(cur.read_varint()?).ok()?;
-	let start_col = usize::try_from(cur.read_varint()?).ok()?;
-	let start_off = usize::try_from(cur.read_varint()?).ok()?;
-	let line_delta = usize::try_from(cur.read_varint()?).ok()?;
-	let end_col = usize::try_from(cur.read_varint()?).ok()?;
-	let off_delta = usize::try_from(cur.read_varint()?).ok()?;
-	Some(Position::from_points(
-		Point::new(start_line, start_col, start_off),
-		Point::new(
-			start_line.checked_add(line_delta)?,
-			end_col,
-			start_off.checked_add(off_delta)?,
-		),
-	))
-}
-
-fn write_block<'a>(buf: &mut Vec<u8>, block: &'a Block, pool: &mut StringPool<'a>) {
+fn write_block<'a>(
+	buf: &mut Vec<u8>,
+	block: &'a Block,
+	content_len: usize,
+	prev_line: &mut usize,
+	prev_off: &mut usize,
+	pool: &mut StringPool<'a>,
+) {
 	let name_id = pool.intern(&block.name);
 	write_varint(buf, name_id);
-	buf.push(match block.r#type {
-		BlockType::Provider => 0,
-		BlockType::Consumer => 1,
-		BlockType::Inline => 2,
-	});
-	write_position(buf, block.opening);
-	write_position(buf, block.closing);
-	write_varint(buf, block.transformers.len() as u64);
-	for t in &block.transformers {
-		buf.push(match t.r#type {
-			TransformerType::Trim => 0,
-			TransformerType::TrimStart => 1,
-			TransformerType::TrimEnd => 2,
-			TransformerType::Wrap => 3,
-			TransformerType::Indent => 4,
-			TransformerType::CodeBlock => 5,
-			TransformerType::Code => 6,
-			TransformerType::Replace => 7,
-			TransformerType::Prefix => 8,
-			TransformerType::Suffix => 9,
-			TransformerType::LinePrefix => 10,
-			TransformerType::LineSuffix => 11,
-			TransformerType::If => 12,
-		});
-		write_varint(buf, t.args.len() as u64);
-		for arg in &t.args {
-			match arg {
-				Argument::String(s) => {
-					buf.push(0);
-					let id = pool.intern(s);
-					write_varint(buf, id);
-				}
-				Argument::Number(n) => {
-					buf.push(1);
-					buf.extend_from_slice(&n.0.to_bits().to_le_bytes());
-				}
-				Argument::Boolean(b) => {
-					buf.push(2);
-					buf.push(u8::from(*b));
+
+	let open_off_len = block
+		.opening
+		.end
+		.offset
+		.saturating_sub(block.opening.start.offset);
+	let open_single_line = block.opening.end.line == block.opening.start.line
+		&& block.opening.end.offset >= block.opening.start.offset
+		&& block.opening.end.column == block.opening.start.column.saturating_add(open_off_len);
+
+	let close_off_len = block
+		.closing
+		.end
+		.offset
+		.saturating_sub(block.closing.start.offset);
+	let close_single_line = block.closing.end.line == block.closing.start.line
+		&& block.closing.end.offset >= block.closing.start.offset
+		&& block.closing.end.column == block.closing.start.column.saturating_add(close_off_len);
+
+	let close_matches_content =
+		block.closing.start.offset == block.opening.end.offset.saturating_add(content_len);
+	let both_col_one = block.opening.start.column == 1 && block.closing.start.column == 1;
+
+	let mut bflags = match block.r#type {
+		BlockType::Provider => 0u8,
+		BlockType::Consumer => 1u8,
+		BlockType::Inline => 2u8,
+	};
+	if !block.transformers.is_empty() {
+		bflags |= BLOCK_FLAG_HAS_TRANSFORMERS;
+	}
+	if !block.arguments.is_empty() {
+		bflags |= BLOCK_FLAG_HAS_ARGUMENTS;
+	}
+	if open_single_line {
+		bflags |= BLOCK_FLAG_OPEN_SINGLE_LINE;
+	}
+	if close_single_line {
+		bflags |= BLOCK_FLAG_CLOSE_SINGLE_LINE;
+	}
+	if close_matches_content {
+		bflags |= BLOCK_FLAG_CLOSE_MATCHES_CONTENT;
+	}
+	if both_col_one {
+		bflags |= BLOCK_FLAG_BOTH_COL_ONE;
+	}
+	buf.push(bflags);
+
+	// Opening start (delta-encoded relative to previous block in the file).
+	write_zigzag_delta(buf, *prev_line as u64, block.opening.start.line as u64);
+	write_zigzag_delta(buf, *prev_off as u64, block.opening.start.offset as u64);
+	if !both_col_one {
+		write_varint(buf, block.opening.start.column as u64);
+	}
+
+	// Opening end.
+	write_varint(buf, open_off_len as u64);
+	if !open_single_line {
+		write_zigzag_delta(
+			buf,
+			block.opening.start.line as u64,
+			block.opening.end.line as u64,
+		);
+		write_varint(buf, block.opening.end.column as u64);
+	}
+
+	// Closing start.
+	write_zigzag_delta(
+		buf,
+		block.opening.end.line as u64,
+		block.closing.start.line as u64,
+	);
+	if !both_col_one {
+		write_varint(buf, block.closing.start.column as u64);
+	}
+	if !close_matches_content {
+		write_zigzag_delta(
+			buf,
+			block.opening.end.offset as u64,
+			block.closing.start.offset as u64,
+		);
+	}
+
+	// Closing end.
+	write_varint(buf, close_off_len as u64);
+	if !close_single_line {
+		write_zigzag_delta(
+			buf,
+			block.closing.start.line as u64,
+			block.closing.end.line as u64,
+		);
+		write_varint(buf, block.closing.end.column as u64);
+	}
+
+	*prev_line = block.closing.end.line;
+	*prev_off = block.closing.end.offset;
+
+	if !block.transformers.is_empty() {
+		write_varint(buf, block.transformers.len() as u64);
+		for t in &block.transformers {
+			buf.push(match t.r#type {
+				TransformerType::Trim => 0,
+				TransformerType::TrimStart => 1,
+				TransformerType::TrimEnd => 2,
+				TransformerType::Wrap => 3,
+				TransformerType::Indent => 4,
+				TransformerType::CodeBlock => 5,
+				TransformerType::Code => 6,
+				TransformerType::Replace => 7,
+				TransformerType::Prefix => 8,
+				TransformerType::Suffix => 9,
+				TransformerType::LinePrefix => 10,
+				TransformerType::LineSuffix => 11,
+				TransformerType::If => 12,
+			});
+			write_varint(buf, t.args.len() as u64);
+			for arg in &t.args {
+				match arg {
+					Argument::String(s) => {
+						buf.push(0);
+						let id = pool.intern(s);
+						write_varint(buf, id);
+					}
+					Argument::Number(n) => {
+						buf.push(1);
+						buf.extend_from_slice(&n.0.to_bits().to_le_bytes());
+					}
+					Argument::Boolean(b) => {
+						buf.push(2);
+						buf.push(u8::from(*b));
+					}
 				}
 			}
 		}
 	}
-	write_varint(buf, block.arguments.len() as u64);
-	for arg in &block.arguments {
-		let id = pool.intern(arg);
-		write_varint(buf, id);
+
+	if !block.arguments.is_empty() {
+		write_varint(buf, block.arguments.len() as u64);
+		for arg in &block.arguments {
+			let id = pool.intern(arg);
+			write_varint(buf, id);
+		}
 	}
 }
 
-fn read_block(cur: &mut Cursor<'_>, pool: &[&str]) -> Option<Block> {
+fn read_block(
+	cur: &mut Cursor<'_>,
+	content_len: usize,
+	prev_line: &mut usize,
+	prev_off: &mut usize,
+	pool: &[&str],
+) -> Option<Block> {
 	let name = read_pooled_str(cur, pool)?.to_string();
-	let r#type = match cur.read_u8()? {
+	let bflags = cur.read_u8()?;
+	let r#type = match bflags & 0b11 {
 		0 => BlockType::Provider,
 		1 => BlockType::Consumer,
 		2 => BlockType::Inline,
 		_ => return None,
 	};
-	let opening = read_position(cur)?;
-	let closing = read_position(cur)?;
-	let t_len = usize::try_from(cur.read_varint()?).ok()?;
-	let mut transformers = Vec::with_capacity(t_len.min(64));
-	for _ in 0..t_len {
-		let t_type = match cur.read_u8()? {
-			0 => TransformerType::Trim,
-			1 => TransformerType::TrimStart,
-			2 => TransformerType::TrimEnd,
-			3 => TransformerType::Wrap,
-			4 => TransformerType::Indent,
-			5 => TransformerType::CodeBlock,
-			6 => TransformerType::Code,
-			7 => TransformerType::Replace,
-			8 => TransformerType::Prefix,
-			9 => TransformerType::Suffix,
-			10 => TransformerType::LinePrefix,
-			11 => TransformerType::LineSuffix,
-			12 => TransformerType::If,
-			_ => return None,
-		};
-		let a_len = usize::try_from(cur.read_varint()?).ok()?;
-		let mut args = Vec::with_capacity(a_len.min(16));
-		for _ in 0..a_len {
-			let arg = match cur.read_u8()? {
-				0 => Argument::String(read_pooled_str(cur, pool)?.to_string()),
-				1 => {
-					Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
-						cur.read_exact::<8>()?,
-					))))
-				}
-				2 => Argument::Boolean(cur.read_u8()? != 0),
+	let both_col_one = (bflags & BLOCK_FLAG_BOTH_COL_ONE) != 0;
+
+	let open_start_line = usize::try_from(read_zigzag_delta(cur, *prev_line as u64)?).ok()?;
+	let open_start_off = usize::try_from(read_zigzag_delta(cur, *prev_off as u64)?).ok()?;
+	let open_start_col = if both_col_one {
+		1
+	} else {
+		usize::try_from(cur.read_varint()?).ok()?
+	};
+
+	let open_off_len = usize::try_from(cur.read_varint()?).ok()?;
+	let open_end_off = open_start_off.checked_add(open_off_len)?;
+	let (open_end_line, open_end_col) = if (bflags & BLOCK_FLAG_OPEN_SINGLE_LINE) != 0 {
+		(open_start_line, open_start_col.checked_add(open_off_len)?)
+	} else {
+		let line = usize::try_from(read_zigzag_delta(cur, open_start_line as u64)?).ok()?;
+		let col = usize::try_from(cur.read_varint()?).ok()?;
+		(line, col)
+	};
+
+	let close_start_line = usize::try_from(read_zigzag_delta(cur, open_end_line as u64)?).ok()?;
+	let close_start_col = if both_col_one {
+		1
+	} else {
+		usize::try_from(cur.read_varint()?).ok()?
+	};
+	let close_start_off = if (bflags & BLOCK_FLAG_CLOSE_MATCHES_CONTENT) != 0 {
+		open_end_off.checked_add(content_len)?
+	} else {
+		usize::try_from(read_zigzag_delta(cur, open_end_off as u64)?).ok()?
+	};
+
+	let close_off_len = usize::try_from(cur.read_varint()?).ok()?;
+	let close_end_off = close_start_off.checked_add(close_off_len)?;
+	let (close_end_line, close_end_col) = if (bflags & BLOCK_FLAG_CLOSE_SINGLE_LINE) != 0 {
+		(
+			close_start_line,
+			close_start_col.checked_add(close_off_len)?,
+		)
+	} else {
+		let line = usize::try_from(read_zigzag_delta(cur, close_start_line as u64)?).ok()?;
+		let col = usize::try_from(cur.read_varint()?).ok()?;
+		(line, col)
+	};
+
+	*prev_line = close_end_line;
+	*prev_off = close_end_off;
+
+	let opening = Position::from_points(
+		Point::new(open_start_line, open_start_col, open_start_off),
+		Point::new(open_end_line, open_end_col, open_end_off),
+	);
+	let closing = Position::from_points(
+		Point::new(close_start_line, close_start_col, close_start_off),
+		Point::new(close_end_line, close_end_col, close_end_off),
+	);
+
+	let transformers = if (bflags & BLOCK_FLAG_HAS_TRANSFORMERS) != 0 {
+		let t_len = usize::try_from(cur.read_varint()?).ok()?;
+		let mut vec = Vec::with_capacity(t_len.min(64));
+		for _ in 0..t_len {
+			let t_type = match cur.read_u8()? {
+				0 => TransformerType::Trim,
+				1 => TransformerType::TrimStart,
+				2 => TransformerType::TrimEnd,
+				3 => TransformerType::Wrap,
+				4 => TransformerType::Indent,
+				5 => TransformerType::CodeBlock,
+				6 => TransformerType::Code,
+				7 => TransformerType::Replace,
+				8 => TransformerType::Prefix,
+				9 => TransformerType::Suffix,
+				10 => TransformerType::LinePrefix,
+				11 => TransformerType::LineSuffix,
+				12 => TransformerType::If,
 				_ => return None,
 			};
-			args.push(arg);
+			let a_len = usize::try_from(cur.read_varint()?).ok()?;
+			let mut args = Vec::with_capacity(a_len.min(16));
+			for _ in 0..a_len {
+				let arg = match cur.read_u8()? {
+					0 => Argument::String(read_pooled_str(cur, pool)?.to_string()),
+					1 => {
+						Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
+							cur.read_exact::<8>()?,
+						))))
+					}
+					2 => Argument::Boolean(cur.read_u8()? != 0),
+					_ => return None,
+				};
+				args.push(arg);
+			}
+			vec.push(Transformer {
+				r#type: t_type,
+				args,
+			});
 		}
-		transformers.push(Transformer {
-			r#type: t_type,
-			args,
-		});
-	}
-	let arg_len = usize::try_from(cur.read_varint()?).ok()?;
-	let mut arguments = Vec::with_capacity(arg_len.min(64));
-	for _ in 0..arg_len {
-		arguments.push(read_pooled_str(cur, pool)?.to_string());
-	}
+		vec
+	} else {
+		Vec::new()
+	};
+
+	let arguments = if (bflags & BLOCK_FLAG_HAS_ARGUMENTS) != 0 {
+		let arg_len = usize::try_from(cur.read_varint()?).ok()?;
+		let mut vec = Vec::with_capacity(arg_len.min(64));
+		for _ in 0..arg_len {
+			vec.push(read_pooled_str(cur, pool)?.to_string());
+		}
+		vec
+	} else {
+		Vec::new()
+	};
+
 	Some(Block {
 		name,
 		r#type,
@@ -891,8 +1140,18 @@ impl<'a> Cursor<'a> {
 
 	#[inline]
 	fn read_varint(&mut self) -> Option<u64> {
-		let mut out = 0u64;
-		let mut shift = 0u32;
+		let first = self.read_u8()?;
+		if first < 0x80 {
+			return Some(u64::from(first));
+		}
+		self.read_varint_slow(first)
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn read_varint_slow(&mut self, first: u8) -> Option<u64> {
+		let mut out = u64::from(first & 0x7f);
+		let mut shift = 7u32;
 		loop {
 			let b = self.read_u8()?;
 			if shift == 63 && b > 1 {

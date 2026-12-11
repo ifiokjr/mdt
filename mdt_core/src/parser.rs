@@ -49,7 +49,7 @@ pub enum ParseDiagnostic {
 	},
 	/// An HTML comment that looks like an mdt tag (`{` followed by `@`, `=`,
 	/// `~`, or `/`) but does not parse, so mdt ignores it — for example a
-	/// space between `{` and the sigil, or a name containing `.`.
+	/// space between `{` and the sigil, or a name containing `/`.
 	InvalidTag {
 		/// The comment text, shortened when long.
 		tag: String,
@@ -952,6 +952,68 @@ pub struct Block {
 	/// For providers, these are parameter names (variable names).
 	/// For consumers, these are argument values (string literals).
 	pub arguments: Vec<String>,
+}
+
+impl Block {
+	/// Return the dot-separated namespace prefix of this block's name, if any.
+	///
+	/// For example, `"cli.install"` returns `Some("cli")`, `"org.docs.api"`
+	/// returns `Some("org.docs")`, and `"install"` returns `None`.
+	#[must_use]
+	#[inline]
+	pub fn namespace(&self) -> Option<&str> {
+		split_qualified_name(&self.name).0
+	}
+
+	/// Return the leaf (unqualified) block name after the final `.`, or the
+	/// entire name when un-namespaced.
+	#[must_use]
+	#[inline]
+	pub fn short_name(&self) -> &str {
+		split_qualified_name(&self.name).1
+	}
+}
+
+/// Split a qualified block name into `(namespace, short_name)`.
+///
+/// - `"cli.install"` → `(Some("cli"), "install")`
+/// - `"org.docs.api"` → `(Some("org.docs"), "api")`
+/// - `"install"` → `(None, "install")`
+#[must_use]
+#[inline]
+pub fn split_qualified_name(name: &str) -> (Option<&str>, &str) {
+	match name.rsplit_once('.') {
+		Some((ns, leaf)) => (Some(ns), leaf),
+		None => (None, name),
+	}
+}
+
+/// Return `true` when `block_name` matches a block selector `pattern`.
+///
+/// Supported selector forms:
+/// - Exact name: `"install"`, `"cli.install"`
+/// - Namespace wildcard: `"cli.*"` matches `"cli.install"` and
+///   `"cli.sub.install"`, but not `"cli2.install"` or `"cli"`
+/// - Global wildcard: `"*"` matches every block name
+#[must_use]
+#[inline]
+pub fn block_matches_pattern(block_name: &str, pattern: &str) -> bool {
+	if pattern == "*" {
+		return true;
+	}
+	if let Some(prefix) = pattern.strip_suffix(".*") {
+		return block_name
+			.strip_prefix(prefix)
+			.is_some_and(|rest| rest.starts_with('.'));
+	}
+	block_name == pattern
+}
+
+/// Return `true` when `pattern` is a namespace wildcard (`"ns.*"` or `"*"`).
+#[must_use]
+#[inline]
+pub fn is_block_wildcard(pattern: &str) -> bool {
+	pattern == "*" || pattern.ends_with(".*")
 }
 
 /// <!-- {=mdtTransformerDocs|trim|linePrefix:"/// ":true} -->

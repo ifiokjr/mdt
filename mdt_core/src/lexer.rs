@@ -158,6 +158,29 @@ fn scan_ident(s: &str, pos: usize) -> Option<(&str, usize)> {
 	Some((&s[pos..end], end))
 }
 
+/// Scan a block name (`ident ('.' ident)*`) starting at `pos`.
+///
+/// Each `.`-separated segment must be a valid identifier (`[A-Za-z_][A-Za-z0-9_-]*`).
+/// Trailing dots (`foo.`), empty segments (`foo..bar`), and digit-led segments
+/// (`foo.1bar`) are rejected by returning `None`.
+#[inline]
+pub(crate) fn scan_block_name(s: &str, pos: usize) -> Option<(&str, usize)> {
+	let bytes = s.as_bytes();
+	let (_, mut end) = scan_ident(s, pos)?;
+	while end < bytes.len() && bytes[end] == b'.' {
+		let (_, seg_end) = scan_ident(s, end + 1)?;
+		end = seg_end;
+	}
+	Some((&s[pos..end], end))
+}
+
+/// Return `true` if `name` is a valid block name or namespace prefix
+/// (`ident ('.' ident)*`).
+#[must_use]
+pub fn is_valid_block_name(name: &str) -> bool {
+	matches!(scan_block_name(name, 0), Some((_, end)) if end == name.len())
+}
+
 /// Scan a quoted string literal (`"..."` or `'...'`) starting at `pos`,
 /// matching `r#""([^"\\]|\\.)*""#` and `r"'([^'\\]|\\.)*'"`.
 /// Returns `Some((decoded_value, delimiter, next_pos))`.
@@ -291,7 +314,7 @@ pub(crate) fn parse_tag_comment(
 		i += 1;
 	}
 
-	let Some((name_slice, next_i)) = scan_ident(comment, i) else {
+	let Some((name_slice, next_i)) = scan_block_name(comment, i) else {
 		return TagParseOutcome::InvalidTagLike;
 	};
 	i = next_i;
@@ -584,7 +607,11 @@ fn tokenize_single_comment(comment: &str) -> Option<Vec<Token>> {
 			}
 			i = next_i;
 		} else if is_ident_start(b) {
-			let (ident, next_i) = scan_ident(comment, i)?;
+			let (ident, next_i) = if in_filter {
+				scan_ident(comment, i)?
+			} else {
+				scan_block_name(comment, i)?
+			};
 			tokens.push(Token::Ident(ident.to_string()));
 			i = next_i;
 		} else {

@@ -4,7 +4,7 @@ info:
   program: mdt
   args:
     - "--path"
-    - /var/folders/lm/90xr38kd5y52p5y6jj2ny_dr0000gn/T/.tmpfvuHhD
+    - /tmp/.tmpuJP3MB
     - doctor
   env:
     NO_COLOR: "1"
@@ -19,7 +19,7 @@ mdt doctor
        hint: add a config file to enable explicit data source validation
 [PASS] Template Layout        using default template discovery (`*.t.md`)
 [FAIL] Duplicate Providers    provider `greeting` is declared in `one.t.md:1` and `two.t.md:1`
-       hint: rename one provider to a unique name; provider names must be globally unique
+       hint: rename one provider to a unique name or mount its directory under `[templates.namespaces]` in mdt.toml
 [SKIP] Orphan Consumers       skipped because project scan did not complete
 [SKIP] Unused Providers       skipped because project scan did not complete
 [SKIP] Parser Diagnostics     skipped because project scan did not complete

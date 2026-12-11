@@ -27,13 +27,14 @@ use mdt_core::init::init_project;
 use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ProviderEntry;
+use mdt_core::project::TemplateOrigin;
 use mdt_core::project::ValidationOptions;
 use mdt_core::project::is_markdown_path;
 use mdt_core::project::normalize_line_endings;
 use mdt_core::project::relative_display_path;
 use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
-use mdt_core::render_template;
+use mdt_core::render_provider_for_context;
 use mdt_core::write_updates;
 use serde::Serialize;
 use serde_json::Value;
@@ -329,6 +330,10 @@ struct ProviderSummary {
 	/// The trimmed provider body, only with `include_content`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	content: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	namespace: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	origin: Option<TemplateOrigin>,
 }
 
 pub(crate) fn list(
@@ -353,6 +358,8 @@ pub(crate) fn list(
 				column: provider.block.opening.start.column,
 				consumer_count: consumers_by_name.get(name.as_str()).map_or(0, Vec::len),
 				content: include_content.then(|| provider.content.trim().to_string()),
+				namespace: provider.namespace.clone(),
+				origin: (provider.origin != TemplateOrigin::Local).then_some(provider.origin),
 			}
 		})
 		.collect();
@@ -526,22 +533,31 @@ struct ProviderDetail {
 	parameters: Vec<String>,
 	consumer_count: usize,
 	raw_content: String,
-	/// The body rendered with the project's `[data]`; `null` when rendering
-	/// fails.
+	/// The body rendered with the project's `[data]` (and namespace vars/allowlist);
+	/// `null` when rendering fails.
 	rendered_with_project_data: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	render_error: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	namespace: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	origin: Option<TemplateOrigin>,
 }
 
 impl ProviderDetail {
-	fn new(ctx: &ProjectContext, provider: &ProviderEntry, root: &Path) -> Self {
+	fn new(
+		ctx: &ProjectContext,
+		qualified_name: &str,
+		provider: &ProviderEntry,
+		root: &Path,
+	) -> Self {
 		let (rendered_with_project_data, render_error) =
-			match render_template(&provider.content, &ctx.data) {
+			match render_provider_for_context(ctx, provider) {
 				Ok(rendered) => (Some(rendered), None),
 				Err(error) => (None, Some(render_failure_message(error))),
 			};
 		Self {
-			name: provider.block.name.clone(),
+			name: qualified_name.to_string(),
 			file: relative_display_path(&provider.file, root),
 			line: provider.block.opening.start.line,
 			column: provider.block.opening.start.column,
@@ -552,12 +568,14 @@ impl ProviderDetail {
 				.iter()
 				.filter(|consumer| {
 					consumer.block.r#type == BlockType::Consumer
-						&& consumer.block.name == provider.block.name
+						&& consumer.block.name == qualified_name
 				})
 				.count(),
 			raw_content: provider.content.clone(),
 			rendered_with_project_data,
 			render_error,
+			namespace: provider.namespace.clone(),
+			origin: (provider.origin != TemplateOrigin::Local).then_some(provider.origin),
 		}
 	}
 }
@@ -602,7 +620,7 @@ pub(crate) fn get_block(root: &Path, block_name: &str) -> Result<CallToolResult,
 
 	let statuses = ConsumerStatuses::new(&check_project(&ctx)?);
 	sort_by_location(&mut blocks);
-	let provider = provider.map(|provider| ProviderDetail::new(&ctx, provider, root));
+	let provider = provider.map(|provider| ProviderDetail::new(&ctx, block_name, provider, root));
 	let consumers: Vec<_> = blocks
 		.into_iter()
 		.map(|consumer| {
@@ -671,7 +689,7 @@ pub(crate) fn preview(root: &Path, block_name: &str) -> Result<CallToolResult, T
 		});
 	}
 
-	let provider = ProviderDetail::new(&ctx, provider, root);
+	let provider = ProviderDetail::new(&ctx, block_name, provider, root);
 	let infos: Vec<_> = previews.iter().map(|preview| &preview.info).collect();
 	let (ok, summary) = block_summary(block_name, true, provider.render_error.as_deref(), &infos);
 

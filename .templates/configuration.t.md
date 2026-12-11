@@ -92,7 +92,8 @@ cargo = "Cargo.toml"
 #   patterns            -> gitignore-style patterns. To re-include a file with
 #                          `!`, exclude the directory's contents (`generated/*`),
 #                          not the directory itself (`generated/`), as in git.
-#   blocks              -> block names to ignore everywhere, diagnostics included
+#   blocks              -> block names or namespace wildcards (`cli.*`, `*`) to
+#                          ignore everywhere, diagnostics included
 #   markdown_codeblocks -> ignore tags in fenced code blocks inside source-file
 #                          comments: true (all), "text" (info string contains
 #                          it), or a list of such strings. Default: false.
@@ -108,7 +109,7 @@ patterns = [
   "**/snapshots/",
 ]
 markdown_codeblocks = true
-# blocks = ["draftSection"]
+# blocks = ["draftSection", "internal.*"]
 
 # [include] adds files to the default scan (markdown files and supported source
 # files); it never narrows it. Included files still follow the ignore rules and
@@ -122,6 +123,19 @@ markdown_codeblocks = true
 # project (`../shared/templates`). `*.t.md` files in the project are always read.
 # [templates]
 # paths = ["../shared/templates"]
+
+# [templates.namespaces] mounts local directories/files, Git repositories, or
+# remote HTTP(S) `*.t.md` files under a dot-separated namespace prefix (for
+# example `cli` turns `{@install}` into `cli.install`). Entry forms:
+#   "dir/or/file.t.md" -> local path shorthand
+#   { path = "...", vars = { ... }, data = ["pkg"] } -> local with scoped vars
+#   { git = "...", tag = "v1.0.0", path = ".templates", vars = { ... } } -> Git
+#   { url = "https://.../file.t.md", sha256 = "...", vars = { ... } } -> URL
+# Remote sources are cached under `.mdt/cache/templates/` and pinned in
+# `mdt.lock` (`mdt fetch [--frozen]`, `mdt --offline`, `mdt update --refresh`).
+# [templates.namespaces]
+# cli = ".templates/cli"
+# org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".templates", vars = { org = "acme" } }
 
 # [[formatters]] runs your formatter as part of `mdt update` and `mdt check`, so
 # synced files stay formatted and `mdt check` compares formatted output.
@@ -235,7 +249,8 @@ ignore = ["**/*.t.md"]
 #   patterns            -> gitignore-style patterns. To re-include a file with
 #                          `!`, exclude the directory's contents (`generated/*`),
 #                          not the directory itself (`generated/`), as in git.
-#   blocks              -> block names to ignore everywhere, diagnostics included
+#   blocks              -> block names or namespace wildcards (`cli.*`, `*`) to
+#                          ignore everywhere, diagnostics included
 #   markdown_codeblocks -> ignore tags in fenced code blocks inside source-file
 #                          comments: true (all), "text" (info string contains
 #                          it), or a list of such strings. Default: false.
@@ -243,7 +258,7 @@ ignore = ["**/*.t.md"]
 #                          always ignored.
 # [exclude]
 # patterns = ["vendor/", "generated/*", "!generated/keep.md"]
-# blocks = ["draftSection"]
+# blocks = ["draftSection", "internal.*"]
 # markdown_codeblocks = true
 
 # [include] adds files to the default scan (markdown files and supported source
@@ -258,6 +273,19 @@ ignore = ["**/*.t.md"]
 # project (`../shared/templates`). `*.t.md` files in the project are always read.
 # [templates]
 # paths = ["../shared/templates"]
+
+# [templates.namespaces] mounts local directories/files, Git repositories, or
+# remote HTTP(S) `*.t.md` files under a dot-separated namespace prefix (for
+# example `cli` turns `{@install}` into `cli.install`). Entry forms:
+#   "dir/or/file.t.md" -> local path shorthand
+#   { path = "...", vars = { ... }, data = ["pkg"] } -> local with scoped vars
+#   { git = "...", tag = "v1.0.0", path = ".templates", vars = { ... } } -> Git
+#   { url = "https://.../file.t.md", sha256 = "...", vars = { ... } } -> URL
+# Remote sources are cached under `.mdt/cache/templates/` and pinned in
+# `mdt.lock` (`mdt fetch [--frozen]`, `mdt --offline`, `mdt update --refresh`).
+# [templates.namespaces]
+# cli = ".templates/cli"
+# org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".templates", vars = { org = "acme" } }
 
 # [[formatters]] runs your formatter as part of `mdt update` and `mdt check`, so
 # synced files stay formatted and `mdt check` compares formatted output.
@@ -362,7 +390,8 @@ ignore = ["**/*.t.md"]
 #   patterns            -> gitignore-style patterns. To re-include a file with
 #                          `!`, exclude the directory's contents (`generated/*`),
 #                          not the directory itself (`generated/`), as in git.
-#   blocks              -> block names to ignore everywhere, diagnostics included
+#   blocks              -> block names or namespace wildcards (`cli.*`, `*`) to
+#                          ignore everywhere, diagnostics included
 #   markdown_codeblocks -> ignore tags in fenced code blocks inside source-file
 #                          comments: true (all), "text" (info string contains
 #                          it), or a list of such strings. Default: false.
@@ -370,7 +399,7 @@ ignore = ["**/*.t.md"]
 #                          always ignored.
 # [exclude]
 # patterns = ["vendor/", "generated/*", "!generated/keep.md"]
-# blocks = ["draftSection"]
+# blocks = ["draftSection", "internal.*"]
 # markdown_codeblocks = true
 
 # [include] adds files to the default scan (markdown files and supported source
@@ -385,6 +414,19 @@ ignore = ["**/*.t.md"]
 # project (`../shared/templates`). `*.t.md` files in the project are always read.
 # [templates]
 # paths = ["../shared/templates"]
+
+# [templates.namespaces] mounts local directories/files, Git repositories, or
+# remote HTTP(S) `*.t.md` files under a dot-separated namespace prefix (for
+# example `cli` turns `{@install}` into `cli.install`). Entry forms:
+#   "dir/or/file.t.md" -> local path shorthand
+#   { path = "...", vars = { ... }, data = ["pkg"] } -> local with scoped vars
+#   { git = "...", tag = "v1.0.0", path = ".templates", vars = { ... } } -> Git
+#   { url = "https://.../file.t.md", sha256 = "...", vars = { ... } } -> URL
+# Remote sources are cached under `.mdt/cache/templates/` and pinned in
+# `mdt.lock` (`mdt fetch [--frozen]`, `mdt --offline`, `mdt update --refresh`).
+# [templates.namespaces]
+# cli = ".templates/cli"
+# org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".templates", vars = { org = "acme" } }
 
 # [[formatters]] runs your formatter as part of `mdt update` and `mdt check`, so
 # synced files stay formatted and `mdt check` compares formatted output.

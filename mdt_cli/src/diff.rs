@@ -64,6 +64,68 @@ pub(crate) fn diff_lines<'a>(old: &'a str, new: &'a str) -> Vec<DiffLine<'a>> {
 				value: line,
 			});
 		}
+	} else if old_rest.len() == 1 {
+		let target = old_rest[0];
+		if let Some(pos) = new_rest.iter().position(|&line| line == target) {
+			for &line in &new_rest[..pos] {
+				out.push(DiffLine {
+					tag: ChangeTag::Insert,
+					value: line,
+				});
+			}
+			out.push(DiffLine {
+				tag: ChangeTag::Equal,
+				value: target,
+			});
+			for &line in &new_rest[pos + 1..] {
+				out.push(DiffLine {
+					tag: ChangeTag::Insert,
+					value: line,
+				});
+			}
+		} else {
+			out.push(DiffLine {
+				tag: ChangeTag::Delete,
+				value: target,
+			});
+			for &line in new_rest {
+				out.push(DiffLine {
+					tag: ChangeTag::Insert,
+					value: line,
+				});
+			}
+		}
+	} else if new_rest.len() == 1 {
+		let target = new_rest[0];
+		if let Some(pos) = old_rest.iter().position(|&line| line == target) {
+			for &line in &old_rest[..pos] {
+				out.push(DiffLine {
+					tag: ChangeTag::Delete,
+					value: line,
+				});
+			}
+			out.push(DiffLine {
+				tag: ChangeTag::Equal,
+				value: target,
+			});
+			for &line in &old_rest[pos + 1..] {
+				out.push(DiffLine {
+					tag: ChangeTag::Delete,
+					value: line,
+				});
+			}
+		} else {
+			for &line in old_rest {
+				out.push(DiffLine {
+					tag: ChangeTag::Delete,
+					value: line,
+				});
+			}
+			out.push(DiffLine {
+				tag: ChangeTag::Insert,
+				value: target,
+			});
+		}
 	} else {
 		myers_diff(old_rest, new_rest, &mut out);
 	}
@@ -82,11 +144,11 @@ fn myers_diff<'a>(old: &[&'a str], new: &[&'a str], out: &mut Vec<DiffLine<'a>>)
 	let v_len = 2 * max_dist + 1;
 
 	let mut furthest = vec![0isize; v_len];
-	let mut trace: Vec<Vec<isize>> = Vec::new();
+	let mut trace_flat: Vec<isize> = Vec::with_capacity(v_len * (max_dist.min(16) + 1));
 	let mut found_dist: Option<usize> = None;
 
 	'search: for dist in 0..=max_dist {
-		trace.push(furthest.clone());
+		trace_flat.extend_from_slice(&furthest);
 		let dist_i = dist as isize;
 		let mut diag = -dist_i;
 		while diag <= dist_i {
@@ -137,10 +199,10 @@ fn myers_diff<'a>(old: &[&'a str], new: &[&'a str], out: &mut Vec<DiffLine<'a>>)
 	// Backtrack from (old_len, new_len) to (0, 0).
 	let mut old_pos = old_len as isize;
 	let mut new_pos = new_len as isize;
-	let mut rev_ops: Vec<DiffLine<'a>> = Vec::with_capacity(old_len + new_len);
+	let start_out_len = out.len();
 
 	for dist in (1..=final_dist).rev() {
-		let prev_v = &trace[dist];
+		let prev_v = &trace_flat[dist * v_len..(dist + 1) * v_len];
 		let diag = old_pos - new_pos;
 		let dist_i = dist as isize;
 		let idx = (diag + offset) as usize;
@@ -157,7 +219,7 @@ fn myers_diff<'a>(old: &[&'a str], new: &[&'a str], out: &mut Vec<DiffLine<'a>>)
 		while old_pos > prev_old && new_pos > prev_new {
 			old_pos -= 1;
 			new_pos -= 1;
-			rev_ops.push(DiffLine {
+			out.push(DiffLine {
 				tag: ChangeTag::Equal,
 				value: old[old_pos as usize],
 			});
@@ -165,13 +227,13 @@ fn myers_diff<'a>(old: &[&'a str], new: &[&'a str], out: &mut Vec<DiffLine<'a>>)
 
 		if old_pos == prev_old {
 			new_pos -= 1;
-			rev_ops.push(DiffLine {
+			out.push(DiffLine {
 				tag: ChangeTag::Insert,
 				value: new[new_pos as usize],
 			});
 		} else {
 			old_pos -= 1;
-			rev_ops.push(DiffLine {
+			out.push(DiffLine {
 				tag: ChangeTag::Delete,
 				value: old[old_pos as usize],
 			});
@@ -181,15 +243,15 @@ fn myers_diff<'a>(old: &[&'a str], new: &[&'a str], out: &mut Vec<DiffLine<'a>>)
 	while old_pos > 0 && new_pos > 0 {
 		old_pos -= 1;
 		new_pos -= 1;
-		rev_ops.push(DiffLine {
+		out.push(DiffLine {
 			tag: ChangeTag::Equal,
 			value: old[old_pos as usize],
 		});
 	}
 
-	rev_ops.reverse();
-	normalize_delete_before_insert(&mut rev_ops);
-	out.extend(rev_ops);
+	let added = &mut out[start_out_len..];
+	added.reverse();
+	normalize_delete_before_insert(added);
 }
 
 /// Within each contiguous run of edits (no `Equal` lines), keep `Delete` lines
@@ -202,22 +264,29 @@ fn normalize_delete_before_insert(ops: &mut [DiffLine<'_>]) {
 			continue;
 		}
 		let start = i;
+		let mut seen_insert = false;
+		let mut needs_partition = false;
 		while i < ops.len() && ops[i].tag != ChangeTag::Equal {
+			if ops[i].tag == ChangeTag::Insert {
+				seen_insert = true;
+			} else if seen_insert {
+				needs_partition = true;
+			}
 			i += 1;
 		}
+		if !needs_partition {
+			continue;
+		}
 		let run = &mut ops[start..i];
-		// Stable partition: Deletes first, then Inserts, preserving relative order.
-		let mut deletes = Vec::new();
-		let mut inserts = Vec::new();
-		for &op in run.iter() {
-			if op.tag == ChangeTag::Delete {
-				deletes.push(op);
-			} else {
-				inserts.push(op);
+		// Stable in-place partition: Deletes first, then Inserts, preserving relative order.
+		let mut write = 0;
+		for read in 0..run.len() {
+			if run[read].tag == ChangeTag::Delete {
+				if read != write {
+					run[write..=read].rotate_right(1);
+				}
+				write += 1;
 			}
 		}
-		let del_len = deletes.len();
-		run[..del_len].copy_from_slice(&deletes);
-		run[del_len..].copy_from_slice(&inserts);
 	}
 }
