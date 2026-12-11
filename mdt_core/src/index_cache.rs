@@ -680,7 +680,17 @@ fn read_pooled_str<'a>(cur: &mut Cursor<'_>, pool: &[&'a str]) -> Option<&'a str
 }
 
 #[inline]
-fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
+fn write_varint(buf: &mut Vec<u8>, v: u64) {
+	if v < 0x80 {
+		buf.push(v as u8);
+	} else {
+		write_varint_slow(buf, v);
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn write_varint_slow(buf: &mut Vec<u8>, mut v: u64) {
 	while v >= 0x80 {
 		buf.push((v as u8) | 0x80);
 		v >>= 7;
@@ -1130,8 +1140,18 @@ impl<'a> Cursor<'a> {
 
 	#[inline]
 	fn read_varint(&mut self) -> Option<u64> {
-		let mut out = 0u64;
-		let mut shift = 0u32;
+		let first = self.read_u8()?;
+		if first < 0x80 {
+			return Some(u64::from(first));
+		}
+		self.read_varint_slow(first)
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn read_varint_slow(&mut self, first: u8) -> Option<u64> {
+		let mut out = u64::from(first & 0x7f);
+		let mut shift = 7u32;
 		loop {
 			let b = self.read_u8()?;
 			if shift == 63 && b > 1 {

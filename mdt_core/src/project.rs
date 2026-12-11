@@ -2074,9 +2074,9 @@ pub(crate) fn cached_parallelism() -> usize {
 /// applied; sub-projects with their own mdt config skipped; cycle-safe via
 /// `(dev, ino)`).
 ///
-/// Small and medium trees stay completely single-threaded (avoiding OS thread
-/// spawn and condvar synchronization overhead). Only when traversal still has
-/// multiple pending subtrees after the inline budget do remaining directories
+/// Small trees stay completely single-threaded (avoiding OS thread spawn and
+/// condvar synchronization overhead). Once traversal discovers enough
+/// concurrent subdirectories on a multi-core machine, remaining directories
 /// fan out across cores with the calling thread participating as worker 0.
 fn walk_tree(
 	root_dir: PathBuf,
@@ -2085,8 +2085,8 @@ fn walk_tree(
 	config: &WalkConfig<'_>,
 	files: &mut Vec<(PathBuf, Metadata)>,
 ) -> MdtResult<WalkOutcome> {
-	const INLINE_DIR_BUDGET: usize = 32;
-	const PARALLEL_MIN_PENDING: usize = 4;
+	const INLINE_DIR_LIMIT: usize = 4;
+	const PARALLEL_MIN_PENDING: usize = 3;
 
 	let shared = SharedWalkState {
 		visited_dirs: Mutex::new(HashSet::new()),
@@ -2109,21 +2109,24 @@ fn walk_tree(
 		&mut pending,
 	)?;
 
-	// Walk small/medium trees entirely inline without touching thread-spawning
-	// or cgroup queries.
+	// Walk tiny 1-2 subdirectory trees inline without touching thread-spawning
+	// or condvar state, while fanning out immediately once a broader subtree
+	// appears (such as `modules/group-*` or workspace crates).
 	let mut walked_inline = 1usize;
-	while walked_inline < INLINE_DIR_BUDGET {
-		let Some(task) = pending.pop() else {
-			break;
-		};
-		walk_single_dir(task, config, &shared, files, &mut pending)?;
-		walked_inline += 1;
+	while !pending.is_empty()
+		&& pending.len() < PARALLEL_MIN_PENDING
+		&& walked_inline < INLINE_DIR_LIMIT
+	{
+		if let Some(task) = pending.pop() {
+			walk_single_dir(task, config, &shared, files, &mut pending)?;
+			walked_inline += 1;
+		}
 	}
 
 	let worker_count = if pending.len() < PARALLEL_MIN_PENDING {
 		1
 	} else {
-		cached_parallelism().min(pending.len())
+		cached_parallelism()
 	};
 
 	if worker_count <= 1 {

@@ -121,13 +121,6 @@ macro_rules! styled {
 			format!("{}", $text)
 		}
 	};
-	(stderr, $text:expr,green) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[32m{}\x1b[39m", $text)
-		} else {
-			format!("{}", $text)
-		}
-	};
 	(stderr, $text:expr,yellow) => {
 		if color_enabled(ColorStream::Stderr) {
 			format!("\x1b[33m{}\x1b[39m", $text)
@@ -1151,41 +1144,59 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 		}
 	}
 
-	let sorted_stale = sorted_stale_entries(result, root);
+	let use_color = color_enabled(ColorStream::Stderr);
+	let sorted_stale = sorted_stale_entries_with_rel(result, root);
 
 	if !sorted_stale.is_empty() {
 		let _ = writeln!(err);
 		let _ = writeln!(err, "{}", styled!(stderr, "Stale consumers:", yellow_bold));
 
-		for entry in sorted_stale {
-			let rel = relative_display_path(&entry.file, root);
-			let _ = writeln!(
-				err,
-				"  block {} at {}:{}:{}",
-				styled!(stderr, format!("`{}`", entry.block_name), yellow),
-				styled!(stderr, rel, cyan),
-				entry.line,
-				entry.column
-			);
+		for (rel, entry) in sorted_stale {
+			if use_color {
+				let _ = writeln!(
+					err,
+					"  block \x1b[33m`{}`\x1b[39m at \x1b[36m{rel}\x1b[39m:{}:{}",
+					entry.block_name, entry.line, entry.column
+				);
+			} else {
+				let _ = writeln!(
+					err,
+					"  block `{}` at {rel}:{}:{}",
+					entry.block_name, entry.line, entry.column
+				);
+			}
 
 			if show_diff {
-				write_diff(&mut err, &entry.current_content, &entry.expected_content);
+				write_diff(
+					&mut err,
+					&entry.current_content,
+					&entry.expected_content,
+					use_color,
+				);
 			}
 		}
 	}
 
-	let sorted_stale_files = sorted_stale_files(result, root);
+	let sorted_stale_files = sorted_stale_files_with_rel(result, root);
 
 	if !sorted_stale_files.is_empty() {
 		let _ = writeln!(err);
 		let _ = writeln!(err, "{}", styled!(stderr, "Stale files:", yellow_bold));
 
-		for entry in sorted_stale_files {
-			let rel = relative_display_path(&entry.file, root);
-			let _ = writeln!(err, "  file {}", styled!(stderr, rel, cyan));
+		for (rel, entry) in sorted_stale_files {
+			if use_color {
+				let _ = writeln!(err, "  file \x1b[36m{rel}\x1b[39m");
+			} else {
+				let _ = writeln!(err, "  file {rel}");
+			}
 
 			if show_diff {
-				write_diff(&mut err, &entry.current_content, &entry.expected_content);
+				write_diff(
+					&mut err,
+					&entry.current_content,
+					&entry.expected_content,
+					use_color,
+				);
 			}
 		}
 	}
@@ -1242,14 +1253,18 @@ fn check_summary(result: &mdt_core::CheckResult) -> String {
 	format!("{}. {fix_text}.", problems.join(" and "))
 }
 
-fn sorted_stale_entries<'a>(
+fn sorted_stale_entries_with_rel<'a>(
 	result: &'a mdt_core::CheckResult,
 	root: &Path,
-) -> Vec<&'a mdt_core::StaleEntry> {
-	let mut stale_entries: Vec<_> = result.stale.iter().collect();
-	stale_entries.sort_by(|a, b| {
-		relative_display_path(&a.file, root)
-			.cmp(&relative_display_path(&b.file, root))
+) -> Vec<(String, &'a mdt_core::StaleEntry)> {
+	let mut stale_entries: Vec<_> = result
+		.stale
+		.iter()
+		.map(|entry| (relative_display_path(&entry.file, root), entry))
+		.collect();
+	stale_entries.sort_unstable_by(|(rel_a, a), (rel_b, b)| {
+		rel_a
+			.cmp(rel_b)
 			.then_with(|| a.line.cmp(&b.line))
 			.then_with(|| a.column.cmp(&b.column))
 			.then_with(|| a.block_name.cmp(&b.block_name))
@@ -1257,15 +1272,37 @@ fn sorted_stale_entries<'a>(
 	stale_entries
 }
 
+fn sorted_stale_entries<'a>(
+	result: &'a mdt_core::CheckResult,
+	root: &Path,
+) -> Vec<&'a mdt_core::StaleEntry> {
+	sorted_stale_entries_with_rel(result, root)
+		.into_iter()
+		.map(|(_, entry)| entry)
+		.collect()
+}
+
+fn sorted_stale_files_with_rel<'a>(
+	result: &'a mdt_core::CheckResult,
+	root: &Path,
+) -> Vec<(String, &'a mdt_core::StaleFileEntry)> {
+	let mut stale_files: Vec<_> = result
+		.stale_files
+		.iter()
+		.map(|entry| (relative_display_path(&entry.file, root), entry))
+		.collect();
+	stale_files.sort_unstable_by(|(rel_a, _), (rel_b, _)| rel_a.cmp(rel_b));
+	stale_files
+}
+
 fn sorted_stale_files<'a>(
 	result: &'a mdt_core::CheckResult,
 	root: &Path,
 ) -> Vec<&'a mdt_core::StaleFileEntry> {
-	let mut stale_files: Vec<_> = result.stale_files.iter().collect();
-	stale_files.sort_by(|a, b| {
-		relative_display_path(&a.file, root).cmp(&relative_display_path(&b.file, root))
-	});
-	stale_files
+	sorted_stale_files_with_rel(result, root)
+		.into_iter()
+		.map(|(_, entry)| entry)
+		.collect()
 }
 
 /// How a single `mdt update` run ended.
@@ -1941,8 +1978,19 @@ fn run_list(
 
 		writeln!(out, "{}", styled!(stdout, "Consumers:", bold))?;
 
+		let mut last_file: Option<(&Path, String)> = None;
+
 		for consumer in &filtered_consumers {
-			let rel = relative_display_path(&consumer.file, root);
+			let rel = match &last_file {
+				Some((prev_path, prev_rel)) if *prev_path == consumer.file.as_path() => {
+					prev_rel.as_str()
+				}
+				_ => {
+					let computed = relative_display_path(&consumer.file, root);
+					last_file = Some((consumer.file.as_path(), computed));
+					last_file.as_ref().map_or("", |(_, path)| path.as_str())
+				}
+			};
 
 			let (sigil, status) = match consumer.block.r#type {
 				BlockType::Consumer => {
@@ -1954,23 +2002,21 @@ fn run_list(
 				BlockType::Provider => ("@", "provider"),
 				_ => ("?", "unknown"),
 			};
-			let transformers = if consumer.block.transformers.is_empty() {
-				String::new()
-			} else {
-				let described: Vec<String> = consumer
-					.block
-					.transformers
-					.iter()
-					.map(describe_transformer)
-					.collect();
-				format!(" |{}", described.join("|"))
-			};
 
-			writeln!(
+			write!(
 				out,
-				"  {sigil}{} {rel}:{}{transformers} [{status}]",
+				"  {sigil}{} {rel}:{}",
 				consumer.block.name, consumer.block.opening.start.line
 			)?;
+			for (idx, transformer) in consumer.block.transformers.iter().enumerate() {
+				if idx == 0 {
+					out.write_all(b" |")?;
+				} else {
+					out.write_all(b"|")?;
+				}
+				write_transformer(&mut out, transformer)?;
+			}
+			writeln!(out, " [{status}]")?;
 		}
 	}
 
@@ -1987,6 +2033,23 @@ fn run_list(
 		return Err(validation_failed());
 	}
 
+	Ok(())
+}
+
+/// Write a transformer as written in a tag, e.g. `linePrefix:"/// ":true`.
+fn write_transformer(
+	out: &mut impl std::io::Write,
+	transformer: &mdt_core::Transformer,
+) -> std::io::Result<()> {
+	write!(out, "{}", transformer.r#type)?;
+	for argument in &transformer.args {
+		match argument {
+			mdt_core::Argument::String(value) => write!(out, ":{value:?}")?,
+			mdt_core::Argument::Number(value) => write!(out, ":{value}")?,
+			mdt_core::Argument::Boolean(value) => write!(out, ":{value}")?,
+			_ => write!(out, ":?")?,
+		}
+	}
 	Ok(())
 }
 
@@ -2572,24 +2635,24 @@ fn print_template_warnings(warnings: &[TemplateWarning], root: &Path) {
 }
 
 /// Write a unified diff between two strings, colorized, into `out`.
-fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str) {
+fn write_diff(out: &mut impl std::io::Write, current: &str, expected: &str, use_color: bool) {
 	for change in diff::diff_lines(current, expected) {
 		let line = change.value;
 		let suffix = if line.ends_with('\n') { "" } else { "\n" };
 		match change.tag {
 			diff::ChangeTag::Delete => {
-				let _ = write!(
-					out,
-					"  {}{suffix}",
-					styled!(stderr, format!("-{line}"), red)
-				);
+				if use_color {
+					let _ = write!(out, "  \x1b[31m-{line}\x1b[39m{suffix}");
+				} else {
+					let _ = write!(out, "  -{line}{suffix}");
+				}
 			}
 			diff::ChangeTag::Insert => {
-				let _ = write!(
-					out,
-					"  {}{suffix}",
-					styled!(stderr, format!("+{line}"), green)
-				);
+				if use_color {
+					let _ = write!(out, "  \x1b[32m+{line}\x1b[39m{suffix}");
+				} else {
+					let _ = write!(out, "  +{line}{suffix}");
+				}
 			}
 			diff::ChangeTag::Equal => {
 				let _ = write!(out, "   {line}{suffix}");
