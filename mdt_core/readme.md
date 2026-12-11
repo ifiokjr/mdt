@@ -84,7 +84,7 @@ write_updates(&updates).unwrap();
 
 ```toml
 [dependencies]
-mdt_core = "0.9.9"
+mdt_core = "0.9.10"
 ```
 
 <!-- {/mdtCoreInstall} -->
