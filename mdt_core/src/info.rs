@@ -21,14 +21,28 @@ use crate::project::find_missing_providers;
 use crate::project::inspect_project_cache;
 use crate::project::relative_display_path;
 use crate::project::scan_project_with_options;
+use crate::remote::RemoteFetchOptions;
+use crate::remote::inspect_remote_namespace;
 
 /// The config facts `mdt info` summarizes: where it was found, its data
-/// namespaces, and its configured template directories.
+/// namespaces, its configured template directories, and its template namespaces.
 #[derive(Debug, Default)]
 pub struct ConfigSummary {
 	pub path: Option<PathBuf>,
 	pub data_sources: Vec<DataSourceSummary>,
 	pub template_dirs: Vec<PathBuf>,
+	pub template_namespaces: Vec<TemplateNamespaceSummary>,
+}
+
+/// One `[templates.namespaces]` entry as `mdt info` describes it.
+#[derive(Debug, Clone)]
+pub struct TemplateNamespaceSummary {
+	pub namespace: String,
+	pub kind: String,
+	pub location: String,
+	pub cached: Option<bool>,
+	pub resolved_rev: Option<String>,
+	pub sha256: Option<String>,
 }
 
 /// One `[data]` namespace as `mdt info` describes it.
@@ -91,7 +105,11 @@ pub fn data_source_summary_fields(source: &crate::DataSource) -> (String, String
 	}
 }
 
-fn summarize_config(config_path: Option<PathBuf>, config: Option<&MdtConfig>) -> ConfigSummary {
+fn summarize_config(
+	root: &Path,
+	config_path: Option<PathBuf>,
+	config: Option<&MdtConfig>,
+) -> ConfigSummary {
 	let Some(config) = config else {
 		return ConfigSummary::default();
 	};
@@ -121,10 +139,33 @@ fn summarize_config(config_path: Option<PathBuf>, config: Option<&MdtConfig>) ->
 	template_dirs.sort();
 	template_dirs.dedup();
 
+	let template_namespaces: Vec<_> = config
+		.templates
+		.namespaces
+		.iter()
+		.map(|(namespace, source)| {
+			let (cached, resolved_rev, sha256) = if source.is_remote() {
+				let status = inspect_remote_namespace(root, namespace, source);
+				(Some(status.cached), status.resolved_rev, status.sha256)
+			} else {
+				(None, None, None)
+			};
+			TemplateNamespaceSummary {
+				namespace: namespace.clone(),
+				kind: source.kind_label().to_string(),
+				location: source.display_location(),
+				cached,
+				resolved_rev,
+				sha256,
+			}
+		})
+		.collect();
+
 	ConfigSummary {
 		path: config_path,
 		data_sources,
 		template_dirs,
+		template_namespaces,
 	}
 }
 
@@ -135,7 +176,7 @@ pub fn load_config_summary(root: &Path) -> Result<ConfigSummary, MdtError> {
 		Some((path, config)) => (Some(path), Some(config)),
 		None => (None, None),
 	};
-	Ok(summarize_config(config_path, config.as_ref()))
+	Ok(summarize_config(root, config_path, config.as_ref()))
 }
 
 /// `path` with forward slashes and a trailing slash, for display.
@@ -198,11 +239,26 @@ pub struct InfoDataSection {
 }
 
 #[derive(serde::Serialize)]
+pub struct InfoTemplateNamespaceSection {
+	pub namespace: String,
+	pub kind: String,
+	pub location: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub cached: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub resolved_rev: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sha256: Option<String>,
+}
+
+#[derive(serde::Serialize)]
 pub struct InfoTemplatesSection {
 	pub file_count: usize,
 	pub configured_dirs: Vec<String>,
 	pub canonical_hints: Vec<String>,
 	pub discovered_files: Vec<String>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub namespaces: Vec<InfoTemplateNamespaceSection>,
 }
 
 #[derive(serde::Serialize)]
@@ -271,14 +327,26 @@ pub struct InfoReport {
 /// diagnostics as errors or warnings. Rendering the report is up to the
 /// caller.
 pub fn info_report(root: &Path, options: &ValidationOptions) -> Result<InfoReport, MdtError> {
+	info_report_with_remote_options(root, options, RemoteFetchOptions::default())
+}
+
+/// Build the `mdt info` report for `root` with explicit remote fetch options.
+pub fn info_report_with_remote_options(
+	root: &Path,
+	options: &ValidationOptions,
+	remote_options: RemoteFetchOptions,
+) -> Result<InfoReport, MdtError> {
 	let loaded = MdtConfig::load_with_path(root)?;
 	let (config_path, loaded_config) = match loaded {
 		Some((path, config)) => (Some(path), Some(config)),
 		None => (None, None),
 	};
-	let config = summarize_config(config_path, loaded_config.as_ref());
-	let scan_options = ScanOptions::from_config(loaded_config.as_ref());
+	let mut scan_options = ScanOptions::from_config(loaded_config.as_ref());
+	scan_options.remote_options = remote_options;
 	let project = scan_project_with_options(root, &scan_options)?;
+	// Summarize config after scan so remote cache state reflects any fetch that
+	// just ran.
+	let config = summarize_config(root, config_path, loaded_config.as_ref());
 
 	let provider_count = project.providers.len();
 	let consumer_count = project.consumers.len();
@@ -351,6 +419,21 @@ pub fn info_report(root: &Path, options: &ValidationOptions) -> Result<InfoRepor
 		})
 		.collect();
 
+	let template_namespaces: Vec<InfoTemplateNamespaceSection> = config
+		.template_namespaces
+		.iter()
+		.map(|ns| {
+			InfoTemplateNamespaceSection {
+				namespace: ns.namespace.clone(),
+				kind: ns.kind.clone(),
+				location: ns.location.clone(),
+				cached: ns.cached,
+				resolved_rev: ns.resolved_rev.clone(),
+				sha256: ns.sha256.clone(),
+			}
+		})
+		.collect();
+
 	Ok(InfoReport {
 		project: InfoProjectSection {
 			root: display_path(root),
@@ -371,6 +454,7 @@ pub fn info_report(root: &Path, options: &ValidationOptions) -> Result<InfoRepor
 			configured_dirs: configured_template_dirs,
 			canonical_hints: template_hints,
 			discovered_files: template_files,
+			namespaces: template_namespaces,
 		},
 		diagnostics: InfoDiagnosticsSection {
 			total: diagnostics_total,

@@ -121,11 +121,11 @@ Closes provider, consumer, and inline blocks. Sigil `/`. The name must match the
 
 ## Block names
 
-Names match `[A-Za-z_][A-Za-z0-9_-]*`: a letter or underscore, then letters, digits, underscores, or hyphens. Names are case-sensitive, so `apiDocs` and `ApiDocs` are different blocks.
+Names are one or more `[A-Za-z_][A-Za-z0-9_-]*` segments separated by `.` (`ident ('.' ident)*`). Names are case-sensitive, so `apiDocs` and `ApiDocs` are different blocks. Dotted names are used to reference providers mounted under [`[templates.namespaces]`](configuration.md#templates) (or to group blocks manually).
 
-Valid: `install`, `apiDocs`, `install-command`, `my_block`, `block123`, `_private`.
+Valid: `install`, `apiDocs`, `install-command`, `my_block`, `block123`, `_private`, `cli.install`, `org.badges.crate`.
 
-Invalid: `my.block`, `docs/intro`, `1starts`, names with spaces.
+Invalid: `docs/intro`, `1starts`, `.leading`, `trailing.`, `a..b`, `cli.1bad`, names with spaces.
 
 ## Tag syntax
 

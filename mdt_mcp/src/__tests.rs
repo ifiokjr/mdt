@@ -4079,3 +4079,99 @@ fn match_name_normalizes_case_and_separators() {
 		"a separator-only query matches nothing"
 	);
 }
+
+#[test]
+fn mcp_template_namespaces_list_get_preview_update_and_find_reuse() {
+	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	std::fs::create_dir_all(tmp.path().join(".templates/cli"))
+		.unwrap_or_else(|e| panic!("mkdir: {e}"));
+	std::fs::create_dir_all(tmp.path().join(".templates/lsp"))
+		.unwrap_or_else(|e| panic!("mkdir: {e}"));
+	std::fs::write(
+		tmp.path().join("mdt.toml"),
+		"[templates.namespaces]\ncli = { path = \".templates/cli\", vars = { bin = \"mdt\" } \
+		 }\nlsp = \".templates/lsp\"\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+	std::fs::write(
+		tmp.path().join(".templates/cli/docs.t.md"),
+		"<!-- {@install} -->\nRun `cargo install {{ bin }}`.\n<!-- {/install} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+	std::fs::write(
+		tmp.path().join(".templates/lsp/docs.t.md"),
+		"<!-- {@install} -->\nConfigure mdt-lsp.\n<!-- {/install} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+	std::fs::write(
+		tmp.path().join("README.md"),
+		"<!-- {=cli.install} -->\nold cli\n<!-- {/cli.install} -->\n<!-- {=lsp.install} -->\nold \
+		 lsp\n<!-- {/lsp.install} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+
+	let server = MdtMcpServer::with_base_root(tmp.path());
+
+	// 1. `mdt_list` exposes qualified names and additive `namespace` field
+	let list_json = extract_json(&server.list(Parameters(ListParam::default())));
+	let providers = list_json["providers"]
+		.as_array()
+		.unwrap_or_else(|| panic!("providers"));
+	assert_eq!(providers.len(), 2);
+	assert_eq!(providers[0]["name"], "cli.install");
+	assert_eq!(providers[0]["namespace"], "cli");
+	assert_eq!(providers[0]["consumer_count"], 1);
+
+	// 2. `mdt_get_block` returns qualified name and renders namespace `vars`
+	let get_json = extract_json(&server.get_block(Parameters(BlockParam {
+		path: None,
+		block_name: "cli.install".to_string(),
+	})));
+	assert_eq!(get_json["provider"]["name"], "cli.install");
+	assert_eq!(get_json["provider"]["namespace"], "cli");
+	assert_eq!(get_json["provider"]["consumer_count"], 1);
+	assert!(
+		get_json["provider"]["rendered_with_project_data"]
+			.as_str()
+			.is_some_and(|s| s.contains("cargo install mdt")),
+		"get_json: {get_json}"
+	);
+
+	// 3. `mdt_preview` renders consumer with namespace `vars`
+	let preview_json = extract_json(&server.preview(Parameters(BlockParam {
+		path: None,
+		block_name: "cli.install".to_string(),
+	})));
+	assert_eq!(preview_json["provider"]["name"], "cli.install");
+	assert!(
+		preview_json["consumers"][0]["rendered_content"]
+			.as_str()
+			.is_some_and(|s| s.contains("cargo install mdt")),
+		"preview_json: {preview_json}"
+	);
+
+	// 4. `mdt_find_reuse` matches leaf name `install` to `cli.install` and `lsp.install`
+	let reuse_json = extract_json(&server.find_reuse(Parameters(ReuseParam {
+		block_name: Some("install".to_string()),
+		..ReuseParam::default()
+	})));
+	let names: Vec<_> = reuse_json["candidates"]
+		.as_array()
+		.unwrap_or_else(|| panic!("candidates"))
+		.iter()
+		.filter_map(|c| c["name"].as_str())
+		.collect();
+	assert_eq!(names, vec!["cli.install", "lsp.install"]);
+
+	// 5. `mdt_update` supports wildcard `block_names: ["cli.*"]`
+	let update_json = extract_json(&server.update(Parameters(UpdateParam {
+		block_names: Some(vec!["cli.*".to_string()]),
+		..UpdateParam::default()
+	})));
+	assert_eq!(update_json["ok"], true);
+	assert_eq!(update_json["updated_count"], 1);
+	let readme = std::fs::read_to_string(tmp.path().join("README.md"))
+		.unwrap_or_else(|e| panic!("read: {e}"));
+	assert!(readme.contains("cargo install mdt"));
+	assert!(readme.contains("old lsp"));
+}

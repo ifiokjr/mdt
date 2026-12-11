@@ -70,7 +70,10 @@ pub enum MdtError {
 	#[error("duplicate provider `{name}`: defined in `{first_file}` and `{second_file}`")]
 	#[diagnostic(
 		code(mdt::duplicate_provider),
-		help("each provider block name must be unique across the project")
+		help(
+			"each provider block name must be unique across the project; rename one provider or \
+			 mount its template directory under `[templates.namespaces]` in mdt.toml"
+		)
 	)]
 	DuplicateProvider {
 		name: String,
@@ -111,6 +114,34 @@ pub enum MdtError {
 		help("paths are relative to the project root; fix the path or remove the entry")
 	)]
 	TemplatesPath { path: String },
+
+	#[error("`[templates.namespaces]` entry `{namespace}` path `{path}` is invalid: {reason}")]
+	#[diagnostic(
+		code(mdt::template_namespace_path),
+		help(
+			"point `[templates.namespaces]` at an existing directory or `*.t.md` file relative to \
+			 the project root"
+		)
+	)]
+	TemplateNamespacePath {
+		namespace: String,
+		path: String,
+		reason: String,
+	},
+
+	#[error("failed to load remote template namespace `{namespace}` from `{location}`: {reason}")]
+	#[diagnostic(
+		code(mdt::remote_template),
+		help(
+			"check the URL, Git ref, checksum, network access, or run `mdt fetch` to populate the \
+			 template cache"
+		)
+	)]
+	RemoteTemplate {
+		namespace: String,
+		location: String,
+		reason: String,
+	},
 
 	#[error("failed to read `{path}`: {reason}")]
 	#[diagnostic(

@@ -15,9 +15,10 @@ These options work with every command.
 | `-p`, `--path <DIR>`            | Project root. Must exist, except for `mdt init`, which creates it. See [Project root](#project-root).           |
 | `-v`, `--verbose`               | Print more detail, including provider lists and warnings silenced by `--ignore-*` flags.                        |
 | `--no-color`                    | Disable colored output. Overrides every color environment variable.                                             |
+| `--offline`                     | Use cached remote `[templates.namespaces]` sources only; never contact the network.                             |
 | `--ignore-unclosed-blocks`      | Do not fail on unclosed blocks or unmatched closing tags (`mdt::unclosed_block`, `mdt::unmatched_closing_tag`). |
 | `--ignore-unused-blocks`        | Silence the warning for providers with no consumers (`mdt::unused_provider`).                                   |
-| `--ignore-invalid-names`        | Skip comments that look like tags but do not parse, such as `{ @name }` or `{=my.block}` (`mdt::invalid_tag`).  |
+| `--ignore-invalid-names`        | Skip comments that look like tags but do not parse, such as `{ @name }` or `{=a..b}` (`mdt::invalid_tag`).      |
 | `--ignore-invalid-transformers` | Do not fail on unknown transformers or wrong argument counts.                                                   |
 | `-h`, `--help`                  | Print help.                                                                                                     |
 | `-V`, `--version`               | Print the version.                                                                                              |
@@ -212,17 +213,19 @@ Write the latest provider content into every consumer.
 mdt update
 mdt update --dry-run
 mdt update --watch
+mdt update --refresh
 mdt update --block <NAME> [--block <NAME>...]
 mdt update --file <PATH> [--file <PATH>...]
 ```
 
-| Option           | Description                                                                                          |
-| ---------------- | ---------------------------------------------------------------------------------------------------- |
-| `--dry-run`      | Print how many blocks and which files would change, without writing. Cannot be used with `--watch`.  |
-| `--watch`        | Update again whenever files change.                                                                  |
-| `--block <NAME>` | Only update consumers of the named block. Repeatable. Unknown names exit 2 with the closest matches. |
-| `--file <PATH>`  | Only update consumers in the given file. Repeatable. Paths resolve against the current directory.    |
-| `--format`       | Output format: `text` (default) or `json`.                                                           |
+| Option           | Description                                                                                                                 |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `--dry-run`      | Print how many blocks and which files would change, without writing. Cannot be used with `--watch`.                         |
+| `--watch`        | Update again whenever files change.                                                                                         |
+| `--refresh`      | Re-fetch remote `[templates.namespaces]` sources (Git branches/tags and HTTP(S) URLs) before updating.                      |
+| `--block <NAME>` | Only update consumers of the named block or wildcard (`cli.*`, `*`). Repeatable. Unknown names exit 2 with closest matches. |
+| `--file <PATH>`  | Only update consumers in the given file. Repeatable. Paths resolve against the current directory.                           |
+| `--format`       | Output format: `text` (default) or `json`.                                                                                  |
 
 Output:
 
@@ -256,7 +259,7 @@ error: block `a` at r.md:1:1 was not updated: unknown filter: filter truncate is
 
 #### Scoped updates
 
-`--block` and `--file` sync a subset instead of the whole project — useful for agents and focused edits. The scan stays whole-project (so providers, orphans, and validation still see everything); only the write is scoped. Validation gates project-wide exactly like a full update: any validation error refuses the scoped write. Render failures in out-of-scope consumers never block a scoped run, in-scope failures are still reported and counted, and `[[formatters]]` only run for files the scope touches. `--block` and `--file` combine as an intersection, and `--watch` re-runs the same scope. Counts and file lists cover only the scoped work:
+`--block` and `--file` sync a subset instead of the whole project — useful for agents and focused edits. The scan stays whole-project (so providers, orphans, and validation still see everything); only the write is scoped. Validation gates project-wide exactly like a full update: any validation error refuses the scoped write. Render failures in out-of-scope consumers never block a scoped run, in-scope failures are still reported and counted, and `[[formatters]]` only run for files the scope touches. `--block` accepts exact names or namespace wildcards (`cli.*`, `*`), combines with `--file` as an intersection, and `--watch` re-runs the same scope. Counts and file lists cover only the scoped work:
 
 ```text
 scoped to 1 block(s): intro
@@ -308,18 +311,37 @@ File change detected, updating...
 Updated 2 block(s) in 2 file(s).
 ```
 
+### `mdt fetch`
+
+Fetch and cache remote `[templates.namespaces]` sources (Git repositories and HTTP(S) `*.t.md` URLs) and maintain `mdt.lock`.
+
+```sh
+mdt fetch
+mdt fetch --frozen
+mdt fetch --format json
+```
+
+| Option     | Description                                                                                               |
+| ---------- | --------------------------------------------------------------------------------------------------------- |
+| `--frozen` | Verify that every remote namespace matches `mdt.lock` without rewriting the lockfile (ideal for CI runs). |
+| `--format` | Output format: `text` (default) or `json`.                                                                |
+
+Remote sources are materialized under `.mdt/cache/templates/` and pinned in `mdt.lock` with their resolved Git commit SHA or SHA-256 checksum. Pass global `--offline` to validate strictly against the local cache without network access.
+
 ### `mdt list`
 
 List every provider and consumer with its location.
 
 ```sh
 mdt list
+mdt list --namespace cli
 mdt list --format json
 ```
 
-| Option     | Description                                |
-| ---------- | ------------------------------------------ |
-| `--format` | Output format: `text` (default) or `json`. |
+| Option                 | Description                                                                            |
+| ---------------------- | -------------------------------------------------------------------------------------- |
+| `--namespace <PREFIX>` | Only show providers and consumers in the given namespace (e.g. `cli` matches `cli.*`). |
+| `--format`             | Output format: `text` (default) or `json`.                                             |
 
 ```text
 Providers:
@@ -342,7 +364,7 @@ Consumers:
 
 Transformers and their arguments appear after the location. Diagnostics print before the listing. With validation errors the listing still prints and the command exits 2; errors that stop the scan, such as a config error or a duplicate provider, print only the error.
 
-`--format json` prints the same information with `providers` (`name`, `file`, `line`, `column`, `consumers`), `consumers` (`name`, `file`, `line`, `column`, `type`, `status`, `transformers`), `summary` (`providers`, `consumers`), and `diagnostics` keys.
+`--format json` prints the same information with `providers` (`name`, `file`, `line`, `column`, `consumers`, plus optional `namespace` and `origin`), `consumers` (`name`, `file`, `line`, `column`, `type`, `status`, `transformers`), `summary` (`providers`, `consumers`), and `diagnostics` keys.
 
 ### `mdt info`
 
@@ -353,7 +375,7 @@ mdt info
 mdt info --format json
 ```
 
-Sections: `Project` (root and resolved config), `Blocks` (provider, consumer, orphan, and unused counts), `Data` (namespaces and sources), `Templates` (template files and directories), `Diagnostics` (error, warning, and missing-provider totals with names), and `Cache` (artifact path and status, schema version, hash verification, and reuse statistics). JSON output has the keys `project`, `blocks`, `data`, `templates`, `diagnostics`, and `cache`.
+Sections: `Project` (root and resolved config), `Blocks` (provider, consumer, orphan, and unused counts), `Data` (namespaces and sources), `Templates` (template files, directories, and configured `[templates.namespaces]` mounts with local/external/remote status), `Diagnostics` (error, warning, and missing-provider totals with names), and `Cache` (artifact path and status, schema version, hash verification, and reuse statistics). JSON output has the keys `project`, `blocks`, `data`, `templates`, `diagnostics`, and `cache`.
 
 ### `mdt doctor`
 
@@ -388,9 +410,10 @@ Checks, in order:
 - **Config Discovery / Config Parse**: warns when no config file is found; fails when it does not parse.
 - **Data Sources**: fails when a `[data]` source does not load.
 - **Template Layout**: warns when there is no `.templates/` directory but there is a legacy `templates/` directory or `[templates] paths`, and suggests `.templates/`.
-- **Duplicate Providers**: fails when two providers share a name.
+- **Template Namespaces** (when `[templates.namespaces]` is configured): verifies local/remote mounts, cache status, and `mdt.lock` pinning.
+- **Duplicate Providers**: fails when two providers share a qualified name.
 - **Orphan Consumers**: fails when a consumer names no provider, listing each location and suggestion.
-- **Unused Providers**: warns when a provider has no consumers.
+- **Unused Providers**: warns when a local provider has no consumers.
 - **Parser Diagnostics**: fails for error diagnostics, warns for warnings only.
 - **Consumer Sync**: renders every consumer; fails on render errors, warns when consumers are stale.
 - **Cache Artifact, Cache Hash Mode, Cache Efficiency**: cache health, the hash verification mode, and reuse trends.

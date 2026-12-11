@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
@@ -30,6 +31,7 @@ use crate::config::DEFAULT_MAX_FILE_SIZE;
 use crate::config::FormatterConfig;
 use crate::config::MdtConfig;
 use crate::config::PaddingConfig;
+use crate::config::TemplateNamespaceSource;
 use crate::engine::validate_transformers;
 use crate::glob::Gitignore;
 use crate::glob::GitignoreBuilder;
@@ -42,7 +44,11 @@ use crate::index_cache::CachedFileEntry;
 use crate::index_cache::FileFingerprint;
 use crate::index_cache::ProjectIndexCache;
 use crate::parser::ParseDiagnostic;
+use crate::parser::block_matches_pattern;
 use crate::parser::parse_with_diagnostics;
+use crate::parser::split_qualified_name;
+use crate::remote::RemoteFetchOptions;
+use crate::remote::materialize_remote_namespaces;
 use crate::source_scanner::parse_source_with_diagnostics;
 
 /// Options for controlling how a project is scanned.
@@ -55,15 +61,19 @@ pub struct ScanOptions {
 	pub exclude_patterns: Vec<String>,
 	/// Glob patterns restricting which files to include.
 	pub include_set: GlobSet,
-	/// Directories to search for template files.
+	/// Directories to search for global (un-namespaced) template files.
 	pub template_paths: Vec<PathBuf>,
+	/// Named template namespaces from `[templates.namespaces]`.
+	pub template_namespaces: BTreeMap<String, TemplateNamespaceSource>,
+	/// Controls network/cache behavior for remote template namespaces.
+	pub remote_options: RemoteFetchOptions,
 	/// Maximum file size to scan in bytes.
 	pub max_file_size: u64,
 	/// Whether to disable `.gitignore` integration.
 	pub disable_gitignore: bool,
 	/// How to handle markdown code blocks.
 	pub markdown_codeblocks: CodeBlockFilter,
-	/// Block names to exclude from scanning.
+	/// Block names or namespace wildcards (`ns.*`) to exclude from scanning.
 	pub excluded_blocks: Vec<String>,
 	/// Whether to include content hashes in file fingerprints for cache validation.
 	pub cache_verify_hash: bool,
@@ -75,6 +85,8 @@ impl Default for ScanOptions {
 			exclude_patterns: Vec::new(),
 			include_set: GlobSet::empty(),
 			template_paths: Vec::new(),
+			template_namespaces: BTreeMap::new(),
+			remote_options: RemoteFetchOptions::default(),
 			max_file_size: DEFAULT_MAX_FILE_SIZE,
 			disable_gitignore: false,
 			markdown_codeblocks: CodeBlockFilter::default(),
@@ -97,6 +109,9 @@ impl ScanOptions {
 		let template_paths = config
 			.map(|c| c.templates.paths.clone())
 			.unwrap_or_default();
+		let template_namespaces = config
+			.map(|c| c.templates.namespaces.clone())
+			.unwrap_or_default();
 		let max_file_size = config.map_or(DEFAULT_MAX_FILE_SIZE, |c| c.max_file_size);
 		let disable_gitignore = config.is_some_and(|c| c.disable_gitignore);
 		let markdown_codeblocks = config
@@ -111,6 +126,8 @@ impl ScanOptions {
 			exclude_patterns,
 			include_set,
 			template_paths,
+			template_namespaces,
+			remote_options: RemoteFetchOptions::default(),
 			max_file_size,
 			disable_gitignore,
 			markdown_codeblocks,
@@ -278,6 +295,43 @@ pub struct Project {
 	pub diagnostics: Vec<ProjectDiagnostic>,
 }
 
+/// Namespace-scoped template rendering overrides configured under
+/// `[templates.namespaces.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamespaceRenderConfig {
+	/// Scoped variables merged over project `[data]` (and overridden by
+	/// consumer block arguments).
+	pub vars: BTreeMap<String, serde_json::Value>,
+	/// Optional allowlist of project `[data]` namespaces visible to providers
+	/// in this template namespace.
+	pub data_allowlist: Option<Vec<String>>,
+}
+
+impl NamespaceRenderConfig {
+	/// Build the map of namespace render overrides from an [`MdtConfig`].
+	#[must_use]
+	pub fn from_config(config: Option<&MdtConfig>) -> HashMap<String, Self> {
+		let Some(config) = config else {
+			return HashMap::new();
+		};
+		let mut map = HashMap::new();
+		for (namespace, source) in &config.templates.namespaces {
+			let vars = source.vars().cloned().unwrap_or_default();
+			let data_allowlist = source.data_allowlist().map(<[String]>::to_vec);
+			if !vars.is_empty() || data_allowlist.is_some() {
+				map.insert(
+					namespace.clone(),
+					Self {
+						vars,
+						data_allowlist,
+					},
+				);
+			}
+		}
+		map
+	}
+}
+
 /// A scanned project together with its loaded template data context.
 ///
 /// This is the main entry point returned by [`scan_project_with_config`] and
@@ -302,6 +356,12 @@ pub struct ProjectContext {
 	pub markdown_codeblocks: CodeBlockFilter,
 	/// Check comparison mode (`strict` or `lenient`).
 	pub comparison: crate::config::ComparisonMode,
+	/// Per-namespace rendering variables and `[data]` allowlists configured in
+	/// `[templates.namespaces]`.
+	pub namespace_contexts: HashMap<String, NamespaceRenderConfig>,
+	/// Configured `[templates.namespaces]` mounts for incremental file-to-namespace
+	/// resolution (used by `mdt_lsp`).
+	pub template_namespaces: BTreeMap<String, TemplateNamespaceSource>,
 }
 
 impl ProjectContext {
@@ -516,6 +576,22 @@ impl From<index_cache::CacheTelemetry> for ProjectCacheTelemetry {
 	}
 }
 
+/// Where a provider template file originated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum TemplateOrigin {
+	/// Discovered inside the project root.
+	#[default]
+	Local,
+	/// Loaded from a local directory or file outside the project root via
+	/// `[templates] paths` or `[templates.namespaces]`.
+	External,
+	/// Materialized from a remote Git repository or HTTP(S) URL via
+	/// `[templates.namespaces]`.
+	Remote,
+}
+
 /// A provider block with its source file and content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderEntry {
@@ -523,6 +599,27 @@ pub struct ProviderEntry {
 	pub file: PathBuf,
 	/// The raw content between the provider's opening and closing tags.
 	pub content: String,
+	/// Configured namespace mount prefix (e.g. `Some("cli")`), or `None` when
+	/// registered in the global pool.
+	#[serde(default)]
+	pub namespace: Option<String>,
+	/// Whether this provider came from inside the project, an external local
+	/// directory/file, or a remote source.
+	#[serde(default)]
+	pub origin: TemplateOrigin,
+}
+
+impl ProviderEntry {
+	/// Return the fully-qualified lookup name for this provider:
+	/// `"{namespace}.{block.name}"` when mounted under a namespace, or
+	/// `block.name` otherwise.
+	#[must_use]
+	pub fn qualified_name(&self) -> Cow<'_, str> {
+		match &self.namespace {
+			Some(ns) => Cow::Owned(format!("{ns}.{}", self.block.name)),
+			None => Cow::Borrowed(&self.block.name),
+		}
+	}
 }
 
 /// A consumer block with its source file.
@@ -551,9 +648,25 @@ pub fn scan_project(root: &Path) -> MdtResult<Project> {
 /// Returns [`MdtError`] if config loading, data file reading, or I/O operations fail.
 #[instrument]
 pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
+	scan_project_with_config_and_remote_options(root, RemoteFetchOptions::default())
+}
+
+/// Scan a project with config and explicit remote template fetch options
+/// (`--offline`, `--refresh`, `--frozen`).
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, data file
+/// reading, or I/O operations fail.
+#[instrument]
+pub fn scan_project_with_config_and_remote_options(
+	root: &Path,
+	remote_options: RemoteFetchOptions,
+) -> MdtResult<ProjectContext> {
 	let config = MdtConfig::load(root)?;
 	debug!(config_found = config.is_some(), "loaded project config");
-	let options = ScanOptions::from_config(config.as_ref());
+	let mut options = ScanOptions::from_config(config.as_ref());
+	options.remote_options = remote_options;
 	let project = scan_project_with_options(root, &options)?;
 	debug!(
 		providers = project.providers.len(),
@@ -573,8 +686,10 @@ pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
 	let comparison = config
 		.as_ref()
 		.map_or_else(Default::default, |c| c.check.comparison.clone());
+	let namespace_contexts = NamespaceRenderConfig::from_config(config.as_ref());
 
-	let markdown_codeblocks = options.markdown_codeblocks.clone();
+	let markdown_codeblocks = options.markdown_codeblocks;
+	let template_namespaces = options.template_namespaces;
 
 	let data = match config {
 		Some(config) => config.load_data(root)?,
@@ -592,6 +707,8 @@ pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
 		formatters,
 		markdown_codeblocks,
 		comparison,
+		namespace_contexts,
+		template_namespaces,
 	})
 }
 
@@ -661,7 +778,7 @@ pub(crate) fn build_project_cache_key(root: &Path, options: &ScanOptions) -> Str
 	let mut excluded_blocks = options.excluded_blocks.clone();
 	excluded_blocks.sort();
 
-	format!(
+	let mut key = format!(
 		"index-v3|root={}|max={}|disable_gitignore={}|markdown={:?\
 		 }|exclude={}|templates={}|excluded_blocks={}|cache_verify_hash={}",
 		root.display(),
@@ -672,7 +789,21 @@ pub(crate) fn build_project_cache_key(root: &Path, options: &ScanOptions) -> Str
 		template_paths.join("\u{1f}"),
 		excluded_blocks.join("\u{1f}"),
 		options.cache_verify_hash,
-	)
+	);
+
+	if !options.template_namespaces.is_empty() {
+		key.push_str("|namespaces=");
+		for (idx, (ns, source)) in options.template_namespaces.iter().enumerate() {
+			if idx > 0 {
+				key.push('\u{1f}');
+			}
+			key.push_str(ns);
+			key.push('=');
+			key.push_str(&source.cache_key_fragment());
+		}
+	}
+
+	key
 }
 
 /// Return the absolute path to the current project's cache artifact.
@@ -857,6 +988,18 @@ fn read_file_bytes<'a>(
 	scratch: &'a mut Vec<u8>,
 ) -> std::io::Result<&'a [u8]> {
 	let mut handle = File::open(file)?;
+
+	// For files larger than the stack buffer, read straight into the reusable
+	// heap scratch buffer to avoid an extra 16 KiB copy and extra read syscall.
+	if let Ok(expected_len) = usize::try_from(known_size) {
+		if expected_len > stack_buf.len() {
+			scratch.clear();
+			scratch.reserve(expected_len.saturating_add(1).min(16 * 1024 * 1024));
+			handle.read_to_end(scratch)?;
+			return Ok(scratch.as_slice());
+		}
+	}
+
 	let mut filled = 0usize;
 
 	loop {
@@ -891,9 +1034,96 @@ fn read_file_bytes<'a>(
 	}
 }
 
+/// Resolved mount information for one `[templates.namespaces]` entry.
+#[derive(Debug, Clone)]
+struct ResolvedMount {
+	namespace: String,
+	target: PathBuf,
+	is_file: bool,
+	origin: TemplateOrigin,
+}
+
+/// Resolve the namespace mount and [`TemplateOrigin`] for a single file path.
+///
+/// `mounts` must be sorted longest-target-first so more specific nested mounts
+/// take precedence over parent mounts.
+fn resolve_file_mount<'a>(
+	file: &Path,
+	root: &Path,
+	mounts: &'a [ResolvedMount],
+) -> (Option<&'a str>, TemplateOrigin) {
+	for mount in mounts {
+		let matched = if mount.is_file {
+			file == mount.target
+		} else {
+			file.starts_with(&mount.target)
+		};
+		if matched {
+			return (Some(mount.namespace.as_str()), mount.origin);
+		}
+	}
+
+	let origin = if file.starts_with(root) {
+		TemplateOrigin::Local
+	} else {
+		TemplateOrigin::External
+	};
+	(None, origin)
+}
+
+/// Resolve which configured `[templates.namespaces]` mount (if any) owns
+/// `file` under `root`. Used by `mdt_lsp` for incremental single-file edits.
+#[must_use]
+pub fn resolve_namespace_for_file(
+	root: &Path,
+	file: &Path,
+	namespaces: &BTreeMap<String, TemplateNamespaceSource>,
+) -> Option<(String, TemplateOrigin)> {
+	if namespaces.is_empty() {
+		return None;
+	}
+
+	let normalized_file = normalize_lexically(file);
+	let mut best: Option<(&str, usize, TemplateOrigin)> = None;
+
+	for (namespace, source) in namespaces {
+		let Some(local_path) = source.local_path() else {
+			continue;
+		};
+		let target = normalize_lexically(&root.join(local_path));
+		let matched = if is_template_file(&target) {
+			normalized_file == target
+		} else {
+			normalized_file.starts_with(&target)
+		};
+		if matched {
+			let specificity = target.as_os_str().len();
+			if best.is_none_or(|(_, prev_len, _)| specificity > prev_len) {
+				let origin = if target.starts_with(root) {
+					TemplateOrigin::Local
+				} else {
+					TemplateOrigin::External
+				};
+				best = Some((namespace.as_str(), specificity, origin));
+			}
+		}
+	}
+
+	best.map(|(ns, _, origin)| (ns.to_string(), origin))
+}
+
+fn qualify_block_name<'a>(namespace: Option<&str>, raw_name: &'a str) -> Cow<'a, str> {
+	match namespace {
+		Some(ns) => Cow::Owned(format!("{ns}.{raw_name}")),
+		None => Cow::Borrowed(raw_name),
+	}
+}
+
 fn parse_file_for_scan(
 	file: &Path,
 	known_size: u64,
+	namespace: Option<&str>,
+	origin: TemplateOrigin,
 	options: &ScanOptions,
 	stack_buf: &mut [u8; READ_BUF_LEN],
 	scratch: &mut Vec<u8>,
@@ -925,12 +1155,19 @@ fn parse_file_for_scan(
 		parse_source_with_diagnostics(&content, &options.markdown_codeblocks)?
 	};
 
-	let is_excluded = |name: &str| {
+	let is_template = is_template_file(file);
+	let effective_ns = if is_template { namespace } else { None };
+	let is_excluded_name = |name: &str| {
 		options
 			.excluded_blocks
 			.iter()
-			.any(|excluded| excluded == name)
+			.any(|pattern| block_matches_pattern(name, pattern))
 	};
+	let is_excluded_for_file = |raw_name: &str| {
+		is_excluded_name(raw_name)
+			|| effective_ns.is_some_and(|ns| is_excluded_name(&format!("{ns}.{raw_name}")))
+	};
+
 	let mut diagnostics: Vec<ProjectDiagnostic> = parse_diagnostics
 		.into_iter()
 		.map(|diag| parse_diagnostic_to_project(file, diag))
@@ -940,20 +1177,30 @@ fn parse_file_for_scan(
 			match &diagnostic.kind {
 				DiagnosticKind::UnclosedBlock { name }
 				| DiagnosticKind::UnmatchedClosingTag { name }
-				| DiagnosticKind::ProviderOutsideTemplate { name } => !is_excluded(name),
+				| DiagnosticKind::ProviderOutsideTemplate { name } => !is_excluded_for_file(name),
 				DiagnosticKind::NestedBlock { outer, inner } => {
-					!is_excluded(outer) && !is_excluded(inner)
+					!is_excluded_for_file(outer) && !is_excluded_for_file(inner)
 				}
 				_ => true,
 			}
 		})
 		.collect();
 	let mut providers = Vec::new();
-	let mut consumers = Vec::with_capacity(blocks.len());
+	let mut consumers = Vec::with_capacity(if origin == TemplateOrigin::Local {
+		blocks.len()
+	} else {
+		0
+	});
 
-	let is_template = is_template_file(file);
-
-	for block in blocks.iter().filter(|block| !is_excluded(&block.name)) {
+	for block in &blocks {
+		let check_name = if block.r#type == BlockType::Provider {
+			qualify_block_name(effective_ns, &block.name)
+		} else {
+			Cow::Borrowed(block.name.as_str())
+		};
+		if is_excluded_name(&check_name) {
+			continue;
+		}
 		if let Err(MdtError::InvalidTransformerArgs {
 			name,
 			expected,
@@ -974,7 +1221,12 @@ fn parse_file_for_scan(
 	}
 
 	for block in blocks {
-		if is_excluded(&block.name) {
+		let check_name = if block.r#type == BlockType::Provider {
+			qualify_block_name(effective_ns, &block.name)
+		} else {
+			Cow::Borrowed(block.name.as_str())
+		};
+		if is_excluded_name(&check_name) {
 			continue;
 		}
 
@@ -998,14 +1250,21 @@ fn parse_file_for_scan(
 					block,
 					file: file.to_path_buf(),
 					content: block_content,
+					namespace: effective_ns.map(str::to_string),
+					origin,
 				});
 			}
 			BlockType::Consumer | BlockType::Inline => {
-				consumers.push(ConsumerEntry {
-					block,
-					file: file.to_path_buf(),
-					content: block_content,
-				});
+				// Only files inside the project root own consumers; external
+				// shared directories and cached remote checkouts are read-only
+				// provider libraries.
+				if origin == TemplateOrigin::Local {
+					consumers.push(ConsumerEntry {
+						block,
+						file: file.to_path_buf(),
+						content: block_content,
+					});
+				}
 			}
 		}
 	}
@@ -1023,15 +1282,13 @@ fn parse_file_for_scan(
 /// via an atomic cursor, with the calling thread participating directly as
 /// worker 0 and each worker reusing a single read buffer across files.
 fn parse_files_parallel(
-	files: &[(&Path, u64)],
+	files: &[(&Path, u64, Option<&str>, TemplateOrigin)],
 	options: &ScanOptions,
 ) -> Vec<MdtResult<index_cache::CachedFileData>> {
-	let worker_count = if files.len() < 4 {
+	let worker_count = if files.len() < 12 {
 		1
 	} else {
-		std::thread::available_parallelism()
-			.map_or(1, std::num::NonZeroUsize::get)
-			.min(files.len())
+		cached_parallelism().min(files.len() / 4)
 	};
 
 	if worker_count <= 1 {
@@ -1039,28 +1296,44 @@ fn parse_files_parallel(
 		let mut scratch = Vec::new();
 		return files
 			.iter()
-			.map(|&(file, size)| {
-				parse_file_for_scan(file, size, options, &mut stack_buf, &mut scratch)
+			.map(|&(file, size, ns, origin)| {
+				parse_file_for_scan(
+					file,
+					size,
+					ns,
+					origin,
+					options,
+					&mut stack_buf,
+					&mut scratch,
+				)
 			})
 			.collect();
 	}
 
-	const BATCH_SIZE: usize = 8;
+	let batch_size = (files.len() / (worker_count * 4)).clamp(1, 8);
 	let cursor = AtomicUsize::new(0);
 	let run_worker = || {
 		let mut stack_buf = [0u8; READ_BUF_LEN];
 		let mut scratch = Vec::new();
 		let mut local = Vec::new();
 		loop {
-			let start = cursor.fetch_add(BATCH_SIZE, Ordering::Relaxed);
+			let start = cursor.fetch_add(batch_size, Ordering::Relaxed);
 			if start >= files.len() {
 				break;
 			}
-			let end = (start + BATCH_SIZE).min(files.len());
-			for (offset, &(file, size)) in files[start..end].iter().enumerate() {
+			let end = (start + batch_size).min(files.len());
+			for (offset, &(file, size, ns, origin)) in files[start..end].iter().enumerate() {
 				local.push((
 					start + offset,
-					parse_file_for_scan(file, size, options, &mut stack_buf, &mut scratch),
+					parse_file_for_scan(
+						file,
+						size,
+						ns,
+						origin,
+						options,
+						&mut stack_buf,
+						&mut scratch,
+					),
 				));
 			}
 		}
@@ -1096,19 +1369,48 @@ fn parse_files_parallel(
 		.collect()
 }
 
+fn check_duplicate_providers(root: &Path, entries: &[CachedFileEntry]) -> MdtResult<()> {
+	let mut seen: HashMap<Cow<'_, str>, &ProviderEntry> = HashMap::new();
+
+	for entry in entries {
+		for provider in &entry.data.providers {
+			let qualified_name = provider.qualified_name();
+			if let Some(existing) = seen.get(&qualified_name) {
+				let location = |entry: &ProviderEntry| {
+					format!(
+						"{}:{}",
+						relative_display_path(&entry.file, root),
+						entry.block.opening.start.line
+					)
+				};
+				return Err(MdtError::DuplicateProvider {
+					name: qualified_name.into_owned(),
+					first_file: location(existing),
+					second_file: location(provider),
+				});
+			}
+			seen.insert(qualified_name, provider);
+		}
+	}
+
+	Ok(())
+}
+
 fn build_project_from_entries_owned(
 	root: &Path,
 	entries: Vec<CachedFileEntry>,
 ) -> MdtResult<Project> {
+	let total_consumers: usize = entries.iter().map(|e| e.data.consumers.len()).sum();
 	let mut providers: HashMap<String, ProviderEntry> = HashMap::new();
-	let mut consumers = Vec::with_capacity(entries.len());
+	let mut consumers = Vec::with_capacity(total_consumers);
 	let mut diagnostics = Vec::new();
 
 	for entry in entries {
 		diagnostics.extend(entry.data.diagnostics);
 
 		for provider in entry.data.providers {
-			if let Some(existing) = providers.get(&provider.block.name) {
+			let qualified_name = provider.qualified_name().into_owned();
+			if let Some(existing) = providers.get(&qualified_name) {
 				let location = |entry: &ProviderEntry| {
 					format!(
 						"{}:{}",
@@ -1117,71 +1419,30 @@ fn build_project_from_entries_owned(
 					)
 				};
 				return Err(MdtError::DuplicateProvider {
-					name: provider.block.name.clone(),
+					name: qualified_name,
 					first_file: location(existing),
 					second_file: location(&provider),
 				});
 			}
 
-			providers.insert(provider.block.name.clone(), provider);
+			providers.insert(qualified_name, provider);
 		}
 
 		// Only the project's own files are consumers: a shared `*.t.md` read
-		// through `[templates] paths` may contain consumers of its own, and
-		// updating them would write outside the project.
-		consumers.extend(
-			entry
-				.data
-				.consumers
-				.into_iter()
-				.filter(|consumer| consumer.file.starts_with(root)),
-		);
-	}
-
-	add_unused_provider_diagnostics(root, &providers, &consumers, &mut diagnostics);
-
-	Ok(Project {
-		providers,
-		consumers,
-		diagnostics,
-	})
-}
-
-fn build_project_from_entries_ref(root: &Path, entries: &[CachedFileEntry]) -> MdtResult<Project> {
-	let mut providers: HashMap<String, ProviderEntry> = HashMap::new();
-	let mut consumers = Vec::with_capacity(entries.len());
-	let mut diagnostics = Vec::new();
-
-	for entry in entries {
-		diagnostics.extend(entry.data.diagnostics.iter().cloned());
-
-		for provider in &entry.data.providers {
-			if let Some(existing) = providers.get(&provider.block.name) {
-				let location = |entry: &ProviderEntry| {
-					format!(
-						"{}:{}",
-						relative_display_path(&entry.file, root),
-						entry.block.opening.start.line
-					)
-				};
-				return Err(MdtError::DuplicateProvider {
-					name: provider.block.name.clone(),
-					first_file: location(existing),
-					second_file: location(provider),
-				});
+		// through `[templates] paths` or remote namespaces may contain
+		// consumers of its own, and updating them would write outside the
+		// project or into the cache.
+		if !entry.data.consumers.is_empty() {
+			let inside_root = !Path::new(&entry.rel_key).is_absolute()
+				|| entry
+					.data
+					.consumers
+					.first()
+					.is_some_and(|c| c.file.starts_with(root));
+			if inside_root {
+				consumers.extend(entry.data.consumers);
 			}
-
-			providers.insert(provider.block.name.clone(), provider.clone());
 		}
-
-		consumers.extend(
-			entry
-				.data
-				.consumers
-				.iter()
-				.filter(|consumer| consumer.file.starts_with(root))
-				.cloned(),
-		);
 	}
 
 	add_unused_provider_diagnostics(root, &providers, &consumers, &mut diagnostics);
@@ -1203,26 +1464,38 @@ fn add_unused_provider_diagnostics(
 		return;
 	}
 
-	let referenced_names: HashSet<&str> = consumers
-		.iter()
-		.filter(|consumer| consumer.block.r#type == BlockType::Consumer)
-		.map(|consumer| consumer.block.name.as_str())
-		.collect();
-
+	// Track only local providers; providers shared from outside the project
+	// (`[templates] paths`, external `[templates.namespaces]`, or remote
+	// Git/URL libraries) are shared libraries where each project uses a subset.
+	let mut remaining: HashMap<&str, &ProviderEntry> = HashMap::with_capacity(providers.len());
 	for (name, entry) in providers {
-		// Providers shared from outside the project (a `[templates] paths`
-		// entry such as `../../.templates`) are a library: each project uses
-		// only some of them.
-		let shared = !entry.file.starts_with(root);
-
-		if !shared && !referenced_names.contains(name.as_str()) {
-			diagnostics.push(ProjectDiagnostic {
-				file: entry.file.clone(),
-				kind: DiagnosticKind::UnusedProvider { name: name.clone() },
-				line: entry.block.opening.start.line,
-				column: entry.block.opening.start.column,
-			});
+		if entry.origin == TemplateOrigin::Local && entry.file.starts_with(root) {
+			remaining.insert(name.as_str(), entry);
 		}
+	}
+
+	if remaining.is_empty() {
+		return;
+	}
+
+	for consumer in consumers {
+		if consumer.block.r#type == BlockType::Consumer {
+			remaining.remove(consumer.block.name.as_str());
+			if remaining.is_empty() {
+				return;
+			}
+		}
+	}
+
+	for (name, entry) in remaining {
+		diagnostics.push(ProjectDiagnostic {
+			file: entry.file.clone(),
+			kind: DiagnosticKind::UnusedProvider {
+				name: name.to_string(),
+			},
+			line: entry.block.opening.start.line,
+			column: entry.block.opening.start.column,
+		});
 	}
 }
 
@@ -1234,11 +1507,12 @@ fn add_unused_provider_diagnostics(
 #[instrument(skip(options), fields(
 	exclude_count = options.exclude_patterns.len(),
 	template_paths = options.template_paths.len(),
+	template_namespaces = options.template_namespaces.len(),
 	max_file_size = options.max_file_size,
 	disable_gitignore = options.disable_gitignore,
 ))]
 pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResult<Project> {
-	let files = collect_project_files(root, options)?;
+	let (files, mounts) = collect_project_files(root, options)?;
 
 	debug!(files = files.len(), "collected files for scanning");
 
@@ -1305,9 +1579,13 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 
 		drop(prev_index);
 
-		let miss_paths: Vec<(&Path, u64)> = miss_indices
+		let miss_paths: Vec<(&Path, u64, Option<&str>, TemplateOrigin)> = miss_indices
 			.iter()
-			.map(|&idx| (collected[idx].1.as_path(), collected[idx].2.size))
+			.map(|&idx| {
+				let path = collected[idx].1.as_path();
+				let (ns, origin) = resolve_file_mount(path, root, &mounts);
+				(path, collected[idx].2.size, ns, origin)
+			})
 			.collect();
 		let parse_results = parse_files_parallel(&miss_paths, options);
 		let mut parsed_misses = Vec::with_capacity(miss_indices.len());
@@ -1335,7 +1613,7 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 		}
 
 		let reparsed_file_count = miss_indices.len();
-		let project = build_project_from_entries_ref(root, &next_entries)?;
+		check_duplicate_providers(root, &next_entries)?;
 		let mut next_cache = ProjectIndexCache::new(
 			project_key,
 			next_entries,
@@ -1350,13 +1628,17 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 		);
 		index_cache::save(root, &next_cache);
 
-		return Ok(project);
+		return build_project_from_entries_owned(root, next_cache.entries);
 	}
 
 	// Cold scan: no compatible cache exists.
-	let all_paths: Vec<(&Path, u64)> = collected
+	let all_paths: Vec<(&Path, u64, Option<&str>, TemplateOrigin)> = collected
 		.iter()
-		.map(|(_, p, fp)| (p.as_path(), fp.size))
+		.map(|(_, p, fp)| {
+			let path = p.as_path();
+			let (ns, origin) = resolve_file_mount(path, root, &mounts);
+			(path, fp.size, ns, origin)
+		})
 		.collect();
 	let parse_results = parse_files_parallel(&all_paths, options);
 	let mut next_entries = Vec::with_capacity(total_files);
@@ -1368,7 +1650,7 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 		});
 	}
 
-	let project = build_project_from_entries_ref(root, &next_entries)?;
+	check_duplicate_providers(root, &next_entries)?;
 	let mut next_cache = ProjectIndexCache::new(project_key, next_entries, None, 0);
 	next_cache
 		.manifest
@@ -1376,7 +1658,7 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 		.record_scan(false, 0, total_files, total_files);
 	index_cache::save(root, &next_cache);
 
-	Ok(project)
+	build_project_from_entries_owned(root, next_cache.entries)
 }
 
 /// Extract the text content between a block's opening tag end and closing tag
@@ -1408,15 +1690,133 @@ fn build_exclude_matcher(root: &Path, patterns: &[String]) -> MdtResult<Gitignor
 	Ok(builder.build())
 }
 
-/// Collect every file the scan should parse: markdown and supported source
-/// files, `*.t.md` files from `[templates] paths`, and files matching
-/// `[include] patterns`. Each file appears once, even when reachable through
-/// several symlinks, and is paired with its [`Metadata`] so fingerprinting
-/// avoids a second `stat` syscall per file.
-fn collect_project_files(
+type CollectedProjectFiles = (Vec<(PathBuf, Metadata)>, Vec<ResolvedMount>);
+
+#[cold]
+#[inline(never)]
+fn collect_template_namespaces(
 	root: &Path,
 	options: &ScanOptions,
-) -> MdtResult<Vec<(PathBuf, Metadata)>> {
+	exclude: &Gitignore,
+	base_ignores: &IgnoreRoot,
+	root_visited_dirs: &HashSet<VisitedDirKey>,
+	files: &mut Vec<(PathBuf, Metadata)>,
+	saw_symlink: &mut bool,
+) -> MdtResult<Vec<ResolvedMount>> {
+	let use_gitignore = !options.disable_gitignore;
+	let mut mounts = Vec::with_capacity(options.template_namespaces.len());
+	let materialized_remotes =
+		materialize_remote_namespaces(root, &options.template_namespaces, options.remote_options)?;
+
+	for (namespace, source) in &options.template_namespaces {
+		let (target, meta, origin) = if let Some(local_path) = source.local_path() {
+			let target = normalize_lexically(&root.join(local_path));
+			let Ok(meta) = std::fs::metadata(&target) else {
+				return Err(MdtError::TemplateNamespacePath {
+					namespace: namespace.clone(),
+					path: local_path.display().to_string(),
+					reason: "path does not exist".to_string(),
+				});
+			};
+			if !(meta.is_dir() || (meta.is_file() && is_template_file(&target))) {
+				return Err(MdtError::TemplateNamespacePath {
+					namespace: namespace.clone(),
+					path: local_path.display().to_string(),
+					reason: "path must be a directory or a `*.t.md` file".to_string(),
+				});
+			}
+			let origin = if target.starts_with(root) {
+				TemplateOrigin::Local
+			} else {
+				TemplateOrigin::External
+			};
+			(target, meta, origin)
+		} else if let Some(remote) = materialized_remotes.get(namespace) {
+			let target = normalize_lexically(&remote.scan_path);
+			let meta = std::fs::metadata(&target).map_err(|err| {
+				MdtError::RemoteTemplate {
+					namespace: namespace.clone(),
+					location: source.display_location(),
+					reason: format!("cached template path is unreadable: {err}"),
+				}
+			})?;
+			(target, meta, TemplateOrigin::Remote)
+		} else {
+			continue;
+		};
+
+		let is_file = meta.is_file();
+		mounts.push(ResolvedMount {
+			namespace: namespace.clone(),
+			target: target.clone(),
+			is_file,
+			origin,
+		});
+
+		if is_file {
+			files.push((target, meta));
+			continue;
+		}
+
+		// Skip re-walking local directories already traversed by the root walk.
+		if origin == TemplateOrigin::Local
+			&& root_visited_dirs.contains(&visited_dir_key(&target, &meta))
+		{
+			continue;
+		}
+
+		if origin == TemplateOrigin::Remote {
+			// Remote checkouts live under `.mdt/cache/templates/`, which
+			// is typically gitignored by the consuming project. Walk them
+			// with clean ignore rules so `.mdt/` in `.gitignore` never
+			// suppresses cached remote providers.
+			let empty_exclude = GitignoreBuilder::new(&target).build();
+			let walk_config = WalkConfig {
+				exclude: &empty_exclude,
+				use_gitignore: false,
+				nested_gitignore: false,
+				accept: &is_template_file,
+			};
+			let outcome = walk_tree(target, meta, None, &walk_config, files)?;
+			*saw_symlink |= outcome.saw_symlink;
+		} else {
+			let walk_config = WalkConfig {
+				exclude,
+				use_gitignore,
+				nested_gitignore: base_ignores.nested,
+				accept: &is_template_file,
+			};
+			let outcome = walk_tree(
+				target,
+				meta,
+				base_ignores.chain.clone(),
+				&walk_config,
+				files,
+			)?;
+			*saw_symlink |= outcome.saw_symlink;
+		}
+	}
+
+	// Sort mounts longest-path-first so more specific nested mounts take
+	// precedence over parent mounts (e.g. `.templates/cli` over `.templates`).
+	mounts.sort_by(|a, b| {
+		b.target
+			.as_os_str()
+			.len()
+			.cmp(&a.target.as_os_str().len())
+			.then_with(|| a.namespace.cmp(&b.namespace))
+	});
+
+	Ok(mounts)
+}
+
+/// Collect every file the scan should parse: markdown and supported source
+/// files, `*.t.md` files from `[templates] paths` and `[templates.namespaces]`
+/// (local, external, and remote), and files matching `[include] patterns`.
+/// Each file appears once, even when reachable through several symlinks, and
+/// is paired with its [`Metadata`] so fingerprinting avoids a second `stat`
+/// syscall per file.
+fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<CollectedProjectFiles> {
 	let exclude = build_exclude_matcher(root, &options.exclude_patterns)?;
 	let use_gitignore = !options.disable_gitignore;
 	let base_ignores = IgnoreRoot::for_root(root, use_gitignore);
@@ -1495,11 +1895,25 @@ fn collect_project_files(
 		saw_symlink |= outcome.saw_symlink;
 	}
 
-	// Overlapping walks (`[templates] paths` inside the project) may find the
-	// same paths again. Only symlinks can make two different paths name one
-	// file, so deduplicate by inode (Unix) / canonical path (non-Unix) only
-	// when a walk encountered a symlink.
-	files.sort_by(|a, b| a.0.cmp(&b.0));
+	let mounts = if options.template_namespaces.is_empty() {
+		Vec::new()
+	} else {
+		collect_template_namespaces(
+			root,
+			options,
+			&exclude,
+			&base_ignores,
+			&root_visited_dirs,
+			&mut files,
+			&mut saw_symlink,
+		)?
+	};
+
+	// Overlapping walks (`[templates] paths` / local namespaces inside the
+	// project) may find the same paths again. Only symlinks can make two
+	// different paths name one file, so deduplicate by inode (Unix) /
+	// canonical path (non-Unix) only when a walk encountered a symlink.
+	files.sort_by(|a, b| a.0.as_os_str().cmp(b.0.as_os_str()));
 	files.dedup_by(|a, b| a.0 == b.0);
 
 	if saw_symlink {
@@ -1519,7 +1933,7 @@ fn collect_project_files(
 		}
 	}
 
-	Ok(files)
+	Ok((files, mounts))
 }
 
 /// Persistent linked list of active `.gitignore` matchers from innermost to
@@ -1644,15 +2058,26 @@ struct WorkQueue {
 	active: usize,
 }
 
+/// Cached worker cap so `available_parallelism()` doesn't re-read Linux cgroup
+/// quota files on every directory walk or parse batch.
+pub(crate) fn cached_parallelism() -> usize {
+	static PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+	*PARALLELISM.get_or_init(|| {
+		std::thread::available_parallelism()
+			.map_or(1, std::num::NonZeroUsize::get)
+			.min(8)
+	})
+}
+
 /// Walk a directory tree using mdt's scanning rules (hidden dirs except
 /// `.templates`, `node_modules`, and `target` skipped; gitignore and `[exclude]`
 /// applied; sub-projects with their own mdt config skipped; cycle-safe via
 /// `(dev, ino)`).
 ///
-/// Small trees stay completely single-threaded. Once traversal discovers at
-/// least two subdirectories on a multi-core machine, remaining directories are
-/// walked in parallel across cores with the calling thread participating as
-/// worker 0.
+/// Small and medium trees stay completely single-threaded (avoiding OS thread
+/// spawn and condvar synchronization overhead). Only when traversal still has
+/// multiple pending subtrees after the inline budget do remaining directories
+/// fan out across cores with the calling thread participating as worker 0.
 fn walk_tree(
 	root_dir: PathBuf,
 	root_meta: Metadata,
@@ -1660,6 +2085,9 @@ fn walk_tree(
 	config: &WalkConfig<'_>,
 	files: &mut Vec<(PathBuf, Metadata)>,
 ) -> MdtResult<WalkOutcome> {
+	const INLINE_DIR_BUDGET: usize = 32;
+	const PARALLEL_MIN_PENDING: usize = 4;
+
 	let shared = SharedWalkState {
 		visited_dirs: Mutex::new(HashSet::new()),
 		saw_symlink: AtomicBool::new(false),
@@ -1681,20 +2109,24 @@ fn walk_tree(
 		&mut pending,
 	)?;
 
-	let worker_count = std::thread::available_parallelism()
-		.map_or(1, std::num::NonZeroUsize::get)
-		.min(8);
-
-	// Descend one single-child chain inline before deciding whether to spawn
-	// threads so single-root trees (e.g. `src/` containing 20 modules) still
-	// parallelize while tiny trees pay zero thread-spawn overhead.
-	while pending.len() == 1 {
-		if let Some(task) = pending.pop() {
-			walk_single_dir(task, config, &shared, files, &mut pending)?;
-		}
+	// Walk small/medium trees entirely inline without touching thread-spawning
+	// or cgroup queries.
+	let mut walked_inline = 1usize;
+	while walked_inline < INLINE_DIR_BUDGET {
+		let Some(task) = pending.pop() else {
+			break;
+		};
+		walk_single_dir(task, config, &shared, files, &mut pending)?;
+		walked_inline += 1;
 	}
 
-	if pending.is_empty() || worker_count <= 1 {
+	let worker_count = if pending.len() < PARALLEL_MIN_PENDING {
+		1
+	} else {
+		cached_parallelism().min(pending.len())
+	};
+
+	if worker_count <= 1 {
 		while let Some(task) = pending.pop() {
 			walk_single_dir(task, config, &shared, files, &mut pending)?;
 		}
@@ -2081,21 +2513,48 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
 }
 
 /// Suggest up to three similar provider names for a missing consumer reference.
+///
+/// Matches exact leaf names first (for example `{=install}` when `cli.install`
+/// and `lsp.install` exist), then close full-name and leaf-name spellings.
 pub fn suggest_similar_provider_names<'a>(
 	name: &str,
 	provider_names: impl IntoIterator<Item = &'a str>,
 ) -> Vec<&'a str> {
 	let max_distance = (name.len() / 2).max(2);
-	let mut candidates: Vec<(&'a str, usize)> = provider_names
+	let query_leaf = split_qualified_name(name).1;
+	let mut candidates: Vec<(&'a str, usize, usize)> = provider_names
 		.into_iter()
-		.map(|provider_name| (provider_name, levenshtein_distance(name, provider_name)))
-		.filter(|(_, distance)| *distance <= max_distance && *distance > 0)
+		.filter_map(|provider_name| {
+			if provider_name == name {
+				return None;
+			}
+			let full_distance = levenshtein_distance(name, provider_name);
+			let provider_leaf = split_qualified_name(provider_name).1;
+			if provider_leaf == query_leaf {
+				return Some((provider_name, 0, full_distance));
+			}
+			let leaf_distance = levenshtein_distance(query_leaf, provider_leaf);
+			let best = full_distance.min(leaf_distance);
+			if best <= max_distance && best > 0 {
+				Some((provider_name, best, full_distance))
+			} else {
+				None
+			}
+		})
 		.collect();
-	candidates.sort_by_key(|(_, distance)| *distance);
+	candidates.sort_by(|a, b| {
+		a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| {
+			if a.1 == 0 {
+				a.0.cmp(b.0)
+			} else {
+				std::cmp::Ordering::Equal
+			}
+		})
+	});
 	candidates.truncate(3);
 	candidates
 		.into_iter()
-		.map(|(provider_name, _)| provider_name)
+		.map(|(provider_name, ..)| provider_name)
 		.collect()
 }
 

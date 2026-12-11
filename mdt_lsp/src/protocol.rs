@@ -340,6 +340,8 @@ pub struct CompletionItem {
 	pub documentation: Option<Documentation>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub sort_text: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub text_edit: Option<TextEdit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

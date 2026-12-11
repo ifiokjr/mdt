@@ -107,6 +107,22 @@ paths = ["../../.templates"]
 package = "../../package.json"
 ```
 
+### Namespacing shared monorepo templates
+
+When multiple packages or external repositories share template files with overlapping block names (such as `install`, `badges`, or `license`), mount them under `[templates.namespaces]` instead of flattening them into the global pool:
+
+```toml
+# packages/lib-a/mdt.toml
+[templates.namespaces]
+shared = { path = "../../.templates/shared", vars = { crate = "lib-a" }, data = ["package"] }
+org = { git = "https://github.com/acme/doc-templates.git", tag = "v1.2.0", path = ".templates", vars = { repo = "my-monorepo" } }
+```
+
+- Consumers reference `{=shared.badges}` or `{=org.security}`, so package-local `{@install}` blocks never collide with shared templates.
+- `vars` injects namespace-scoped template variables (precedence: `[data]` < namespace `vars` < consumer block arguments).
+- `data` optionally restricts which project `[data]` namespaces are visible to that mount.
+- External and remote mounts are read-only provider libraries: unused providers in them never produce warnings, and any consumer blocks inside them are ignored.
+
 ## CI checks
 
 Run `mdt check` once per project:

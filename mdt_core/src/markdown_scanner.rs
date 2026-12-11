@@ -24,6 +24,29 @@ struct FenceState {
 	container_indent: usize,
 }
 
+#[inline]
+fn find_last_comment_open(bytes: &[u8]) -> Option<usize> {
+	let mut limit = bytes.len().checked_sub(3)?;
+	while let Some(idx) = memchr::memrchr(b'<', &bytes[..limit]) {
+		if bytes[idx + 1] == b'!' && bytes[idx + 2] == b'-' && bytes[idx + 3] == b'-' {
+			return Some(idx);
+		}
+		limit = idx;
+	}
+	None
+}
+
+#[inline]
+fn is_backslash_escaped(bytes: &[u8], min_pos: usize, idx: usize) -> bool {
+	let mut backslashes = 0usize;
+	let mut j = idx;
+	while j > min_pos && bytes[j - 1] == b'\\' {
+		backslashes += 1;
+		j -= 1;
+	}
+	(backslashes & 1) == 1
+}
+
 /// Scan markdown content for HTML comments (`<!-- ... -->`) outside fenced code
 /// blocks, indented code blocks, inline code spans, and backslash escapes,
 /// invoking `on_comment` with each borrowed comment slice and its exact source
@@ -36,9 +59,9 @@ pub(crate) fn scan_markdown_comments<'a>(
 	mut on_comment: impl FnMut(&'a str, Position),
 ) {
 	let bytes = content.as_bytes();
-	if memstr(bytes, b"<!--").is_none() {
+	let Some(last_comment_open) = find_last_comment_open(bytes) else {
 		return;
-	}
+	};
 
 	let len = bytes.len();
 	let mut pos = 0usize;
@@ -47,8 +70,67 @@ pub(crate) fn scan_markdown_comments<'a>(
 	let mut fence: Option<FenceState> = None;
 	let mut in_paragraph = false;
 	let mut list_indent = 0usize;
+	let mut next_special_line_blocked = 0usize;
 
-	while pos < len {
+	while pos <= last_comment_open {
+		// Fast SIMD jump across entire fenced code blocks at quote_depth == 0:
+		// no line without `open_fence.byte` can close the fence.
+		if let Some(open_fence) = fence {
+			if pos == line_start && open_fence.quote_depth == 0 {
+				let Some(rel) = memchr::memchr(open_fence.byte, &bytes[pos..]) else {
+					return;
+				};
+				let hit = pos + rel;
+				let target_line_start = match memchr::memrchr(b'\n', &bytes[pos..hit]) {
+					Some(nl) => pos + nl + 1,
+					None => pos,
+				};
+				if target_line_start > last_comment_open {
+					return;
+				}
+				if target_line_start > pos {
+					line_no += memchr::memchr_iter(b'\n', &bytes[pos..target_line_start]).count();
+					pos = target_line_start;
+					line_start = target_line_start;
+				}
+			}
+		} else if pos == line_start && pos >= next_special_line_blocked {
+			// Fast SIMD jump across runs of plain prose, blank lines, and tables:
+			// no line lacking `<`, `` ` ``, and `~` can open a comment, code span,
+			// or fenced code block. When the target line itself has `indent_cols == 0`,
+			// neither `in_paragraph` nor `list_indent` from earlier lines can affect
+			// it, so we can jump straight to its start.
+			let Some(rel) = memchr::memchr3(b'<', b'`', b'~', &bytes[pos..=last_comment_open])
+			else {
+				return;
+			};
+			let hit = pos + rel;
+			let hit_line_start = match memchr::memrchr(b'\n', &bytes[pos..hit]) {
+				Some(nl) => pos + nl + 1,
+				None => pos,
+			};
+			if hit_line_start > pos {
+				let hit_line_end = match memchr::memchr(b'\n', &bytes[hit_line_start..]) {
+					Some(r) => hit_line_start + r,
+					None => len,
+				};
+				let hit_line = &bytes[hit_line_start..hit_line_end];
+				let (_, after_quotes, col) = strip_blockquote_prefix(hit_line);
+				let (indent_cols, _) = count_indent(&hit_line[after_quotes..], col);
+				if indent_cols == 0 {
+					line_no += memchr::memchr_iter(b'\n', &bytes[pos..hit_line_start]).count();
+					pos = hit_line_start;
+					line_start = hit_line_start;
+					list_indent = 0;
+					in_paragraph = false;
+				} else {
+					// Indented target line may depend on preceding paragraph/list
+					// state; walk line-by-line until past `hit_line_start`.
+					next_special_line_blocked = hit_line_start + 1;
+				}
+			}
+		}
+
 		// Determine current line bounds [line_start..line_end] (excluding '\n').
 		let line_end = match memchr::memchr(b'\n', &bytes[pos..]) {
 			Some(rel) => pos + rel,
@@ -189,22 +271,20 @@ pub(crate) fn scan_markdown_comments<'a>(
 			pos = line_start + cursor_in_line;
 		}
 
-		// Scan inline content from `pos` through `line_end` using SIMD memchr3.
+		// Scan inline content from `pos` through `line_end` using SIMD memchr2,
+		// checking preceding backslashes only when `<` or `` ` `` is hit.
 		let mut scan = pos;
 		let mut jumped_lines = false;
 		while scan < line_end {
-			let Some(rel) = memchr::memchr3(b'<', b'`', b'\\', &bytes[scan..line_end]) else {
+			let Some(rel) = memchr::memchr2(b'<', b'`', &bytes[scan..line_end]) else {
 				break;
 			};
 			let idx = scan + rel;
+			if is_backslash_escaped(bytes, scan, idx) {
+				scan = idx + 1;
+				continue;
+			}
 			match bytes[idx] {
-				b'\\' => {
-					if idx + 1 < line_end && is_ascii_punctuation(bytes[idx + 1]) {
-						scan = idx + 2;
-					} else {
-						scan = idx + 1;
-					}
-				}
 				b'`' => {
 					let mut run_end = idx + 1;
 					while run_end < len && bytes[run_end] == b'`' {
@@ -572,12 +652,4 @@ fn is_non_paragraph_line(trimmed: &[u8]) -> bool {
 		}
 	}
 	false
-}
-
-#[inline]
-fn is_ascii_punctuation(b: u8) -> bool {
-	matches!(
-		b,
-		b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~'
-	)
 }

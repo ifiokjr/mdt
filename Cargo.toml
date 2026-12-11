@@ -43,17 +43,14 @@ mdt_lsp = { path = "./mdt_lsp", version = "0.9.10" }
 mdt_mcp = { path = "./mdt_mcp", version = "0.9.10" }
 
 # Compact, fast release binaries: fat LTO, single codegen unit, panic=abort,
-# and size optimization for cold CLI/protocol/dependency code while keeping
-# the hot scanning/parsing/rendering core (`mdt_core`, `memchr`) at full -O3.
+# and size optimization across the workspace while keeping SIMD byte search
+# (`memchr`) at full `-O3`.
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-[profile.release.package.mdt_core]
-opt-level = 3
 
 [profile.release.package.memchr]
 opt-level = 3

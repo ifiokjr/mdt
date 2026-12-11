@@ -54,6 +54,8 @@ fn make_test_state(provider_content: &str, consumer_content: &str) -> (Workspace
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(&provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -306,6 +308,8 @@ fn diagnostics_duplicate_provider_across_template_files() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/a.t.md"),
 		content: extract_content_between_tags(provider_a, &blocks_a[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -424,6 +428,8 @@ fn hover_on_provider_shows_consumer_count() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -512,6 +518,8 @@ fn completion_inside_consumer_tag() {
 		},
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: "\n\nHello!\n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -566,6 +574,8 @@ fn completion_after_multibyte_text_does_not_panic() {
 		},
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: "\n\nHello!\n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -844,6 +854,8 @@ fn code_action_not_offered_when_up_to_date() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -1086,6 +1098,8 @@ fn diagnostics_unknown_transformer() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello!\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -1137,6 +1151,8 @@ fn diagnostics_unused_provider() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -1189,6 +1205,8 @@ fn diagnostics_missing_provider_with_suggestion() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello!\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -1240,6 +1258,8 @@ fn diagnostics_missing_provider_no_suggestion_when_too_different() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello!\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -1312,6 +1332,8 @@ fn goto_definition_provider_to_single_consumer() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -1385,6 +1407,8 @@ fn goto_definition_provider_to_multiple_consumers() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -1492,6 +1516,8 @@ fn goto_definition_provider_with_no_consumers_returns_none() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -1786,6 +1812,8 @@ fn update_document_in_project_removes_deleted_providers() {
 			.unwrap_or_else(|| panic!("expected stale provider block")),
 		file: uri_file_path(&provider_uri),
 		content: "\n\nBye!\n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let new_blocks = parse(new_template).unwrap_or_default();
@@ -2161,6 +2189,8 @@ fn hover_consumer_with_transformers_shows_transformer_list() {
 		},
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: "\n\n  Hello world!  \n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -2566,6 +2596,8 @@ fn hover_provider_lists_consumer_files() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -2867,6 +2899,8 @@ fn diagnostics_stale_consumer_with_template_data() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -2976,6 +3010,8 @@ Old farewell
 			block: provider_blocks_1[0].clone(),
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: extract_content_between_tags(provider_template_1, &provider_blocks_1[0]),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 	providers.insert(
@@ -2984,6 +3020,8 @@ Old farewell
 			block: provider_blocks_2[0].clone(),
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: extract_content_between_tags(provider_template_2, &provider_blocks_2[0]),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -3052,6 +3090,8 @@ fn completion_returns_all_provider_names() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\ncontent\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		}
 	};
 
@@ -3156,6 +3196,8 @@ fn block_name_completions_have_reference_kind() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello!\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -3337,6 +3379,8 @@ fn hover_provider_shows_content_in_code_block() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -3511,6 +3555,8 @@ Old farewell
 			block: provider_blocks_1[0].clone(),
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: extract_content_between_tags(provider_template_1, &provider_blocks_1[0]),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 	providers.insert(
@@ -3519,6 +3565,8 @@ Old farewell
 			block: provider_blocks_2[0].clone(),
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: extract_content_between_tags(provider_template_2, &provider_blocks_2[0]),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -3606,6 +3654,8 @@ fn completion_inside_provider_tag_context() {
 		},
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: "\n\nHello!\n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -3660,6 +3710,8 @@ fn completion_inside_close_tag_context() {
 		},
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: "\n\nHello!\n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -3901,6 +3953,8 @@ fn diagnostics_consumer_render_failure_is_an_error() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(&provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -3967,6 +4021,8 @@ fn hover_consumer_with_render_template_failure_shows_the_error() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(&provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -4053,6 +4109,8 @@ fn code_action_not_offered_when_provider_fails_to_render() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(&provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -4120,6 +4178,8 @@ fn diagnostics_stale_consumer_with_transformers() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -4173,6 +4233,8 @@ fn hover_provider_with_zero_consumers() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -4318,6 +4380,8 @@ fn diagnostics_provider_with_consumers_no_unused_warning() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -4374,6 +4438,8 @@ fn diagnostics_stale_consumer_with_successful_template_rendering() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -4450,6 +4516,8 @@ fn hover_consumer_with_transformers_shows_transformed_content() {
 		},
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: "\n\n  Hello world!  \n\n".to_string(),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -4535,6 +4603,8 @@ fn completion_lists_all_providers() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello!\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 	providers.insert(
@@ -4550,6 +4620,8 @@ fn completion_lists_all_providers() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nInstall it.\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -4596,6 +4668,8 @@ fn code_action_with_successful_template_rendering() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -4686,6 +4760,8 @@ fn hover_provider_shows_raw_content_with_template_syntax() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -4753,6 +4829,8 @@ fn diagnostics_multiple_blocks_mixed_states() {
 			},
 			file: PathBuf::from("/tmp/test/template.t.md"),
 			content: "\n\nHello!\n\n".to_string(),
+			namespace: None,
+			origin: TemplateOrigin::Local,
 		},
 	);
 
@@ -4895,6 +4973,8 @@ fn make_args_test_state(consumer_arg: &str, consumer_body: &str) -> (WorkspaceSt
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let consumer_uri = "file:///tmp/test/readme.md"
@@ -5114,6 +5194,8 @@ fn references_from_provider_returns_provider_and_consumers() {
 		block: provider_block.clone(),
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -5374,6 +5456,8 @@ fn rename_consumer_renames_both_tags_in_open_document() {
 		block: provider_block,
 		file: PathBuf::from("/tmp/test/template.t.md"),
 		content: extract_content_between_tags(provider_template, &provider_blocks[0]),
+		namespace: None,
+		origin: TemplateOrigin::Local,
 	};
 
 	let mut providers = HashMap::new();
@@ -6310,6 +6394,8 @@ fn rename_reads_unopened_provider_and_consumer_files_from_disk() {
 					block: provider_block.clone(),
 					file: provider_path.clone(),
 					content: extract_content_between_tags(provider_doc, &provider_block),
+					namespace: None,
+					origin: TemplateOrigin::Local,
 				},
 			)]),
 			vec![
@@ -7052,5 +7138,175 @@ fn serve_io_handles_content_length_lsp_session() {
 			.iter()
 			.any(|f| f.get("id") == Some(&serde_json::json!(2))),
 		"missing shutdown response: {frames:?}"
+	);
+}
+
+#[test]
+fn namespace_mounted_provider_lsp_navigation_completions_and_rename() {
+	let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	let root = tmp.path();
+	std::fs::create_dir_all(root.join(".templates/cli")).unwrap_or_else(|e| panic!("mkdir: {e}"));
+	std::fs::create_dir_all(root.join(".templates/lsp")).unwrap_or_else(|e| panic!("mkdir: {e}"));
+	std::fs::write(
+		root.join("mdt.toml"),
+		"[templates.namespaces]\ncli = { path = \".templates/cli\", vars = { tool = \"mdt\" } \
+		 }\nlsp = \".templates/lsp\"\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+
+	let cli_path = root.join(".templates/cli/docs.t.md");
+	let cli_content = "<!-- {@install} -->\nInstall {{ tool }} CLI\n<!-- {/install} -->\n";
+	std::fs::write(&cli_path, cli_content).unwrap_or_else(|e| panic!("write: {e}"));
+
+	let lsp_path = root.join(".templates/lsp/docs.t.md");
+	let lsp_content = "<!-- {@install} -->\nInstall LSP\n<!-- {/install} -->\n";
+	std::fs::write(&lsp_path, lsp_content).unwrap_or_else(|e| panic!("write: {e}"));
+
+	let readme_path = root.join("README.md");
+	let readme_content =
+		"<!-- {=cli.install} -->\nInstall mdt CLI\n<!-- {/cli.install} -->\n<!-- {=cli.\n";
+	std::fs::write(&readme_path, readme_content).unwrap_or_else(|e| panic!("write: {e}"));
+
+	let mut state = WorkspaceState {
+		root: Some(root.to_path_buf()),
+		documents: HashMap::new(),
+		ctx: empty_project_context(),
+	};
+	state.rescan_project();
+
+	let cli_uri = path_to_uri(&cli_path).unwrap_or_else(|| panic!("cli uri"));
+	let lsp_uri = path_to_uri(&lsp_path).unwrap_or_else(|| panic!("lsp uri"));
+	let readme_uri = path_to_uri(&readme_path).unwrap_or_else(|| panic!("readme uri"));
+
+	state.parse_document(&cli_uri, cli_content.to_string());
+	state.parse_document(&lsp_uri, lsp_content.to_string());
+	state.parse_document(&readme_uri, readme_content.to_string());
+
+	// 1. No false duplicate conflict between `cli.install` and `lsp.install`
+	let cli_diags = compute_diagnostics(&state, &cli_uri);
+	assert!(
+		cli_diags.iter().all(|d| !d.message.contains("Duplicate")),
+		"unexpected duplicate diagnostic: {cli_diags:?}"
+	);
+
+	// 2. Dot-prefixed completions after `{=cli.` filter to `cli.*` and carry `text_edit`
+	let completions = compute_completions(
+		&state,
+		&readme_uri,
+		Position {
+			line: 3,
+			character: 12,
+		},
+	);
+	assert_eq!(completions.len(), 1, "completions: {completions:?}");
+	assert_eq!(completions[0].label, "cli.install");
+	assert!(
+		completions[0].text_edit.is_some(),
+		"expected text_edit for dot-prefixed completion"
+	);
+
+	// 3. Hover on consumer renders namespace vars & shows namespace info
+	let hover = compute_hover(
+		&state,
+		&readme_uri,
+		Position {
+			line: 0,
+			character: 10,
+		},
+	)
+	.unwrap_or_else(|| panic!("expected hover"));
+	let HoverContents::Markup(markup) = hover.contents else {
+		panic!("expected markup hover");
+	};
+	assert!(
+		markup.value.contains("Install mdt CLI"),
+		"hover: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("**Namespace:** `cli`"),
+		"hover: {}",
+		markup.value
+	);
+
+	// 4. Go-to-definition from mounted provider jumps to `cli.install` consumer
+	let goto = compute_goto_definition(
+		&state,
+		&cli_uri,
+		Position {
+			line: 0,
+			character: 8,
+		},
+	);
+	assert!(
+		goto.is_some(),
+		"expected goto-definition from mounted provider"
+	);
+
+	// 5. References from mounted provider finds provider + consumer
+	let refs = compute_references(
+		&state,
+		&cli_uri,
+		Position {
+			line: 0,
+			character: 8,
+		},
+	)
+	.unwrap_or_else(|| panic!("expected references"));
+	assert_eq!(refs.len(), 2, "refs: {refs:?}");
+
+	// 6. Rename from mounted provider edits leaf (`setup`) in `.t.md` and qualified (`cli.setup`) in consumer!
+	let edit = compute_rename(
+		&state,
+		&cli_uri,
+		Position {
+			line: 0,
+			character: 8,
+		},
+		"setup",
+	)
+	.unwrap_or_else(|| panic!("expected rename edit"));
+	let changes = edit.changes.unwrap_or_else(|| panic!("expected changes"));
+	assert_eq!(changes[&cli_uri][0].new_text, "setup");
+	assert_eq!(changes[&cli_uri][1].new_text, "setup");
+	assert_eq!(changes[&readme_uri][0].new_text, "cli.setup");
+	assert_eq!(changes[&readme_uri][1].new_text, "cli.setup");
+
+	// 7. Incremental save of mounted `.t.md` keeps qualified key in `ctx.project.providers`
+	let updated_cli = "<!-- {@setup} -->\nNew CLI setup\n<!-- {/setup} -->\n";
+	state.parse_document(&cli_uri, updated_cli.to_string());
+	state.update_document_in_project(&cli_uri);
+	assert!(state.ctx.project.providers.contains_key("cli.setup"));
+	assert!(!state.ctx.project.providers.contains_key("cli.install"));
+	assert!(!state.ctx.project.providers.contains_key("setup"));
+
+	// 8. External/remote providers refuse prepare_rename and rename
+	if let Some(entry) = state.ctx.project.providers.get_mut("cli.setup") {
+		entry.origin = TemplateOrigin::Remote;
+	}
+	assert!(
+		compute_prepare_rename(
+			&state,
+			&cli_uri,
+			Position {
+				line: 0,
+				character: 8,
+			},
+		)
+		.is_none(),
+		"prepare_rename must refuse remote providers"
+	);
+	assert!(
+		compute_rename(
+			&state,
+			&cli_uri,
+			Position {
+				line: 0,
+				character: 8,
+			},
+			"blocked",
+		)
+		.is_none(),
+		"rename must refuse remote providers"
 	);
 }

@@ -34,6 +34,42 @@ pub(crate) struct NameMatch {
 /// Match the provider `name` against the requested `query` name, or `None`
 /// when they are unrelated.
 pub(crate) fn match_name(query: &str, name: &str) -> Option<NameMatch> {
+	let full = match_name_direct(query, name);
+	if query.contains('.') {
+		return full;
+	}
+
+	let leaf_match = name.rsplit_once('.').and_then(|(_, leaf)| {
+		match_name_direct(query, leaf).map(|m| {
+			// Keep an un-namespaced exact match ranked ahead of a namespaced
+			// leaf match.
+			let kind = if m.kind == MatchKind::Exact {
+				MatchKind::Normalized
+			} else {
+				m.kind
+			};
+			NameMatch {
+				kind,
+				distance: m.distance,
+			}
+		})
+	});
+
+	match (full, leaf_match) {
+		(Some(a), Some(b)) => {
+			if (a.kind, a.distance) <= (b.kind, b.distance) {
+				Some(a)
+			} else {
+				Some(b)
+			}
+		}
+		(Some(a), None) => Some(a),
+		(None, Some(b)) => Some(b),
+		(None, None) => None,
+	}
+}
+
+fn match_name_direct(query: &str, name: &str) -> Option<NameMatch> {
 	if query == name {
 		return Some(NameMatch {
 			kind: MatchKind::Exact,

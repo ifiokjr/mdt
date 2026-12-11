@@ -20,6 +20,7 @@ use mdt_cli::AssistOutputFormat;
 use mdt_cli::Assistant;
 use mdt_cli::Commands;
 use mdt_cli::DoctorOutputFormat;
+use mdt_cli::FetchOutputFormat;
 use mdt_cli::HookCommand;
 use mdt_cli::InfoOutputFormat;
 use mdt_cli::ListOutputFormat;
@@ -29,14 +30,17 @@ use mdt_cli::UpdateOutputFormat;
 use mdt_core::BlockType;
 use mdt_core::MdtConfig;
 use mdt_core::MdtError;
+use mdt_core::RemoteFetchOptions;
 use mdt_core::TemplateWarning;
 use mdt_core::UpdateScope;
+use mdt_core::block_matches_pattern;
 use mdt_core::check_project;
 use mdt_core::compute_updates;
 use mdt_core::doctor::DoctorStatus;
 use mdt_core::doctor::display_path;
 use mdt_core::doctor::orphan_description;
 use mdt_core::doctor::sorted_render_errors;
+use mdt_core::fetch_remote_namespaces;
 use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ProjectDiagnostic;
@@ -44,7 +48,7 @@ use mdt_core::project::ValidationOptions;
 use mdt_core::project::normalize_lexically;
 use mdt_core::project::relative_display_path;
 use mdt_core::project::resolve_root as resolve_root_path;
-use mdt_core::project::scan_project_with_config;
+use mdt_core::project::scan_project_with_config_and_remote_options;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::write_updates;
 
@@ -181,6 +185,7 @@ fn main() {
 		Commands::Init
 		| Commands::Check { .. }
 		| Commands::Update { .. }
+		| Commands::Fetch { .. }
 		| Commands::List { .. }
 		| Commands::Info { .. }
 		| Commands::Doctor { .. }
@@ -196,6 +201,7 @@ fn main() {
 		args.command,
 		Commands::Check { .. }
 			| Commands::Update { .. }
+			| Commands::Fetch { .. }
 			| Commands::List { .. }
 			| Commands::Info { .. }
 			| Commands::Doctor { .. }
@@ -221,9 +227,25 @@ fn main() {
 				watch,
 				ref block,
 				ref file,
+				refresh,
 				format,
-			} => run_update_with_root(&args, root_ref(), dry_run, watch, block, file, format),
-			Commands::List { format } => run_list(&args, root_ref(), format),
+			} => {
+				run_update_with_root(
+					&args,
+					root_ref(),
+					dry_run,
+					watch,
+					block,
+					file,
+					refresh,
+					format,
+				)
+			}
+			Commands::Fetch { frozen, format } => run_fetch(&args, root_ref(), frozen, format),
+			Commands::List {
+				ref namespace,
+				format,
+			} => run_list(&args, root_ref(), namespace.as_deref(), format),
 			Commands::Info { format } => run_info(&args, root_ref(), format),
 			Commands::Doctor { format } => run_doctor(&args, root_ref(), format),
 			Commands::Assist { assistant, format } => run_assist(assistant, format),
@@ -444,8 +466,25 @@ fn validation_options(args: &MdtCli) -> ValidationOptions {
 	}
 }
 
+fn remote_options_from_args(args: &MdtCli, refresh: bool) -> RemoteFetchOptions {
+	RemoteFetchOptions {
+		offline: args.offline,
+		refresh,
+		frozen: false,
+	}
+}
+
 fn scan(args: &MdtCli, root: &Path) -> Result<ProjectContext, Box<dyn std::error::Error>> {
-	let ctx = scan_project_with_config(root)?;
+	scan_with_refresh(args, root, false)
+}
+
+fn scan_with_refresh(
+	args: &MdtCli,
+	root: &Path,
+	refresh: bool,
+) -> Result<ProjectContext, Box<dyn std::error::Error>> {
+	let ctx =
+		scan_project_with_config_and_remote_options(root, remote_options_from_args(args, refresh))?;
 
 	if args.verbose {
 		println!(
@@ -1251,9 +1290,10 @@ fn run_update(
 	format: UpdateOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let root = resolve_root(args);
-	run_update_with_root(args, &root, dry_run, watch, blocks, files, format)
+	run_update_with_root(args, &root, dry_run, watch, blocks, files, false, format)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_update_with_root(
 	args: &MdtCli,
 	root: &Path,
@@ -1261,9 +1301,10 @@ fn run_update_with_root(
 	watch: bool,
 	blocks: &[String],
 	files: &[PathBuf],
+	refresh: bool,
 	format: UpdateOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let status = run_update_once(args, root, dry_run, blocks, files, format)?;
+	let status = run_update_once(args, root, dry_run, blocks, files, refresh, format)?;
 
 	if !watch {
 		match status {
@@ -1281,7 +1322,7 @@ fn run_update_with_root(
 	let _watcher = spawn_watcher(root, tx)?;
 
 	watch_loop(&mut rx, "updating", || {
-		run_update_once(args, root, false, blocks, files, format).map(|_| ())
+		run_update_once(args, root, false, blocks, files, false, format).map(|_| ())
 	});
 
 	Ok(())
@@ -1436,15 +1477,17 @@ fn orphan_json_entries(ctx: &ProjectContext, root: &Path) -> Vec<serde_json::Val
 
 /// Run a single update. Returns [`UpdateStatus::PartialFailure`] when some
 /// consumers could not be updated because their provider failed to render.
+#[allow(clippy::too_many_arguments)]
 fn run_update_once(
 	args: &MdtCli,
 	root: &Path,
 	dry_run: bool,
 	blocks: &[String],
 	files: &[PathBuf],
+	refresh: bool,
 	format: UpdateOutputFormat,
 ) -> Result<UpdateStatus, Box<dyn std::error::Error>> {
-	let ctx = match (scan(args, root), format) {
+	let ctx = match (scan_with_refresh(args, root, refresh), format) {
 		(Ok(ctx), _) => ctx,
 		(Err(error), UpdateOutputFormat::Text) => return Err(error),
 		// Machine output reports scan failures (bad config, duplicate
@@ -1653,12 +1696,72 @@ fn run_update_once(
 	})
 }
 
+fn run_fetch(
+	args: &MdtCli,
+	root: &Path,
+	frozen: bool,
+	format: FetchOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+	let options = RemoteFetchOptions {
+		offline: args.offline,
+		refresh: !args.offline && !frozen,
+		frozen,
+	};
+	let report = fetch_remote_namespaces(root, options)?;
+
+	match format {
+		FetchOutputFormat::Json => {
+			println!("{}", serde_json::to_string_pretty(&report)?);
+		}
+		FetchOutputFormat::Text => {
+			if report.namespaces.is_empty() {
+				println!("No remote template namespaces configured.");
+				return Ok(());
+			}
+			for entry in &report.namespaces {
+				let status = if entry.from_cache {
+					"cached"
+				} else {
+					"fetched"
+				};
+				let pin = entry
+					.resolved_rev
+					.as_deref()
+					.map(|r| format!(" @{}", &r[..r.len().min(12)]))
+					.or_else(|| {
+						entry
+							.sha256
+							.as_deref()
+							.map(|s| format!(" sha256:{}", &s[..s.len().min(12)]))
+					})
+					.unwrap_or_default();
+				println!(
+					"  {} [{}] {}{} ({})",
+					styled!(stdout, &entry.namespace, bold),
+					entry.kind,
+					entry.source,
+					pin,
+					status
+				);
+			}
+			if report.lockfile_updated {
+				if let Some(lockfile) = &report.lockfile_path {
+					println!("Updated {lockfile}.");
+				}
+			}
+		}
+	}
+
+	Ok(())
+}
+
 /// List every block. Validation errors are reported but never hide the
 /// listing — it is the tool for diagnosing them — and still exit with
 /// status 2 afterwards.
 fn run_list(
 	args: &MdtCli,
 	root: &Path,
+	namespace_filter: Option<&str>,
 	format: ListOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	use std::io::Write as _;
@@ -1667,6 +1770,13 @@ fn run_list(
 	let has_errors = match format {
 		ListOutputFormat::Text => report_diagnostics(args, &ctx, root),
 		ListOutputFormat::Json => has_error_diagnostics(args, &ctx),
+	};
+
+	let filter_pattern = namespace_filter.map(|ns| format!("{ns}.*"));
+	let matches_ns = |name: &str| {
+		filter_pattern
+			.as_deref()
+			.is_none_or(|pattern| block_matches_pattern(name, pattern))
 	};
 
 	if matches!(format, ListOutputFormat::Json) {
@@ -1688,20 +1798,34 @@ fn run_list(
 			}
 		}
 
-		let mut provider_names: Vec<_> = ctx.project.providers.keys().collect();
+		let mut provider_names: Vec<_> = ctx
+			.project
+			.providers
+			.keys()
+			.filter(|name| matches_ns(name))
+			.collect();
 		provider_names.sort();
 
 		let providers: Vec<_> = provider_names
 			.into_iter()
 			.map(|name| {
 				let entry = &ctx.project.providers[name];
-				serde_json::json!({
+				let mut obj = serde_json::json!({
 					"name": name,
 					"file": relative_display_path(&entry.file, root),
 					"line": entry.block.opening.start.line,
 					"column": entry.block.opening.start.column,
 					"consumers": consumer_counts.get(name.as_str()).copied().unwrap_or(0),
-				})
+				});
+				if let Some(map) = obj.as_object_mut() {
+					if let Some(ns) = &entry.namespace {
+						map.insert("namespace".to_string(), serde_json::json!(ns));
+					}
+					if entry.origin != mdt_core::TemplateOrigin::Local {
+						map.insert("origin".to_string(), serde_json::json!(entry.origin));
+					}
+				}
+				obj
 			})
 			.collect();
 
@@ -1709,6 +1833,7 @@ fn run_list(
 			.project
 			.consumers
 			.iter()
+			.filter(|consumer| matches_ns(&consumer.block.name))
 			.map(|consumer| {
 				let (kind, status) = match consumer.block.r#type {
 					BlockType::Consumer => {
@@ -1742,8 +1867,8 @@ fn run_list(
 			"providers": providers,
 			"consumers": consumers,
 			"summary": {
-				"providers": ctx.project.providers.len(),
-				"consumers": ctx.project.consumers.len(),
+				"providers": providers.len(),
+				"consumers": consumers.len(),
 			},
 			"diagnostics": diagnostics,
 		});
@@ -1759,7 +1884,22 @@ fn run_list(
 	let stdout = std::io::stdout();
 	let mut out = std::io::BufWriter::new(stdout.lock());
 
-	if ctx.project.providers.is_empty() && ctx.project.consumers.is_empty() {
+	let mut provider_names: Vec<_> = ctx
+		.project
+		.providers
+		.keys()
+		.filter(|name| matches_ns(name))
+		.collect();
+	provider_names.sort();
+
+	let filtered_consumers: Vec<_> = ctx
+		.project
+		.consumers
+		.iter()
+		.filter(|consumer| matches_ns(&consumer.block.name))
+		.collect();
+
+	if provider_names.is_empty() && filtered_consumers.is_empty() {
 		writeln!(out, "No provider or consumer blocks found.")?;
 		out.flush()?;
 
@@ -1771,7 +1911,7 @@ fn run_list(
 	}
 
 	// Providers
-	if !ctx.project.providers.is_empty() {
+	if !provider_names.is_empty() {
 		writeln!(out, "{}", styled!(stdout, "Providers:", bold))?;
 		// One pass over consumers instead of a scan per provider.
 		let mut consumer_counts: HashMap<&str, usize> = HashMap::new();
@@ -1784,11 +1924,8 @@ fn run_list(
 			}
 		}
 
-		let mut names: Vec<_> = ctx.project.providers.keys().collect();
-		names.sort();
-
-		for name in names {
-			let entry = &ctx.project.providers[name];
+		for name in &provider_names {
+			let entry = &ctx.project.providers[*name];
 			let rel = relative_display_path(&entry.file, root);
 			let line = entry.block.opening.start.line;
 			let consumer_count = consumer_counts.get(name.as_str()).copied().unwrap_or(0);
@@ -1797,14 +1934,14 @@ fn run_list(
 	}
 
 	// Consumers
-	if !ctx.project.consumers.is_empty() {
-		if !ctx.project.providers.is_empty() {
+	if !filtered_consumers.is_empty() {
+		if !provider_names.is_empty() {
 			writeln!(out)?;
 		}
 
 		writeln!(out, "{}", styled!(stdout, "Consumers:", bold))?;
 
-		for consumer in &ctx.project.consumers {
+		for consumer in &filtered_consumers {
 			let rel = relative_display_path(&consumer.file, root);
 
 			let (sigil, status) = match consumer.block.r#type {
@@ -1841,8 +1978,8 @@ fn run_list(
 	writeln!(
 		out,
 		"\n{} provider(s), {} consumer(s)",
-		ctx.project.providers.len(),
-		ctx.project.consumers.len()
+		provider_names.len(),
+		filtered_consumers.len()
 	)?;
 	out.flush()?;
 
@@ -1874,7 +2011,11 @@ fn run_info(
 	format: InfoOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
-	let report = mdt_core::info::info_report(root, &options)?;
+	let report = mdt_core::info::info_report_with_remote_options(
+		root,
+		&options,
+		remote_options_from_args(args, false),
+	)?;
 
 	let configured_template_dirs_display = if report.templates.configured_dirs.is_empty() {
 		"default scan (*.t.md)".to_string()
@@ -1919,6 +2060,27 @@ fn run_info(
 				"Canonical hints",
 				report.templates.canonical_hints.join(", "),
 			);
+			if !report.templates.namespaces.is_empty() {
+				print_field("Namespaces", report.templates.namespaces.len());
+				for ns in &report.templates.namespaces {
+					let mut details = format!("{} [{}] -> {}", ns.namespace, ns.kind, ns.location);
+					if let Some(rev) = &ns.resolved_rev {
+						let short = &rev[..rev.len().min(12)];
+						details.push_str(" (");
+						details.push_str(short);
+						details.push(')');
+					} else if let Some(sha) = &ns.sha256 {
+						let short = &sha[..sha.len().min(12)];
+						details.push_str(" (sha256:");
+						details.push_str(short);
+						details.push(')');
+					}
+					if let Some(cached) = ns.cached {
+						details.push_str(if cached { " [cached]" } else { " [not cached]" });
+					}
+					println!("{:<28} {details}", "namespace");
+				}
+			}
 			if report.templates.discovered_files.is_empty() {
 				print_field("Discovered files", "none");
 			} else {
@@ -2033,7 +2195,11 @@ fn run_doctor(
 	format: DoctorOutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
-	let report = mdt_core::doctor::doctor_report(root, &options);
+	let report = mdt_core::doctor::doctor_report_with_remote_options(
+		root,
+		&options,
+		remote_options_from_args(args, false),
+	);
 
 	match format {
 		DoctorOutputFormat::Json => {

@@ -53,7 +53,7 @@ pub struct MdtCli {
 	pub ignore_unused_blocks: bool,
 
 	/// Ignore markdown comments that look like mdt tags but cannot be parsed
-	/// (for example `{ @name }` or `{=my.block}`).
+	/// (for example `{ @name }` or `{=my/block}`).
 	#[arg(long, global = true, default_value_t = false)]
 	pub ignore_invalid_names: bool,
 
@@ -61,6 +61,11 @@ pub struct MdtCli {
 	/// errors.
 	#[arg(long, global = true, default_value_t = false)]
 	pub ignore_invalid_transformers: bool,
+
+	/// Do not access the network when resolving remote `[templates.namespaces]`
+	/// entries; fail if a required remote template is not already cached.
+	#[arg(long, global = true, default_value_t = false)]
+	pub offline: bool,
 }
 
 #[derive(Subcommand)]
@@ -128,9 +133,9 @@ pub enum Commands {
 		#[arg(long, default_value_t = false)]
 		watch: bool,
 
-		/// Only update consumers of the named block. Repeatable; an update
-		/// with `--block a --block b` syncs consumers of both names. Unknown
-		/// names are an error listing the closest existing ones.
+		/// Only update consumers of the named block or namespace wildcard
+		/// (for example `--block cli.install` or `--block "cli.*"`).
+		/// Repeatable; unknown names or empty wildcards are an error.
 		#[arg(long, value_name = "NAME")]
 		block: Vec<String>,
 
@@ -139,10 +144,28 @@ pub enum Commands {
 		/// root; a path matching no scanned file with consumers is an error.
 		#[arg(long, value_name = "PATH")]
 		file: Vec<PathBuf>,
+
+		/// Re-fetch cached remote `[templates.namespaces]` sources before
+		/// updating.
+		#[arg(long, default_value_t = false, conflicts_with = "offline")]
+		refresh: bool,
+
 		/// Output format for update results. Use `text` for human-readable
 		/// output or `json` for programmatic consumption.
 		#[arg(long, value_enum, default_value_t = UpdateOutputFormat::Text)]
 		format: UpdateOutputFormat,
+	},
+	/// Fetch and cache remote `[templates.namespaces]` sources (Git repos and
+	/// HTTP(S) URLs) and update `mdt.lock`.
+	Fetch {
+		/// Require every remote namespace to match an existing `mdt.lock`
+		/// entry without modifying `mdt.lock`.
+		#[arg(long, default_value_t = false)]
+		frozen: bool,
+
+		/// Output format for fetch results.
+		#[arg(long, value_enum, default_value_t = FetchOutputFormat::Text)]
+		format: FetchOutputFormat,
 	},
 	/// List all provider and consumer blocks in the project.
 	///
@@ -150,6 +173,10 @@ pub enum Commands {
 	/// found across the project, along with file paths and block names. Useful
 	/// for auditing template coverage and discovering orphaned consumers.
 	List {
+		/// Only list blocks in the given namespace (for example `--namespace cli`).
+		#[arg(long, value_name = "NAMESPACE")]
+		namespace: Option<String>,
+
 		/// Output format for list results. Use `text` for human-readable
 		/// output or `json` for programmatic consumption.
 		#[arg(long, value_enum, default_value_t = ListOutputFormat::Text)]
@@ -281,6 +308,14 @@ pub enum UpdateOutputFormat {
 	/// JSON output for programmatic consumption, with `ok`, `dry_run`,
 	/// `updated_blocks`, `updated_files`, `errors` (render errors), `orphans`,
 	/// `warnings` (undefined template variables), and `diagnostics`.
+	Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FetchOutputFormat {
+	/// Human-readable text output.
+	Text,
+	/// JSON output for programmatic consumption.
 	Json,
 }
 

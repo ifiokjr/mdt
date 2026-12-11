@@ -46,8 +46,8 @@ npm install acme-http
 
 After `mdt update` the consumer contains the fenced command. Rules:
 
-- Names match `[A-Za-z_][A-Za-z0-9_-]*` and are case-sensitive. The sigil must follow `{` directly: `{@name}` works, `{ @name }` is not a tag (reported as an invalid tag in markdown; in code comments its leftover closing tag is reported as unmatched).
-- Provider names are unique across the project. A `{@name}` outside a `*.t.md` file is ignored (with a warning).
+- Names are dot-separated `[A-Za-z_][A-Za-z0-9_-]*` segments (`ident ('.' ident)*`, e.g. `install`, `cli.install`, `org.badges.crate`) and are case-sensitive. The sigil must follow `{` directly: `{@name}` works, `{ @name }` is not a tag (reported as an invalid tag in markdown; in code comments its leftover closing tag is reported as unmatched).
+- Provider qualified names are unique across the project. A `{@name}` outside a `*.t.md` file is ignored (with a warning). Mount template directories, files, Git repos, or HTTP(S) URLs under `[templates.namespaces]` in `mdt.toml` to prevent collisions across packages or shared template libraries.
 - Blocks never nest (`mdt::nested_block`): inside a consumer, `mdt update` would overwrite the inner block; inside a provider, its tags would be copied into every consumer. Use `{{ ... }}` data in providers instead of inline blocks.
 - Inline blocks render a data value in place: `Version <!-- {~v:"{{ pkg.version }}"} -->0.0.0<!-- {/v} -->`. Use them for values inside sentences and table cells; transformer chains work in table cells too.
 - Tags inside fenced code blocks and inline code in markdown are inert examples. An example that contains its own `` ``` `` fence needs a 4-backtick outer fence, or the inner fence closes the outer one early.
@@ -89,7 +89,7 @@ export function createClient() {}
 - Complete tags inside string literals are live blocks too; exclude such files (`[exclude] patterns`). A lone closing tag inside quotes or backticks (`"<!-- {/x} -->"`) is ignored.
 - Provider text containing `*/` (a `**/*.ts` glob) closes a `/* */` comment. Escape it without writing `*/` in the tag itself: `replace:"*\u{2f}":"*\\/"`.
 
-## Data
+## Data & template namespaces
 
 ```toml
 # mdt.toml
@@ -97,9 +97,16 @@ export function createClient() {}
 pkg = "package.json" # {{ pkg.version }}
 cargo = "crates/core/Cargo.toml" # {{ cargo.package.version }}
 release = { command = "git describe --tags", format = "text" }
+
+[templates.namespaces]
+cli = ".templates/cli" # {@install} -> {=cli.install}
+org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".templates", vars = { org = "acme" }, data = ["pkg"] }
+legal = { url = "https://example.com/license.t.md", sha256 = "..." }
 ```
 
-Providers render with minijinja once `[data]` exists: `{{ pkg.version }}`, `{% if %}`, `{% for %}`, filters like `upper`/`replace`/`join`. Literal `{{ }}` in providers (GitHub Actions `${{ secrets.X }}`, Handlebars) must be wrapped in `{% raw %}...{% endraw %}`. Text sources drop one trailing newline. Prefer data over hardcoded versions — they never go stale.
+- Providers render with minijinja once `[data]` (or namespace `vars` or block arguments) exists: `{{ pkg.version }}`, `{% if %}`, `{% for %}`, filters like `upper`/`replace`/`join`. Literal `{{ }}` in providers (GitHub Actions `${{ secrets.X }}`, Handlebars) must be wrapped in `{% raw %}...{% endraw %}`. Text sources drop one trailing newline. Prefer data over hardcoded versions — they never go stale.
+- `[templates.namespaces]` supports local paths/files, Git repos (`git`, `rev`/`tag`/`branch`, `path`), and HTTP(S) URLs (`url`, `sha256`), each with optional scoped `vars` (`[data]` < `vars` < block args) and optional `data` allowlist. Remote sources cache in `.mdt/cache/templates/` and pin in `mdt.lock` (`mdt fetch [--frozen]`, `mdt --offline`, `mdt update --refresh`).
+- Wildcards (`cli.*`, `*`) work in `[exclude] blocks`, `mdt update --block`, and MCP `mdt_update`; filter listings with `mdt list --namespace cli`.
 
 ## Formatters
 
@@ -140,31 +147,31 @@ patterns = ["**/*.rs"]
 - run: npx -y @m-d-t/cli@<version> check --format github
 ```
 
-Exit codes: `0` in sync; `1` stale, orphan (consumer with no provider), or render error; `2` validation or config error (unclosed, unmatched, or nested tags, invalid tags, unknown transformers, duplicate providers, bad `mdt.toml`).
+Exit codes: `0` in sync; `1` stale, orphan (consumer with no provider), or render error; `2` validation or config error (unclosed, unmatched, or nested tags, invalid tags, unknown transformers, duplicate providers, bad `mdt.toml`). With remote `[templates.namespaces]`, commit `mdt.lock` and run `mdt fetch --frozen` before `mdt check --offline`.
 
-**Monorepos.** Every directory with its own `mdt.toml` is a separate project that the parent skips silently — run `mdt check --path <dir>` for each in CI. Without `--path`, mdt uses the nearest ancestor directory with an `mdt.toml` inside the git repository, so it works from any subdirectory. To reuse the root's providers in a sub-project, add `[templates] paths = ["../../.templates"]` and redeclare every `[data]` namespace they use (paths may start with `../`); without `[data]`, `{{ pkg.version }}` is copied literally (mdt warns).
+**Monorepos.** Every directory with its own `mdt.toml` is a separate project that the parent skips silently — run `mdt check --path <dir>` for each in CI. Without `--path`, mdt uses the nearest ancestor directory with an `mdt.toml` inside the git repository, so it works from any subdirectory. To reuse the root's providers in a sub-project, add `[templates] paths = ["../../.templates"]` or mount them under `[templates.namespaces]` with optional `vars`/`data` allowlist, and redeclare every `[data]` namespace they use (paths may start with `../`); without `[data]`, `{{ pkg.version }}` is copied literally (mdt warns).
 
 ## When `mdt check` fails
 
 | Output                                                | Fix                                                                                    |
 | ----------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `consumer block(s) are out of date`                   | `mdt update` (edit the provider if the synced text is wrong)                           |
-| `has no provider (did you mean ...?)`                 | Fix the name, or move the provider into a `*.t.md` file                                |
+| `has no provider (did you mean ...?)`                 | Fix the name (or namespace prefix), or move the provider into a `*.t.md` file          |
 | `missing closing tag` + `has no matching opening tag` | One tag is misspelled — make the names match; don't just add the suggested closing tag |
 | `looks like an mdt tag but cannot be parsed`          | Remove the space after `{` or fix the name                                             |
 | `is inside consumer`                                  | Move the inner block out                                                               |
 | `unknown field` in `mdt.toml`                         | Typo in a config key — unknown keys are rejected                                       |
 | Render error                                          | Fix the provider template; other consumers still update                                |
 
-`mdt list` shows every block with `file:line` and `[linked]`/`[orphan]`/`[inline]`, even when there are errors. `mdt doctor` gives health checks with hints. `mdt check --format json` returns `ok`, `stale`, `stale_files`, `orphans`, `errors`, and `diagnostics` with locations.
+`mdt list [--namespace <NS>]` shows every block with `file:line` and `[linked]`/`[orphan]`/`[inline]`, even when there are errors. `mdt doctor` gives health checks with hints. `mdt check --format json` returns `ok`, `stale`, `stale_files`, `orphans`, `errors`, and `diagnostics` with locations.
 
 ## Config at a glance
 
-`mdt.toml` (or `.mdt.toml`, `.config/mdt.toml`); unknown keys are errors. Default padding puts content on the line after the opening tag and the closing tag on its own line; `[padding] before/after` adds blank lines (`false` = inline). `[exclude] patterns` (gitignore syntax; negate with `dir/*` + `!dir/keep.md`), `[exclude] blocks` (removes those names entirely — their consumers are never filled or checked), `[include] patterns` (adds files), `[templates] paths` (adds `*.t.md` directories, e.g. a shared `../../.templates`), `[check]`, `[[formatters]]`, `max_file_size`, `disable_gitignore`. `.gitignore` rules apply like git. Gitignore the `.mdt/` cache.
+`mdt.toml` (or `.mdt.toml`, `.config/mdt.toml`); unknown keys are errors. Default padding puts content on the line after the opening tag and the closing tag on its own line; `[padding] before/after` adds blank lines (`false` = inline). `[exclude] patterns` (gitignore syntax; negate with `dir/*` + `!dir/keep.md`), `[exclude] blocks` (block names or `ns.*` wildcards ignored everywhere), `[include] patterns` (adds files), `[templates] paths` (global `*.t.md` directories), `[templates.namespaces]` (local, Git, or HTTP(S) namespaced mounts with `vars` and `data` allowlist), `[check]`, `[[formatters]]`, `max_file_size`, `disable_gitignore`. `.gitignore` rules apply like git. Gitignore `.mdt/` and commit `mdt.lock`.
 
 ## Agents
 
 - `mdt skill --install .claude/skills` (or `.agents/skills`, `.pi/skills`, `.github/skills`) installs this skill for a project; `mdt assist <claude|cursor|copilot|pi|generic>` prints MCP setup for each client.
-- MCP server (`mdt mcp`): `mdt_find_reuse` (call before creating a provider), `mdt_list`, `mdt_check`, `mdt_update` (`dry_run`, `block_names` for scoped updates), `mdt_doctor`, `mdt_info`, `mdt_preview`, `mdt_get_block`, `mdt_init`. Responses are JSON with `ok`, `action`, and `summary`.
+- MCP server (`mdt mcp`): `mdt_find_reuse` (call before creating a provider), `mdt_list`, `mdt_check`, `mdt_update` (`dry_run`, `block_names` supporting `ns.*` wildcards), `mdt_doctor`, `mdt_info`, `mdt_preview`, `mdt_get_block`, `mdt_init`. Responses are JSON with `ok`, `action`, and `summary`.
 
 For the full reference — every config key, padding rules, transformer details, diagnostics, and JSON output — run `mdt skill --reference` or read [REFERENCE.md](REFERENCE.md).

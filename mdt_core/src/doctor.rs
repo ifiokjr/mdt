@@ -16,6 +16,7 @@ use crate::MdtConfig;
 use crate::check_project;
 use crate::project::ConsumerEntry;
 use crate::project::DiagnosticKind;
+use crate::project::NamespaceRenderConfig;
 use crate::project::ProjectContext;
 use crate::project::ProviderEntry;
 use crate::project::ScanOptions;
@@ -24,6 +25,7 @@ use crate::project::inspect_project_cache;
 use crate::project::relative_display_path;
 use crate::project::scan_project_with_options;
 use crate::project::suggest_similar_provider_names;
+use crate::remote::RemoteFetchOptions;
 
 /// Format a path for user-facing output.
 ///
@@ -243,6 +245,16 @@ pub fn diagnostic_help(kind: &DiagnosticKind) -> String {
 /// parser diagnostics. The report is data only; rendering it is up to the
 /// caller.
 pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
+	doctor_report_with_remote_options(root, options, RemoteFetchOptions::default())
+}
+
+/// Run every `mdt doctor` check against `root` with explicit remote fetch
+/// options (`--offline`, `--refresh`, `--frozen`).
+pub fn doctor_report_with_remote_options(
+	root: &Path,
+	options: &ValidationOptions,
+	remote_options: RemoteFetchOptions,
+) -> DoctorReport {
 	let mut checks = Vec::new();
 
 	let (config_path, config, config_error) = match MdtConfig::load_with_path(root) {
@@ -403,11 +415,70 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 		);
 	}
 
-	let scan_options = ScanOptions::from_config(config.as_ref());
+	let mut scan_options = ScanOptions::from_config(config.as_ref());
+	scan_options.remote_options = remote_options;
 	// Block checks scan without loading `[data]`, so a broken data file does
 	// not hide unrelated block problems.
 	let scanned_project = match scan_project_with_options(root, &scan_options) {
 		Ok(project) => {
+			if let Some(cfg) = config.as_ref() {
+				let remote_namespaces: Vec<_> = cfg
+					.templates
+					.namespaces
+					.iter()
+					.filter(|(_, src)| src.is_remote())
+					.collect();
+				if !remote_namespaces.is_empty() {
+					let locked = crate::remote::load_lockfile(root).ok().flatten();
+					let unlocked: Vec<&str> = remote_namespaces
+						.iter()
+						.filter_map(|(ns, src)| {
+							let pinned_in_config = match src {
+								crate::config::TemplateNamespaceSource::Git(g) => g.rev.is_some(),
+								crate::config::TemplateNamespaceSource::Url(u) => {
+									u.sha256.is_some()
+								}
+								_ => true,
+							};
+							let pinned_in_lock = locked
+								.as_ref()
+								.is_some_and(|l| l.namespaces.contains_key(ns.as_str()));
+							(!pinned_in_config && !pinned_in_lock).then_some(ns.as_str())
+						})
+						.collect();
+					if unlocked.is_empty() {
+						add_doctor_check(
+							&mut checks,
+							"remote_templates",
+							"Remote Templates",
+							DoctorStatus::Pass,
+							format!(
+								"{} remote template namespace(s) cached and pinned",
+								remote_namespaces.len()
+							),
+							None,
+						);
+					} else {
+						add_doctor_check(
+							&mut checks,
+							"remote_templates",
+							"Remote Templates",
+							DoctorStatus::Warn,
+							format!(
+								"{} remote template namespace(s) cached, {} unpinned: {}",
+								remote_namespaces.len(),
+								unlocked.len(),
+								unlocked.join(", ")
+							),
+							Some(
+								"run `mdt fetch` to pin resolved commits/checksums in `mdt.lock`, \
+								 or set `rev`/`sha256` in mdt.toml"
+									.to_string(),
+							),
+						);
+					}
+				}
+			}
 			add_block_checks(&mut checks, &project, root, options);
 			Ok(project)
 		}
@@ -428,8 +499,8 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 							"provider `{name}` is declared in `{first_file}` and `{second_file}`"
 						),
 						Some(
-							"rename one provider to a unique name; provider names must be \
-							 globally unique"
+							"rename one provider to a unique name or mount its directory under \
+							 `[templates.namespaces]` in mdt.toml"
 								.to_string(),
 						),
 					);
@@ -481,6 +552,7 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 			let comparison = config
 				.as_ref()
 				.map_or_else(Default::default, |c| c.check.comparison.clone());
+			let namespace_contexts = NamespaceRenderConfig::from_config(config.as_ref());
 
 			Ok(ProjectContext {
 				root: root.to_path_buf(),
@@ -491,6 +563,8 @@ pub fn doctor_report(root: &Path, options: &ValidationOptions) -> DoctorReport {
 				formatters,
 				markdown_codeblocks: scan_options.markdown_codeblocks.clone(),
 				comparison,
+				namespace_contexts,
+				template_namespaces: scan_options.template_namespaces.clone(),
 			})
 		}
 	};
