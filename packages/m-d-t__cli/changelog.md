@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 This changelog is managed by [monochange](https://github.com/ifiokjr/monochange).
 
+## [0.9.11](https://github.com/ifiokjr/mdt/releases/tag/v0.9.11) (2026-12-11)
+
+### Changed
+
+- **No package-specific changes were recorded; `@m-d-t/cli` was updated to 0.9.11 as part of group `mdt`.**
+
 ## [0.9.10](https://github.com/ifiokjr/mdt/releases/tag/v0.9.10) (2026-12-10)
 
 ### Changed
