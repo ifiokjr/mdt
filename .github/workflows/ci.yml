@@ -36,7 +36,7 @@ jobs:
       - uses: ifiokjr/monostyle@4a49eb85183756cf540c2167dacfc2193bad1dda # v0.3.29
         if: always()
         with:
-          version: 0.3.27
+          version: 0.3.29
       - name: run zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
