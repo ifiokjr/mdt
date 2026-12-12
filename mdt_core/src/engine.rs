@@ -1726,7 +1726,7 @@ fn apply_provider_table_updates(
 			Some(candidate) => normalize_line_endings(&candidate),
 			None => normalize_line_endings(&raw),
 		};
-		let (blocks, _) = parse_with_diagnostics(&base)?;
+		let (blocks, _) = parse_with_diagnostics(&base);
 		let mut result = base;
 		let mut changed = 0;
 
@@ -1956,29 +1956,9 @@ fn parse_candidate_consumer_contents(
 		.collect();
 	let normalized = normalize_line_endings(content);
 	let (blocks, _) = if is_markdown_path(file) {
-		parse_with_diagnostics(&normalized).map_err(|error| {
-			MdtError::Formatter {
-				file: file
-					.strip_prefix(&ctx.root)
-					.unwrap_or(file)
-					.display()
-					.to_string(),
-				command: formatter_commands.join(" && "),
-				reason: format!("formatter pipeline produced unparsable markdown: {error}"),
-			}
-		})?
+		parse_with_diagnostics(&normalized)
 	} else {
-		parse_source_with_diagnostics(&normalized, &ctx.markdown_codeblocks).map_err(|error| {
-			MdtError::Formatter {
-				file: file
-					.strip_prefix(&ctx.root)
-					.unwrap_or(file)
-					.display()
-					.to_string(),
-				command: formatter_commands.join(" && "),
-				reason: format!("formatter pipeline produced unparsable source comments: {error}"),
-			}
-		})?
+		parse_source_with_diagnostics(&normalized, &ctx.markdown_codeblocks)
 	};
 
 	let consumer_contents: Vec<String> = blocks

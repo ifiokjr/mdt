@@ -325,13 +325,11 @@ fn parse_document_content(
 	content: &str,
 	markdown_codeblocks: &CodeBlockFilter,
 ) -> (Vec<Block>, Vec<ParseDiagnostic>) {
-	let result = if is_markdown_path(Path::new(uri.path().as_str())) {
+	if is_markdown_path(Path::new(uri.path().as_str())) {
 		parse_with_diagnostics(content)
 	} else {
 		parse_source_with_diagnostics(content, markdown_codeblocks)
-	};
-
-	result.unwrap_or_default()
+	}
 }
 
 /// Qualify `raw` with `namespace` if present, borrowing without allocation when

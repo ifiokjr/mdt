@@ -75,7 +75,6 @@ pub use glob::GlobMatcher;
 pub use glob::GlobSet;
 pub use glob::GlobSetBuilder;
 pub use lexer::is_valid_block_name;
-pub use markdown_scanner::HtmlNode;
 pub use parser::*;
 pub use position::*;
 pub use project::*;
@@ -98,14 +97,10 @@ pub mod logging;
 mod markdown_scanner;
 
 mod parser;
-pub(crate) mod patterns;
 mod position;
 pub mod project;
 pub mod remote;
 pub mod source_scanner;
-pub(crate) mod tokens;
 
-#[cfg(test)]
-mod __fixtures;
 #[cfg(test)]
 mod __tests;

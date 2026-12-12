@@ -21,7 +21,7 @@ serde_json = { workspace = true, default-features = true }
 thiserror = { workspace = true, default-features = true }
 toml = { workspace = true, default-features = false, features = ["parse", "serde"] }
 tracing = { workspace = true, default-features = true }
-unicode-width = { workspace = true, default-features = true }
+unicode-width = { workspace = true, default-features = false }
 
 [dev-dependencies]
 insta = { workspace = true, features = ["yaml"], default-features = true }

@@ -17,7 +17,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use serde::Deserialize;
 use serde::Serialize;
 use tracing::debug;
 use tracing::instrument;
@@ -153,7 +152,7 @@ pub struct ValidationOptions {
 }
 
 /// The kind of diagnostic produced during project scanning and validation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
 	/// A block was opened but never closed.
@@ -199,7 +198,7 @@ impl DiagnosticKind {
 }
 
 /// A diagnostic produced during project scanning and validation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ProjectDiagnostic {
 	/// The file where the diagnostic was found.
 	pub file: PathBuf,
@@ -284,7 +283,7 @@ impl ProjectDiagnostic {
 }
 
 /// A scanned project containing all discovered blocks.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Project {
 	/// Provider blocks keyed by block name. Each value is the provider block
 	/// and the file path it was found in.
@@ -577,7 +576,7 @@ impl From<index_cache::CacheTelemetry> for ProjectCacheTelemetry {
 }
 
 /// Where a provider template file originated.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum TemplateOrigin {
@@ -593,7 +592,7 @@ pub enum TemplateOrigin {
 }
 
 /// A provider block with its source file and content.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ProviderEntry {
 	pub block: Block,
 	pub file: PathBuf,
@@ -601,11 +600,9 @@ pub struct ProviderEntry {
 	pub content: String,
 	/// Configured namespace mount prefix (e.g. `Some("cli")`), or `None` when
 	/// registered in the global pool.
-	#[serde(default)]
 	pub namespace: Option<String>,
 	/// Whether this provider came from inside the project, an external local
 	/// directory/file, or a remote source.
-	#[serde(default)]
 	pub origin: TemplateOrigin,
 }
 
@@ -623,7 +620,7 @@ impl ProviderEntry {
 }
 
 /// A consumer block with its source file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ConsumerEntry {
 	pub block: Block,
 	pub file: PathBuf,
@@ -1139,20 +1136,26 @@ fn parse_file_for_scan(
 	// Every tag is an HTML comment, so a file without one has nothing to
 	// parse. Checking the bytes first skips large tag-free docs cheaply and
 	// never fails on tag-free files in other encodings (legacy C sources).
-	if crate::lexer::memstr(bytes, b"<!--").is_none() {
+	let Some(first_open) = crate::lexer::find_comment_open(bytes) else {
 		return Ok(index_cache::CachedFileData {
 			providers: Vec::new(),
 			consumers: Vec::new(),
 			diagnostics: Vec::new(),
 		});
-	}
+	};
 
 	let raw_content = std::str::from_utf8(bytes).map_err(|error| read_error(error.to_string()))?;
 	let content = normalize_line_endings_cow(raw_content);
 	let (blocks, parse_diagnostics) = if is_markdown_file(file) {
-		parse_with_diagnostics(&content)?
+		parse_with_diagnostics(&content)
+	} else if matches!(content, Cow::Borrowed(_)) {
+		crate::source_scanner::parse_source_with_diagnostics_from(
+			&content,
+			&options.markdown_codeblocks,
+			first_open,
+		)
 	} else {
-		parse_source_with_diagnostics(&content, &options.markdown_codeblocks)?
+		parse_source_with_diagnostics(&content, &options.markdown_codeblocks)
 	};
 
 	let is_template = is_template_file(file);

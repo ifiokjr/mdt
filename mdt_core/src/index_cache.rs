@@ -28,14 +28,13 @@ const BINARY_INDEX_FILE_NAME: &str = "index-v3.bin";
 const BINARY_MAGIC: &[u8; 4] = b"MDTC";
 const BINARY_FORMAT_VERSION: u32 = 6;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
 	pub size: u64,
 	pub modified_unix_ms: u64,
 	/// Inode change time in nanoseconds (Unix only; `0` elsewhere). Tools
 	/// such as `cp -p`, `rsync -t`, and `touch -r` restore the modification
 	/// time after an edit, but cannot restore the change time.
-	#[serde(default)]
 	pub changed_unix_ns: u64,
 	pub content_hash: Option<u64>,
 }

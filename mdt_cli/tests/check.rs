@@ -1,12 +1,10 @@
 mod common;
 
 use insta_cmd::assert_cmd_snapshot;
-use mdt_cli::AssistOutputFormat;
 use mdt_cli::Assistant;
 use mdt_cli::Commands;
-use mdt_cli::DoctorOutputFormat;
-use mdt_cli::InfoOutputFormat;
 use mdt_cli::MdtCli;
+use mdt_cli::OutputMode;
 use predicates::prelude::PredicateBooleanExt;
 use rstest::rstest;
 
@@ -173,8 +171,6 @@ fn check_validation_diagnostics_honor_no_color_flag_when_forced() -> std::io::Re
 
 #[test]
 fn check_watch_flag_is_accepted_by_cli_parser() {
-	use clap::Parser;
-
 	let cli = MdtCli::parse_from(["mdt", "check", "--watch"]);
 
 	match cli.command {
@@ -214,13 +210,11 @@ fn check_watch_flag_accepted_by_binary() -> std::io::Result<()> {
 
 #[test]
 fn info_command_is_accepted_by_cli_parser() {
-	use clap::Parser;
-
 	let cli = MdtCli::parse_from(["mdt", "info"]);
 
 	match cli.command {
 		Commands::Info { format } => {
-			assert!(matches!(format, InfoOutputFormat::Text));
+			assert!(matches!(format, OutputMode::Text));
 		}
 		_ => panic!("expected Info command"),
 	}
@@ -229,7 +223,7 @@ fn info_command_is_accepted_by_cli_parser() {
 
 	match cli.command {
 		Commands::Info { format } => {
-			assert!(matches!(format, InfoOutputFormat::Json));
+			assert!(matches!(format, OutputMode::Json));
 		}
 		_ => panic!("expected Info command"),
 	}
@@ -237,13 +231,11 @@ fn info_command_is_accepted_by_cli_parser() {
 
 #[test]
 fn doctor_command_is_accepted_by_cli_parser() {
-	use clap::Parser;
-
 	let cli = MdtCli::parse_from(["mdt", "doctor"]);
 
 	match cli.command {
 		Commands::Doctor { format } => {
-			assert!(matches!(format, DoctorOutputFormat::Text));
+			assert!(matches!(format, OutputMode::Text));
 		}
 		_ => panic!("expected Doctor command"),
 	}
@@ -252,7 +244,7 @@ fn doctor_command_is_accepted_by_cli_parser() {
 
 	match cli.command {
 		Commands::Doctor { format } => {
-			assert!(matches!(format, DoctorOutputFormat::Json));
+			assert!(matches!(format, OutputMode::Json));
 		}
 		_ => panic!("expected Doctor command"),
 	}
@@ -260,14 +252,12 @@ fn doctor_command_is_accepted_by_cli_parser() {
 
 #[test]
 fn assist_command_is_accepted_by_cli_parser() {
-	use clap::Parser;
-
 	let cli = MdtCli::parse_from(["mdt", "assist", "claude"]);
 
 	match cli.command {
 		Commands::Assist { assistant, format } => {
 			assert!(matches!(assistant, Assistant::Claude));
-			assert!(matches!(format, AssistOutputFormat::Text));
+			assert!(matches!(format, OutputMode::Text));
 		}
 		_ => panic!("expected Assist command"),
 	}
@@ -277,7 +267,7 @@ fn assist_command_is_accepted_by_cli_parser() {
 	match cli.command {
 		Commands::Assist { assistant, format } => {
 			assert!(matches!(assistant, Assistant::Pi));
-			assert!(matches!(format, AssistOutputFormat::Json));
+			assert!(matches!(format, OutputMode::Json));
 		}
 		_ => panic!("expected Assist command"),
 	}
