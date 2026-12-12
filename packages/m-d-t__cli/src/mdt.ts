@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-"use strict";
 
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 
 const require = createRequire(import.meta.url);
@@ -22,6 +22,22 @@ const PLATFORM_PACKAGES: Record<string, Record<string, string[]>> = {
 		x64: ["@m-d-t/cli-win32-x64-msvc"],
 	},
 };
+
+interface ResolvedCandidate {
+	pkgName: string;
+	binaryPath: string;
+}
+
+function isMusl(): boolean {
+	try {
+		const report = process.report?.getReport?.() as
+			| { header?: { glibcVersionRuntime?: string } }
+			| undefined;
+		return !report?.header?.glibcVersionRuntime;
+	} catch {
+		return false;
+	}
+}
 
 function getCandidatePackages(): string[] {
 	return PLATFORM_PACKAGES[process.platform]?.[process.arch] ?? [];
@@ -55,17 +71,22 @@ function shouldTryNextPackage(result: ReturnType<typeof spawnSync>): boolean {
 
 	const stderr = String(result.stderr ?? "");
 
-	return /not found|no such file or directory|exec format error/i.test(stderr);
+	return /not found|no such file or directory|exec format error|error while loading shared libraries/i
+		.test(stderr);
 }
 
-function forwardOutput(result: ReturnType<typeof spawnSync>): void {
-	if (result.stdout) {
-		process.stdout.write(String(result.stdout));
+function exitWithResult(result: ReturnType<typeof spawnSync>): never {
+	if (result.signal) {
+		try {
+			process.kill(process.pid, result.signal);
+		} catch {
+			// Fall back to POSIX signal exit code if re-signaling fails.
+		}
+		const signalNumber = osConstants.signals[result.signal];
+		process.exit(signalNumber ? 128 + signalNumber : 1);
 	}
 
-	if (result.stderr) {
-		process.stderr.write(String(result.stderr));
-	}
+	process.exit(result.status ?? 1);
 }
 
 function main(): void {
@@ -79,30 +100,55 @@ function main(): void {
 		process.exit(1);
 	}
 
-	const failures: string[] = [];
-
+	const resolved: ResolvedCandidate[] = [];
 	for (const pkgName of candidates) {
 		const binaryPath = resolveBinary(pkgName);
+		if (binaryPath) {
+			resolved.push({ pkgName, binaryPath });
+		}
+	}
 
-		if (!binaryPath) {
-			continue;
+	// Only pay the process.report.getReport() cost when multiple Linux binaries
+	// are installed on disk so the matching libc candidate is tried first.
+	if (resolved.length > 1 && process.platform === "linux" && isMusl()) {
+		resolved.reverse();
+	}
+
+	const args = process.argv.slice(2);
+	const failures: string[] = [];
+
+	for (let i = 0; i < resolved.length; i++) {
+		const { pkgName, binaryPath } = resolved[i];
+		const hasFallback = i < resolved.length - 1;
+
+		if (hasFallback) {
+			// Probe launchability before running with inherited stdio so streaming
+			// subcommands (lsp, mcp, --watch) and TTY color detection are preserved.
+			const probe = spawnSync(binaryPath, ["--version"], {
+				encoding: "utf8",
+				stdio: ["ignore", "ignore", "pipe"],
+				windowsHide: false,
+			});
+
+			if (shouldTryNextPackage(probe)) {
+				const detail = probe.error?.message ?? probe.stderr?.trim() ??
+					"failed to launch";
+				failures.push(`${pkgName}: ${detail}`);
+				continue;
+			}
 		}
 
-		const result = spawnSync(binaryPath, process.argv.slice(2), {
-			encoding: "utf8",
-			stdio: ["inherit", "pipe", "pipe"],
+		const result = spawnSync(binaryPath, args, {
+			stdio: "inherit",
 			windowsHide: false,
 		});
 
-		if (shouldTryNextPackage(result)) {
-			const detail = result.error?.message ?? result.stderr?.trim() ??
-				"failed to launch";
-			failures.push(`${pkgName}: ${detail}`);
+		if (result.error) {
+			failures.push(`${pkgName}: ${result.error.message}`);
 			continue;
 		}
 
-		forwardOutput(result);
-		process.exit(result.status ?? 0);
+		exitWithResult(result);
 	}
 
 	console.error(

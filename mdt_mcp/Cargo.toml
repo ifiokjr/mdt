@@ -15,7 +15,6 @@ description = "MCP server for mdt — AI assistant integration for markdown temp
 [dependencies]
 mdt_core = { workspace = true }
 miette = { workspace = true, default-features = false }
-serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = { workspace = true, default-features = true }
 tracing = { workspace = true, default-features = true }
 

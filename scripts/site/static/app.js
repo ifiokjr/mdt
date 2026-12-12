@@ -2,12 +2,27 @@
 // landing-page sync playground. No dependencies.
 
 const root = document.documentElement;
+const copyTimers = new WeakMap();
 
-function copyText(button, text) {
-	void navigator.clipboard.writeText(text).then(() => {
-		button.dataset.copied = "";
-		setTimeout(() => delete button.dataset.copied, 1600);
-	});
+function copyText(button, text, onCopied) {
+	if (!navigator.clipboard?.writeText) return;
+	void navigator.clipboard.writeText(text).then(
+		() => {
+			clearTimeout(copyTimers.get(button));
+			button.dataset.copied = "";
+			onCopied?.(true);
+			copyTimers.set(
+				button,
+				setTimeout(() => {
+					delete button.dataset.copied;
+					onCopied?.(false);
+				}, 1600),
+			);
+		},
+		() => {
+			// Clipboard writes can fail in insecure contexts or when permission is denied.
+		},
+	);
 }
 
 // ─── theme ─────────────────────────────────────────────────
@@ -37,10 +52,11 @@ for (const button of document.querySelectorAll("[data-copy]")) {
 
 for (const button of document.querySelectorAll(".code .copy")) {
 	button.addEventListener("click", () => {
-		const code = button.parentElement.querySelector("pre code");
-		copyText(button, code.innerText);
-		button.textContent = "Copied";
-		setTimeout(() => (button.textContent = "Copy"), 1600);
+		const code = button.parentElement?.querySelector("pre code");
+		if (!code) return;
+		copyText(button, code.innerText, (copied) => {
+			button.textContent = copied ? "Copied" : "Copy";
+		});
 	});
 }
 
@@ -90,6 +106,8 @@ if (dialog) {
 	const results = dialog.querySelector("[data-search-results]");
 	const base = dialog.dataset.base;
 	let index = null;
+	let loading = null;
+	let loadError = false;
 	let selected = 0;
 
 	const escape = (text) =>
@@ -97,37 +115,86 @@ if (dialog) {
 			/[&<>"]/g,
 			(c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c],
 		);
-	const highlight = (text, terms) => {
-		let html = escape(text);
-		for (const term of terms) {
-			html = html.replace(
-				new RegExp(`(${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi"),
-				"<mark>$1</mark>",
-			);
+	const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+	function buildHighlightRegex(terms) {
+		if (!terms.length) return null;
+		const unique = [...new Set(terms)].sort((a, b) => b.length - a.length);
+		return new RegExp(`(${unique.map(escapeRegex).join("|")})`, "gi");
+	}
+
+	function highlight(text, regex) {
+		if (!regex) return escape(text);
+		let out = "";
+		let last = 0;
+		regex.lastIndex = 0;
+		for (const match of text.matchAll(regex)) {
+			const start = match.index;
+			out += escape(text.slice(last, start));
+			out += `<mark>${escape(match[0])}</mark>`;
+			last = start + match[0].length;
 		}
-		return html;
-	};
+		return out + escape(text.slice(last));
+	}
+
+	async function loadIndex() {
+		if (index) return index;
+		if (!loading) {
+			loadError = false;
+			loading = fetch(`${base}assets/search.json`)
+				.then((response) => {
+					if (!response.ok) {
+						throw new Error(`HTTP ${response.status}`);
+					}
+					return response.json();
+				})
+				.then((entries) => {
+					index = entries.map((page) => ({
+						...page,
+						titleLower: page.title.toLowerCase(),
+						headingsLower: page.headings.join(" ").toLowerCase(),
+						textLower: page.text.toLowerCase(),
+					}));
+					return index;
+				})
+				.catch(() => {
+					loadError = true;
+					loading = null;
+					return null;
+				});
+		}
+		return loading;
+	}
 
 	async function open() {
-		dialog.showModal();
+		if (!dialog.open) dialog.showModal();
 		input.select();
 		if (!index) {
-			const response = await fetch(`${base}assets/search.json`);
-			index = await response.json();
+			results.innerHTML = '<li class="search-empty">Loading search index…</li>';
+			await loadIndex();
 		}
 		render();
 	}
 
-	function snippet(text, term) {
-		const at = text.toLowerCase().indexOf(term);
-		if (at < 0) return text.slice(0, 120);
+	function snippet(page, term) {
+		const at = page.textLower.indexOf(term);
+		if (at < 0) return page.text.slice(0, 120);
 		const start = Math.max(0, at - 40);
-		return (start > 0 ? "…" : "") + text.slice(start, start + 140);
+		return (start > 0 ? "…" : "") + page.text.slice(start, start + 140);
 	}
 
 	function render() {
+		if (!index) {
+			if (loadError) {
+				results.innerHTML =
+					'<li class="search-empty">Search index is unavailable.</li>';
+			}
+			return;
+		}
+
 		const query = input.value.trim().toLowerCase();
 		const terms = query.split(/\s+/).filter(Boolean);
+		const regex = buildHighlightRegex(terms);
 		let matches;
 
 		if (!terms.length) {
@@ -136,26 +203,38 @@ if (dialog) {
 				text: page.text.slice(0, 120),
 			}));
 		} else {
-			matches = index
-				.map((page) => {
-					let score = 0;
-					const title = page.title.toLowerCase();
-					const headings = page.headings.join(" ").toLowerCase();
-					const text = page.text.toLowerCase();
-					for (const term of terms) {
-						if (title.includes(term)) score += 10;
-						if (headings.includes(term)) score += 4;
-						if (text.includes(term)) {
-							score += 1 + Math.min(text.split(term).length - 1, 6) * 0.3;
-						} else if (!title.includes(term) && !headings.includes(term)) {
-							return null;
+			matches = [];
+			for (const page of index) {
+				let score = 0;
+				let matchedAll = true;
+				for (const term of terms) {
+					const inTitle = page.titleLower.includes(term);
+					const inHeadings = page.headingsLower.includes(term);
+					if (inTitle) score += 10;
+					if (inHeadings) score += 4;
+					const firstHit = page.textLower.indexOf(term);
+					if (firstHit >= 0) {
+						let count = 1;
+						let pos = firstHit + term.length;
+						while (
+							count < 6 &&
+							(pos = page.textLower.indexOf(term, pos)) >= 0
+						) {
+							count++;
+							pos += term.length;
 						}
+						score += 1 + count * 0.3;
+					} else if (!inTitle && !inHeadings) {
+						matchedAll = false;
+						break;
 					}
-					return { page, score, text: snippet(page.text, terms[0]) };
-				})
-				.filter(Boolean)
-				.sort((a, b) => b.score - a.score)
-				.slice(0, 12);
+				}
+				if (matchedAll) {
+					matches.push({ page, score, text: snippet(page, terms[0]) });
+				}
+			}
+			matches.sort((a, b) => b.score - a.score);
+			matches = matches.slice(0, 12);
 		}
 
 		selected = 0;
@@ -171,8 +250,8 @@ if (dialog) {
 					`<li><a href="${base}${page.url}"${
 						i === 0 ? ' aria-selected="true"' : ""
 					}><small>${escape(page.section)}</small><strong>${
-						highlight(page.title, terms)
-					}</strong><p>${highlight(text, terms)}</p></a></li>`,
+						highlight(page.title, regex)
+					}</strong><p>${highlight(text, regex)}</p></a></li>`,
 			)
 			.join("");
 	}
@@ -180,7 +259,7 @@ if (dialog) {
 	function move(step) {
 		const links = [...results.querySelectorAll("a")];
 		if (!links.length) return;
-		links[selected].removeAttribute("aria-selected");
+		links[selected]?.removeAttribute("aria-selected");
 		selected = (selected + step + links.length) % links.length;
 		links[selected].setAttribute("aria-selected", "true");
 		links[selected].scrollIntoView({ block: "nearest" });
@@ -241,7 +320,15 @@ if (playground) {
 	const source = playground.querySelector("[data-source]");
 	const status = playground.querySelector("[data-status]");
 	const syncButton = playground.querySelector("[data-sync]");
-	const copies = [...playground.querySelectorAll("[data-copy-kind]")];
+	const copies = [...playground.querySelectorAll("[data-copy-kind]")].map(
+		(el) => ({
+			el,
+			kind: el.dataset.copyKind,
+			body: el.querySelector("[data-body]"),
+			startTimer: 0,
+			endTimer: 0,
+		}),
+	);
 
 	// The same transformers the consumer tags show, applied to the provider text.
 	const transforms = {
@@ -253,23 +340,41 @@ if (playground) {
 	};
 
 	let synced = source.value;
+	let renderedSynced = null;
+	let renderedDrift = null;
 
 	function paint(stamp) {
 		const drift = source.value !== synced;
-		playground.dataset.state = drift ? "drift" : "synced";
-		status.textContent = drift
-			? `Check failed. ${copies.length} consumer block(s) are out of date. Run \`mdt update\`.`
-			: "Check passed: all consumer blocks are up to date.";
+		const driftChanged = renderedDrift !== drift;
+		if (driftChanged) {
+			renderedDrift = drift;
+			playground.dataset.state = drift ? "drift" : "synced";
+			status.textContent = drift
+				? `Check failed. ${copies.length} consumer block(s) are out of date. Run \`mdt update\`.`
+				: "Check passed: all consumer blocks are up to date.";
+		}
+
+		const contentChanged = renderedSynced !== synced;
+		if (contentChanged) {
+			renderedSynced = synced;
+		}
 
 		copies.forEach((copy, i) => {
-			copy.querySelector("[data-body]").textContent = transforms
-				[copy.dataset.copyKind](synced);
-			copy.classList.toggle("stale", drift);
+			if (contentChanged) {
+				copy.body.textContent = transforms[copy.kind](synced);
+			}
+			if (driftChanged) {
+				copy.el.classList.toggle("stale", drift);
+			}
 			if (!stamp) return;
-			copy.classList.remove("stamped");
-			setTimeout(() => {
-				copy.classList.add("stamped");
-				setTimeout(() => copy.classList.remove("stamped"), 900);
+			clearTimeout(copy.startTimer);
+			clearTimeout(copy.endTimer);
+			copy.el.classList.remove("stamped");
+			copy.startTimer = setTimeout(() => {
+				copy.el.classList.add("stamped");
+				copy.endTimer = setTimeout(() => {
+					copy.el.classList.remove("stamped");
+				}, 900);
 			}, i * 110);
 		});
 	}

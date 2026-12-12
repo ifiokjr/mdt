@@ -6,14 +6,14 @@
 	"format": [
 		"esm"
 	],
-	"target": "node22",
+	"target": "node18",
 	"outDir": ".",
 	"clean": false,
 	"sourcemap": false,
 	"platform": "node",
 	"treeshake": true,
 	"dts": false,
-	"minify": false,
+	"minify": true,
 	"report": false,
 	"fixedExtension": false
 }
