@@ -22,7 +22,6 @@ memchr = { default-features = false, version = "^2" }
 minijinja = { default-features = false, version = "^3" }
 predicates = { default-features = false, version = "^3" }
 rstest = { default-features = false, version = "^0.28" }
-serde = { default-features = false, version = "^1" }
 serde_json = { default-features = false, version = "^1" }
 similar-asserts = { default-features = false, version = "2.0.0" }
 tempfile = { default-features = false, version = "^3" }

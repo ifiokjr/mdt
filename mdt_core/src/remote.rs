@@ -11,7 +11,6 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -60,7 +59,7 @@ pub struct MaterializedRemote {
 }
 
 /// Summary of one namespace fetched by [`fetch_remote_namespaces`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct FetchedNamespaceReport {
 	pub namespace: String,
 	pub kind: String,
@@ -72,15 +71,58 @@ pub struct FetchedNamespaceReport {
 }
 
 /// Result returned by [`fetch_remote_namespaces`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct FetchReport {
 	pub namespaces: Vec<FetchedNamespaceReport>,
 	pub lockfile_updated: bool,
 	pub lockfile_path: Option<String>,
 }
 
+impl FetchReport {
+	/// Render this report as pretty-printed JSON preserving declaration field order.
+	pub fn to_json_pretty(&self) -> String {
+		use std::fmt::Write as _;
+
+		let push_opt_str = |out: &mut String, val: Option<&str>| match val {
+			Some(s) => crate::doctor::push_json_str(out, s),
+			None => out.push_str("null"),
+		};
+
+		let mut out = String::with_capacity(128 + self.namespaces.len() * 192);
+		out.push_str("{\n  \"namespaces\": [");
+		if !self.namespaces.is_empty() {
+			out.push('\n');
+			for (idx, ns) in self.namespaces.iter().enumerate() {
+				if idx > 0 {
+					out.push_str(",\n");
+				}
+				out.push_str("    {\n      \"namespace\": ");
+				crate::doctor::push_json_str(&mut out, &ns.namespace);
+				out.push_str(",\n      \"kind\": ");
+				crate::doctor::push_json_str(&mut out, &ns.kind);
+				out.push_str(",\n      \"source\": ");
+				crate::doctor::push_json_str(&mut out, &ns.source);
+				out.push_str(",\n      \"resolved_rev\": ");
+				push_opt_str(&mut out, ns.resolved_rev.as_deref());
+				out.push_str(",\n      \"sha256\": ");
+				push_opt_str(&mut out, ns.sha256.as_deref());
+				let _ = write!(out, ",\n      \"from_cache\": {}", ns.from_cache);
+				out.push_str(",\n      \"cache_path\": ");
+				crate::doctor::push_json_str(&mut out, &ns.cache_path);
+				out.push_str("\n    }");
+			}
+			out.push_str("\n  ");
+		}
+		let _ = write!(out, "],\n  \"lockfile_updated\": {}", self.lockfile_updated);
+		out.push_str(",\n  \"lockfile_path\": ");
+		push_opt_str(&mut out, self.lockfile_path.as_deref());
+		out.push_str("\n}");
+		out
+	}
+}
+
 /// Read-only inspection of one cached remote namespace for `mdt info` / `mdt doctor`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct RemoteCacheStatus {
 	pub cached: bool,
 	pub resolved_rev: Option<String>,

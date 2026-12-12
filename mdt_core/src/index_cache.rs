@@ -1,16 +1,18 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::Metadata;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use serde::Deserialize;
-use serde::Serialize;
+use serde_json::Value;
 
 use crate::Argument;
 use crate::Block;
 use crate::BlockType;
+use crate::MdtResult;
 use crate::OrderedFloat;
 use crate::Point;
 use crate::Position;
@@ -18,15 +20,18 @@ use crate::Transformer;
 use crate::TransformerType;
 use crate::project::ConsumerEntry;
 use crate::project::DiagnosticKind;
+use crate::project::Project;
 use crate::project::ProjectDiagnostic;
 use crate::project::ProviderEntry;
 use crate::project::TemplateOrigin;
+use crate::project::insert_provider;
 
 pub(crate) const CACHE_SCHEMA_VERSION: u32 = 3;
 const MANIFEST_FILE_NAME: &str = "index-v2.json";
 const BINARY_INDEX_FILE_NAME: &str = "index-v3.bin";
 const BINARY_MAGIC: &[u8; 4] = b"MDTC";
-const BINARY_FORMAT_VERSION: u32 = 6;
+const BINARY_FORMAT_VERSION: u32 = 7;
+const BINARY_HEADER_LEN: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
@@ -56,7 +61,38 @@ pub(crate) struct CachedFileEntry {
 	pub data: CachedFileData,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// Lightweight entry decoded from Section 1 of `index-v3.bin` without touching
+/// the string pool, transformer pool, or block payloads.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedFileHeader {
+	pub rel_key: String,
+	pub fingerprint: FileFingerprint,
+	pub flags: u8,
+	pub payload_offset: usize,
+	pub payload_len: usize,
+}
+
+/// Loaded manifest and Section 1 fingerprint table backed by the raw
+/// `index-v3.bin` buffer, enabling zero-allocation fingerprint verification
+/// and selective or direct-to-[`Project`] decoding of Section 2.
+#[derive(Debug)]
+pub(crate) struct LoadedIndexCache {
+	pub manifest: CacheManifest,
+	pub headers: Vec<CachedFileHeader>,
+	bin_bytes: Vec<u8>,
+	body_offset: usize,
+	total_payload_bytes: usize,
+}
+
+/// Decoded Section 2 string and transformer pools paired with the raw
+/// concatenated per-file payload slice.
+pub(crate) struct DecodedCacheBody<'a> {
+	pool: Vec<&'a str>,
+	transformers: Vec<Vec<Transformer>>,
+	payloads: &'a [u8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct LastScanTelemetry {
 	pub timestamp_unix_ms: u64,
 	pub full_project_hit: bool,
@@ -65,7 +101,20 @@ pub(crate) struct LastScanTelemetry {
 	pub total_files: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+impl LastScanTelemetry {
+	fn from_json_value(value: &Value) -> Option<Self> {
+		let obj = value.as_object()?;
+		Some(Self {
+			timestamp_unix_ms: obj.get("timestamp_unix_ms")?.as_u64()?,
+			full_project_hit: obj.get("full_project_hit")?.as_bool()?,
+			reused_files: obj.get("reused_files")?.as_u64()?,
+			reparsed_files: obj.get("reparsed_files")?.as_u64()?,
+			total_files: obj.get("total_files")?.as_u64()?,
+		})
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct CacheTelemetry {
 	pub scan_count: u64,
 	pub full_project_hit_count: u64,
@@ -104,22 +153,127 @@ impl CacheTelemetry {
 			total_files,
 		});
 	}
+
+	fn from_json_value(value: &Value) -> Option<Self> {
+		let obj = value.as_object()?;
+		let scan_count = obj.get("scan_count")?.as_u64()?;
+		let full_project_hit_count = obj.get("full_project_hit_count")?.as_u64()?;
+		let reused_file_count_total = obj
+			.get("reused_file_count_total")
+			.or_else(|| obj.get("reused_files_total"))?
+			.as_u64()?;
+		let reparsed_file_count_total = obj
+			.get("reparsed_file_count_total")
+			.or_else(|| obj.get("reparsed_files_total"))?
+			.as_u64()?;
+		let last_scan = match obj.get("last_scan") {
+			None | Some(Value::Null) => None,
+			Some(v) => Some(LastScanTelemetry::from_json_value(v)?),
+		};
+		Some(Self {
+			scan_count,
+			full_project_hit_count,
+			reused_file_count_total,
+			reparsed_file_count_total,
+			last_scan,
+		})
+	}
 }
 
-/// Lightweight JSON manifest stored at `.mdt/cache/index-v2.json` (~300 bytes).
+/// Lightweight JSON manifest stored at `.mdt/cache/index-v2.json`.
 ///
 /// Keeping metadata and scan telemetry separate from the bulk binary file index
-/// (`.mdt/cache/index-v3.bin`) means warm cache hits only rewrite ~300 bytes of
-/// JSON instead of re-serializing hundreds of kilobytes of cached blocks, and
+/// (`.mdt/cache/index-v3.bin`) means warm cache hits only rewrite a compact
+/// JSON manifest instead of re-serializing cached blocks, and
 /// `inspect_project_cache` reads only the tiny manifest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct CacheManifest {
 	pub schema_version: u32,
 	pub project_key: String,
-	#[serde(default)]
 	pub generation: u64,
-	#[serde(default)]
 	pub telemetry: CacheTelemetry,
+}
+
+impl CacheManifest {
+	pub(crate) fn from_json_value(value: &Value) -> Option<Self> {
+		let obj = value.as_object()?;
+		let schema_version = u32::try_from(obj.get("schema_version")?.as_u64()?).ok()?;
+		let project_key = obj.get("project_key")?.as_str()?.to_string();
+		let generation = match obj.get("generation") {
+			Some(v) => v.as_u64()?,
+			None => 0,
+		};
+		let telemetry = match obj.get("telemetry") {
+			Some(v) => CacheTelemetry::from_json_value(v)?,
+			None => CacheTelemetry::default(),
+		};
+		Some(Self {
+			schema_version,
+			project_key,
+			generation,
+			telemetry,
+		})
+	}
+
+	pub(crate) fn to_json_string(&self) -> String {
+		let mut out = String::with_capacity(320);
+		let _ = write!(
+			out,
+			"{{\"schema_version\":{},\"project_key\":\"",
+			self.schema_version
+		);
+		push_json_escaped(&mut out, &self.project_key);
+		let _ = write!(
+			out,
+			"\",\"generation\":{},\"telemetry\":{{\"scan_count\":{},\"full_project_hit_count\":\
+			 {},\"reused_file_count_total\":{},\"reparsed_file_count_total\":{},\"last_scan\":",
+			self.generation,
+			self.telemetry.scan_count,
+			self.telemetry.full_project_hit_count,
+			self.telemetry.reused_file_count_total,
+			self.telemetry.reparsed_file_count_total,
+		);
+		match &self.telemetry.last_scan {
+			Some(last) => {
+				let _ = write!(
+					out,
+					"{{\"timestamp_unix_ms\":{},\"full_project_hit\":{},\"reused_files\":{},\
+					 \"reparsed_files\":{},\"total_files\":{}}}",
+					last.timestamp_unix_ms,
+					last.full_project_hit,
+					last.reused_files,
+					last.reparsed_files,
+					last.total_files,
+				);
+			}
+			None => out.push_str("null"),
+		}
+		out.push_str("}}");
+		out
+	}
+}
+
+fn push_json_escaped(out: &mut String, value: &str) {
+	if value.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+		out.push_str(value);
+		return;
+	}
+
+	for ch in value.chars() {
+		match ch {
+			'"' => out.push_str("\\\""),
+			'\\' => out.push_str("\\\\"),
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'\t' => out.push_str("\\t"),
+			'\u{08}' => out.push_str("\\b"),
+			'\u{0c}' => out.push_str("\\f"),
+			c if (c as u32) < 0x20 => {
+				let _ = write!(out, "\\u{:04x}", c as u32);
+			}
+			c => out.push(c),
+		}
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +299,59 @@ impl ProjectIndexCache {
 			},
 			entries,
 		}
+	}
+}
+
+/// Hash a canonical project cache key into its 16-byte binary digest and
+/// matching 32-character lowercase hex string.
+pub(crate) fn hash_project_key(raw_key: &str) -> ([u8; 16], String) {
+	let full = crate::remote::sha256_bytes(raw_key.as_bytes());
+	let mut digest = [0u8; 16];
+	digest.copy_from_slice(&full[..16]);
+	(digest, encode_hex_16(digest))
+}
+
+fn encode_hex_16(bytes: [u8; 16]) -> String {
+	const HEX: &[u8; 16] = b"0123456789abcdef";
+	let mut out = String::with_capacity(32);
+	for byte in bytes {
+		out.push(HEX[(byte >> 4) as usize] as char);
+		out.push(HEX[(byte & 0x0f) as usize] as char);
+	}
+	out
+}
+
+fn project_key_hash_from_str(project_key: &str) -> [u8; 16] {
+	if let Some(decoded) = decode_hex_16(project_key) {
+		return decoded;
+	}
+	let full = crate::remote::sha256_bytes(project_key.as_bytes());
+	let mut digest = [0u8; 16];
+	digest.copy_from_slice(&full[..16]);
+	digest
+}
+
+fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
+	let bytes = hex.as_bytes();
+	if bytes.len() != 32 {
+		return None;
+	}
+	let mut out = [0u8; 16];
+	for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+		let hi = hex_nibble(chunk[0])?;
+		let lo = hex_nibble(chunk[1])?;
+		out[i] = (hi << 4) | lo;
+	}
+	Some(out)
+}
+
+#[inline]
+fn hex_nibble(byte: u8) -> Option<u8> {
+	match byte {
+		b'0'..=b'9' => Some(byte - b'0'),
+		b'a'..=b'f' => Some(byte - b'a' + 10),
+		b'A'..=b'F' => Some(byte - b'A' + 10),
+		_ => None,
 	}
 }
 
@@ -221,89 +428,114 @@ pub(crate) fn changed_unix_ns(metadata: &Metadata) -> u64 {
 	}
 }
 
-pub(crate) fn load_manifest(root: &Path) -> Option<CacheManifest> {
-	let bytes = std::fs::read(cache_path(root)).ok()?;
-	serde_json::from_slice(&bytes).ok()
+/// Read `index-v2.json` and Section 1 of `index-v3.bin` (fingerprint table
+/// only), validating schema version, generation, and 16-byte project key hash
+/// without decoding any pools or block payloads.
+///
+/// The returned `bool` reports whether `index-v2.json` existed on disk so
+/// callers with `write_cache = false` can construct cache inspection metadata
+/// without issuing a second `stat`/`read`.
+pub(crate) fn load_headers(
+	root: &Path,
+	project_key_hex: &str,
+	project_key_hash: [u8; 16],
+) -> (Option<LoadedIndexCache>, bool) {
+	let manifest_bytes = match std::fs::read(cache_path(root)) {
+		Ok(bytes) => bytes,
+		Err(err) if err.kind() == ErrorKind::NotFound => return (None, false),
+		Err(_) => return (None, true),
+	};
+
+	let Some(manifest) = serde_json::from_slice::<Value>(&manifest_bytes)
+		.ok()
+		.and_then(|v| CacheManifest::from_json_value(&v))
+	else {
+		return (None, true);
+	};
+
+	if manifest.schema_version != CACHE_SCHEMA_VERSION || manifest.project_key != project_key_hex {
+		return (None, true);
+	}
+
+	let Ok(bin_bytes) = std::fs::read(binary_cache_path(root)) else {
+		return (None, true);
+	};
+
+	let Some((headers, body_offset, total_payload_bytes)) =
+		decode_binary_headers(&bin_bytes, project_key_hash, manifest.generation)
+	else {
+		return (None, true);
+	};
+
+	(
+		Some(LoadedIndexCache {
+			manifest,
+			headers,
+			bin_bytes,
+			body_offset,
+			total_payload_bytes,
+		}),
+		true,
+	)
 }
 
+#[cfg(test)]
 pub(crate) fn load(root: &Path, project_key: &str) -> Option<ProjectIndexCache> {
-	let manifest = load_manifest(root)?;
-
-	if manifest.schema_version != CACHE_SCHEMA_VERSION || manifest.project_key != project_key {
+	let key_hash = project_key_hash_from_str(project_key);
+	let (Some(loaded), _) = load_headers(root, project_key, key_hash) else {
 		return None;
+	};
+	let body = loaded.decode_body()?;
+	let mut entries = Vec::with_capacity(loaded.headers.len());
+	for header in &loaded.headers {
+		let data = body.decode_entry_data(header, root)?;
+		entries.push(CachedFileEntry {
+			rel_key: header.rel_key.clone(),
+			fingerprint: header.fingerprint,
+			data,
+		});
 	}
 
-	let bin_bytes = std::fs::read(binary_cache_path(root)).ok()?;
-	let entries = decode_binary_index(&bin_bytes, root, project_key, manifest.generation)?;
-
-	Some(ProjectIndexCache { manifest, entries })
+	Some(ProjectIndexCache {
+		manifest: loaded.manifest,
+		entries,
+	})
 }
 
-pub(crate) fn save_manifest_only(root: &Path, manifest: &CacheManifest) {
+pub(crate) fn save_manifest_only(root: &Path, manifest: &CacheManifest) -> bool {
 	let manifest_path = cache_path(root);
-	let Ok(payload) = serde_json::to_vec(manifest) else {
-		return;
-	};
-	write_atomic(&manifest_path, "json", &payload, false);
+	let payload = manifest.to_json_string();
+	write_direct(&manifest_path, payload.as_bytes())
 }
 
-pub(crate) fn save(root: &Path, cache: &ProjectIndexCache) {
-	let manifest_path = cache_path(root);
-	let Some(cache_dir) = manifest_path.parent() else {
-		return;
-	};
-
-	if std::fs::create_dir_all(cache_dir).is_err() {
-		return;
-	}
-
-	let bin_payload = encode_binary_index(
-		&cache.manifest.project_key,
-		cache.manifest.generation,
-		&cache.entries,
-	);
+pub(crate) fn save(root: &Path, cache: &ProjectIndexCache) -> bool {
+	let key_hash = project_key_hash_from_str(&cache.manifest.project_key);
+	let bin_payload = encode_binary_index(key_hash, cache.manifest.generation, &cache.entries);
 	let bin_path = binary_cache_path(root);
-	if !write_atomic(&bin_path, "bin", &bin_payload, true) {
-		return;
+	if crate::remote::write_file_atomic(&bin_path, &bin_payload).is_err() {
+		return false;
 	}
 
-	let Ok(manifest_payload) = serde_json::to_vec(&cache.manifest) else {
-		return;
-	};
-	write_atomic(&manifest_path, "json", &manifest_payload, true);
+	let manifest_path = cache_path(root);
+	let manifest_payload = cache.manifest.to_json_string();
+	write_direct(&manifest_path, manifest_payload.as_bytes())
 }
 
-fn write_atomic(target: &Path, ext_prefix: &str, payload: &[u8], dir_ensured: bool) -> bool {
-	if !dir_ensured {
-		if let Some(parent) = target.parent() {
-			if !parent.exists() && std::fs::create_dir_all(parent).is_err() {
+fn write_direct(target: &Path, payload: &[u8]) -> bool {
+	match std::fs::write(target, payload) {
+		Ok(()) => true,
+		Err(err) if err.kind() == ErrorKind::NotFound => {
+			let Some(parent) = target.parent() else {
 				return false;
-			}
+			};
+			std::fs::create_dir_all(parent).is_ok() && std::fs::write(target, payload).is_ok()
 		}
+		Err(_) => false,
 	}
-
-	let temp_path = target.with_extension(format!(
-		"{ext_prefix}.tmp-{}-{}",
-		std::process::id(),
-		SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.map_or(0, |duration| duration.as_nanos())
-	));
-
-	if std::fs::write(&temp_path, payload).is_err() {
-		return false;
-	}
-
-	if std::fs::rename(&temp_path, target).is_err() {
-		let _ = std::fs::remove_file(temp_path);
-		return false;
-	}
-
-	true
 }
 
 // ---------------------------------------------------------------------------
-// Compact binary index encoder / decoder
+// Compact two-section binary index v7 encoder / decoder
 // ---------------------------------------------------------------------------
 
 const FLAG_HAS_HASH: u8 = 1 << 0;
@@ -311,6 +543,7 @@ const FLAG_HAS_PROVIDERS: u8 = 1 << 1;
 const FLAG_HAS_CONSUMERS: u8 = 1 << 2;
 const FLAG_HAS_DIAGNOSTICS: u8 = 1 << 3;
 const FLAG_PROVIDER_META: u8 = 1 << 4;
+const FLAG_HAS_ANY_PAYLOAD: u8 = FLAG_HAS_PROVIDERS | FLAG_HAS_CONSUMERS | FLAG_HAS_DIAGNOSTICS;
 
 struct StringPool<'a> {
 	strings: Vec<&'a str>,
@@ -333,6 +566,111 @@ impl<'a> StringPool<'a> {
 		self.strings.push(value);
 		self.index.insert(value, id);
 		id
+	}
+}
+
+/// Deduplicated pool of pre-encoded transformer pipelines.
+struct TransformerPool {
+	pipelines: Vec<Vec<u8>>,
+	index: HashMap<Vec<u8>, u64>,
+	scratch: Vec<u8>,
+}
+
+impl TransformerPool {
+	fn new() -> Self {
+		Self {
+			pipelines: Vec::new(),
+			index: HashMap::new(),
+			scratch: Vec::new(),
+		}
+	}
+
+	fn intern<'a>(&mut self, transformers: &'a [Transformer], strings: &mut StringPool<'a>) -> u64 {
+		self.scratch.clear();
+		write_varint(&mut self.scratch, transformers.len() as u64);
+		for t in transformers {
+			self.scratch.push(encode_transformer_type(t.r#type));
+			write_varint(&mut self.scratch, t.args.len() as u64);
+			for arg in &t.args {
+				match arg {
+					Argument::String(s) => {
+						self.scratch.push(0);
+						let id = strings.intern(s);
+						write_varint(&mut self.scratch, id);
+					}
+					Argument::Number(n) => {
+						self.scratch.push(1);
+						self.scratch.extend_from_slice(&n.0.to_bits().to_le_bytes());
+					}
+					Argument::Boolean(b) => {
+						self.scratch.push(2);
+						self.scratch.push(u8::from(*b));
+					}
+				}
+			}
+		}
+
+		if let Some(&id) = self.index.get(self.scratch.as_slice()) {
+			return id;
+		}
+		let id = self.pipelines.len() as u64;
+		let owned = self.scratch.clone();
+		self.pipelines.push(owned.clone());
+		self.index.insert(owned, id);
+		id
+	}
+}
+
+struct EncodePools<'a> {
+	strings: StringPool<'a>,
+	transformers: TransformerPool,
+}
+
+impl EncodePools<'_> {
+	fn new() -> Self {
+		Self {
+			strings: StringPool::new(),
+			transformers: TransformerPool::new(),
+		}
+	}
+}
+
+#[inline]
+fn encode_transformer_type(kind: TransformerType) -> u8 {
+	match kind {
+		TransformerType::Trim => 0,
+		TransformerType::TrimStart => 1,
+		TransformerType::TrimEnd => 2,
+		TransformerType::Wrap => 3,
+		TransformerType::Indent => 4,
+		TransformerType::CodeBlock => 5,
+		TransformerType::Code => 6,
+		TransformerType::Replace => 7,
+		TransformerType::Prefix => 8,
+		TransformerType::Suffix => 9,
+		TransformerType::LinePrefix => 10,
+		TransformerType::LineSuffix => 11,
+		TransformerType::If => 12,
+	}
+}
+
+#[inline]
+fn decode_transformer_type(byte: u8) -> Option<TransformerType> {
+	match byte {
+		0 => Some(TransformerType::Trim),
+		1 => Some(TransformerType::TrimStart),
+		2 => Some(TransformerType::TrimEnd),
+		3 => Some(TransformerType::Wrap),
+		4 => Some(TransformerType::Indent),
+		5 => Some(TransformerType::CodeBlock),
+		6 => Some(TransformerType::Code),
+		7 => Some(TransformerType::Replace),
+		8 => Some(TransformerType::Prefix),
+		9 => Some(TransformerType::Suffix),
+		10 => Some(TransformerType::LinePrefix),
+		11 => Some(TransformerType::LineSuffix),
+		12 => Some(TransformerType::If),
+		_ => None,
 	}
 }
 
@@ -364,10 +702,15 @@ fn read_zigzag_delta(cur: &mut Cursor<'_>, prev: u64) -> Option<u64> {
 	Some(prev.wrapping_add(delta as u64))
 }
 
-fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFileEntry]) -> Vec<u8> {
-	let mut pool = StringPool::new();
-	let mut body = Vec::with_capacity(entries.len().saturating_mul(24).max(128));
-	write_varint(&mut body, entries.len() as u64);
+fn encode_binary_index(
+	project_key_hash: [u8; 16],
+	generation: u64,
+	entries: &[CachedFileEntry],
+) -> Vec<u8> {
+	let mut pools = EncodePools::new();
+	let mut section1 = Vec::with_capacity(entries.len().saturating_mul(20).max(64));
+	let mut payloads = Vec::with_capacity(entries.len().saturating_mul(16).max(64));
+	write_varint(&mut section1, entries.len() as u64);
 
 	let mut prev_key = "";
 	let mut prev_modified_ms = 0u64;
@@ -375,19 +718,19 @@ fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFile
 
 	for entry in entries {
 		let prefix_len = common_utf8_prefix_len(prev_key, &entry.rel_key);
-		write_varint(&mut body, prefix_len as u64);
-		write_str(&mut body, &entry.rel_key[prefix_len..]);
+		write_varint(&mut section1, prefix_len as u64);
+		write_str(&mut section1, &entry.rel_key[prefix_len..]);
 		prev_key = &entry.rel_key;
 
-		write_varint(&mut body, entry.fingerprint.size);
+		write_varint(&mut section1, entry.fingerprint.size);
 		write_zigzag_delta(
-			&mut body,
+			&mut section1,
 			prev_modified_ms,
 			entry.fingerprint.modified_unix_ms,
 		);
 		prev_modified_ms = entry.fingerprint.modified_unix_ms;
 		write_zigzag_delta(
-			&mut body,
+			&mut section1,
 			prev_changed_ns,
 			entry.fingerprint.changed_unix_ns,
 		);
@@ -414,27 +757,33 @@ fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFile
 		if !entry.data.diagnostics.is_empty() {
 			flags |= FLAG_HAS_DIAGNOSTICS;
 		}
-		body.push(flags);
+		section1.push(flags);
 
 		if let Some(hash) = entry.fingerprint.content_hash {
-			body.extend_from_slice(&hash.to_le_bytes());
+			section1.extend_from_slice(&hash.to_le_bytes());
 		}
+
+		if (flags & FLAG_HAS_ANY_PAYLOAD) == 0 {
+			continue;
+		}
+
+		let payload_start = payloads.len();
 
 		if (flags & FLAG_HAS_PROVIDERS) != 0 {
 			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
-			write_varint(&mut body, entry.data.providers.len() as u64);
+			write_varint(&mut payloads, entry.data.providers.len() as u64);
 			let mut prev_line = 0usize;
 			let mut prev_off = 0usize;
 			for provider in &entry.data.providers {
-				let id = pool.intern(&provider.content);
-				write_varint(&mut body, id);
+				let id = pools.strings.intern(&provider.content);
+				write_varint(&mut payloads, id);
 				write_block(
-					&mut body,
+					&mut payloads,
 					&provider.block,
 					provider.content.len(),
 					&mut prev_line,
 					&mut prev_off,
-					&mut pool,
+					&mut pools,
 				);
 				if has_meta {
 					let origin_bits = match provider.origin {
@@ -447,88 +796,112 @@ fn encode_binary_index(project_key: &str, generation: u64, entries: &[CachedFile
 					} else {
 						0u8
 					};
-					body.push(origin_bits | ns_bit);
+					payloads.push(origin_bits | ns_bit);
 					if let Some(ns) = &provider.namespace {
-						let ns_id = pool.intern(ns);
-						write_varint(&mut body, ns_id);
+						let ns_id = pools.strings.intern(ns);
+						write_varint(&mut payloads, ns_id);
 					}
 				}
 			}
 		}
 
 		if (flags & FLAG_HAS_CONSUMERS) != 0 {
-			write_varint(&mut body, entry.data.consumers.len() as u64);
+			write_varint(&mut payloads, entry.data.consumers.len() as u64);
 			let mut prev_line = 0usize;
 			let mut prev_off = 0usize;
 			for consumer in &entry.data.consumers {
-				let id = pool.intern(&consumer.content);
-				write_varint(&mut body, id);
+				let id = pools.strings.intern(&consumer.content);
+				write_varint(&mut payloads, id);
 				write_block(
-					&mut body,
+					&mut payloads,
 					&consumer.block,
 					consumer.content.len(),
 					&mut prev_line,
 					&mut prev_off,
-					&mut pool,
+					&mut pools,
 				);
 			}
 		}
 
 		if (flags & FLAG_HAS_DIAGNOSTICS) != 0 {
-			write_varint(&mut body, entry.data.diagnostics.len() as u64);
+			write_varint(&mut payloads, entry.data.diagnostics.len() as u64);
 			for diag in &entry.data.diagnostics {
-				write_diagnostic(&mut body, diag);
+				write_diagnostic(&mut payloads, diag);
 			}
 		}
+
+		let payload_len = payloads.len() - payload_start;
+		write_varint(&mut section1, payload_len as u64);
 	}
 
-	let pool_bytes: usize = pool.strings.iter().map(|s| s.len() + 2).sum();
-	let mut buf = Vec::with_capacity(64 + project_key.len() + pool_bytes + body.len());
+	let string_pool_bytes: usize = pools.strings.strings.iter().map(|s| s.len() + 2).sum();
+	let transformer_pool_bytes: usize = pools.transformers.pipelines.iter().map(Vec::len).sum();
+	let body_offset = (BINARY_HEADER_LEN + section1.len()) as u64;
+
+	let mut buf = Vec::with_capacity(
+		BINARY_HEADER_LEN
+			+ section1.len()
+			+ string_pool_bytes
+			+ transformer_pool_bytes
+			+ payloads.len()
+			+ 16,
+	);
 	buf.extend_from_slice(BINARY_MAGIC);
 	buf.extend_from_slice(&BINARY_FORMAT_VERSION.to_le_bytes());
 	buf.extend_from_slice(&generation.to_le_bytes());
-	write_str(&mut buf, project_key);
-	write_varint(&mut buf, pool.strings.len() as u64);
-	for s in &pool.strings {
+	buf.extend_from_slice(&project_key_hash);
+	buf.extend_from_slice(&body_offset.to_le_bytes());
+	buf.extend_from_slice(&section1);
+
+	write_varint(&mut buf, pools.strings.strings.len() as u64);
+	for s in &pools.strings.strings {
 		write_str(&mut buf, s);
 	}
-	buf.extend_from_slice(&body);
+
+	write_varint(&mut buf, pools.transformers.pipelines.len() as u64);
+	for pipeline in &pools.transformers.pipelines {
+		buf.extend_from_slice(pipeline);
+	}
+
+	buf.extend_from_slice(&payloads);
 	buf
 }
 
-fn decode_binary_index(
+fn decode_binary_headers(
 	bytes: &[u8],
-	root: &Path,
-	expected_project_key: &str,
+	expected_project_key_hash: [u8; 16],
 	expected_generation: u64,
-) -> Option<Vec<CachedFileEntry>> {
-	let mut cur = Cursor::new(bytes);
-	if cur.read_exact::<4>()? != *BINARY_MAGIC {
+) -> Option<(Vec<CachedFileHeader>, usize, usize)> {
+	if bytes.len() < BINARY_HEADER_LEN {
 		return None;
 	}
-	let version = u32::from_le_bytes(cur.read_exact::<4>()?);
+	let mut header_cur = Cursor::new(bytes.get(..BINARY_HEADER_LEN)?);
+	if header_cur.read_exact::<4>()? != *BINARY_MAGIC {
+		return None;
+	}
+	let version = u32::from_le_bytes(header_cur.read_exact::<4>()?);
 	if version != BINARY_FORMAT_VERSION {
 		return None;
 	}
-	let generation = u64::from_le_bytes(cur.read_exact::<8>()?);
+	let generation = u64::from_le_bytes(header_cur.read_exact::<8>()?);
 	if generation != expected_generation {
 		return None;
 	}
-	let project_key = cur.read_str()?;
-	if project_key != expected_project_key {
+	let key_hash = header_cur.read_exact::<16>()?;
+	if key_hash != expected_project_key_hash {
+		return None;
+	}
+	let body_offset = usize::try_from(u64::from_le_bytes(header_cur.read_exact::<8>()?)).ok()?;
+	if body_offset < BINARY_HEADER_LEN || body_offset > bytes.len() {
 		return None;
 	}
 
-	let pool_len = usize::try_from(cur.read_varint()?).ok()?;
-	let mut pool: Vec<&str> = Vec::with_capacity(pool_len.min(65_536));
-	for _ in 0..pool_len {
-		pool.push(cur.read_str()?);
-	}
-
+	let mut cur = Cursor::new(bytes.get(BINARY_HEADER_LEN..body_offset)?);
 	let count = usize::try_from(cur.read_varint()?).ok()?;
-	let mut entries: Vec<CachedFileEntry> = Vec::with_capacity(count.min(65_536));
+	let mut headers: Vec<CachedFileHeader> = Vec::with_capacity(count.min(65_536));
 	let mut prev_modified_ms = 0u64;
 	let mut prev_changed_ns = 0u64;
+	let mut running_payload_offset = 0usize;
 
 	for _ in 0..count {
 		let prefix_len = usize::try_from(cur.read_varint()?).ok()?;
@@ -536,13 +909,20 @@ fn decode_binary_index(
 		let rel_key = if prefix_len == 0 {
 			suffix.to_string()
 		} else {
-			let prev = entries.last()?.rel_key.as_str();
+			let prev = headers.last()?.rel_key.as_str();
 			let prefix = prev.get(..prefix_len)?;
 			let mut key = String::with_capacity(prefix.len() + suffix.len());
 			key.push_str(prefix);
 			key.push_str(suffix);
 			key
 		};
+
+		if headers
+			.last()
+			.is_some_and(|prev| rel_key.as_str() <= prev.rel_key.as_str())
+		{
+			return None;
+		}
 
 		let size = cur.read_varint()?;
 		let modified_unix_ms = read_zigzag_delta(&mut cur, prev_modified_ms)?;
@@ -557,50 +937,245 @@ fn decode_binary_index(
 			None
 		};
 
-		let has_any =
-			(flags & (FLAG_HAS_PROVIDERS | FLAG_HAS_CONSUMERS | FLAG_HAS_DIAGNOSTICS)) != 0;
-		let file_path = if has_any {
-			Some(path_from_rel_key(root, &rel_key))
+		let (payload_offset, payload_len) = if (flags & FLAG_HAS_ANY_PAYLOAD) != 0 {
+			let len = usize::try_from(cur.read_varint()?).ok()?;
+			let offset = running_payload_offset;
+			running_payload_offset = running_payload_offset.checked_add(len)?;
+			(offset, len)
 		} else {
-			None
+			(running_payload_offset, 0)
 		};
 
-		let providers = if (flags & FLAG_HAS_PROVIDERS) != 0 {
+		headers.push(CachedFileHeader {
+			rel_key,
+			fingerprint: FileFingerprint {
+				size,
+				modified_unix_ms,
+				changed_unix_ns,
+				content_hash,
+			},
+			flags,
+			payload_offset,
+			payload_len,
+		});
+	}
+
+	if !cur.is_empty() || running_payload_offset > bytes.len() - body_offset {
+		return None;
+	}
+
+	Some((headers, body_offset, running_payload_offset))
+}
+
+impl LoadedIndexCache {
+	/// Decode Section 2's string pool and transformer pipeline pool once so
+	/// payloads can be decoded either in full (100% cache hit) or selectively
+	/// (partial/incremental reuse).
+	pub(crate) fn decode_body(&self) -> Option<DecodedCacheBody<'_>> {
+		let mut cur = Cursor::new(self.bin_bytes.get(self.body_offset..)?);
+
+		let pool_len = usize::try_from(cur.read_varint()?).ok()?;
+		let mut pool: Vec<&str> = Vec::with_capacity(pool_len.min(65_536));
+		for _ in 0..pool_len {
+			pool.push(cur.read_str()?);
+		}
+
+		let pipeline_count = usize::try_from(cur.read_varint()?).ok()?;
+		let mut transformers: Vec<Vec<Transformer>> = Vec::with_capacity(pipeline_count.min(4096));
+		for _ in 0..pipeline_count {
+			let t_len = usize::try_from(cur.read_varint()?).ok()?;
+			let mut pipeline = Vec::with_capacity(t_len.min(64));
+			for _ in 0..t_len {
+				let t_type = decode_transformer_type(cur.read_u8()?)?;
+				let a_len = usize::try_from(cur.read_varint()?).ok()?;
+				let mut args = Vec::with_capacity(a_len.min(16));
+				for _ in 0..a_len {
+					let arg = match cur.read_u8()? {
+						0 => Argument::String(read_pooled_str(&mut cur, &pool)?.to_string()),
+						1 => {
+							Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
+								cur.read_exact::<8>()?,
+							))))
+						}
+						2 => Argument::Boolean(cur.read_u8()? != 0),
+						_ => return None,
+					};
+					args.push(arg);
+				}
+				pipeline.push(Transformer {
+					r#type: t_type,
+					args,
+				});
+			}
+			transformers.push(pipeline);
+		}
+
+		let payloads = cur.remaining();
+		if payloads.len() != self.total_payload_bytes {
+			return None;
+		}
+
+		Some(DecodedCacheBody {
+			pool,
+			transformers,
+			payloads,
+		})
+	}
+}
+
+impl DecodedCacheBody<'_> {
+	/// Decode all files on a 100% cache hit directly into a [`Project`] without
+	/// constructing intermediate per-file entry vectors.
+	pub(crate) fn decode_all_into_project(
+		&self,
+		headers: &[CachedFileHeader],
+		root: &Path,
+	) -> Option<MdtResult<Project>> {
+		let mut providers: HashMap<String, ProviderEntry> = HashMap::new();
+		let mut consumers: Vec<ConsumerEntry> = Vec::with_capacity(headers.len());
+		let mut diagnostics: Vec<ProjectDiagnostic> = Vec::new();
+
+		for header in headers {
+			if header.payload_len == 0 {
+				continue;
+			}
+			let end = header.payload_offset.checked_add(header.payload_len)?;
+			let mut cur = Cursor::new(self.payloads.get(header.payload_offset..end)?);
+			let flags = header.flags;
+			let has_prov = (flags & FLAG_HAS_PROVIDERS) != 0;
+			let has_cons = (flags & FLAG_HAS_CONSUMERS) != 0;
+			let has_diag = (flags & FLAG_HAS_DIAGNOSTICS) != 0;
+			let mut file_path = Some(path_from_rel_key(root, &header.rel_key));
+
+			if has_prov {
+				let has_meta = (flags & FLAG_PROVIDER_META) != 0;
+				let n = usize::try_from(cur.read_varint()?).ok()?;
+				let last_section = !has_cons && !has_diag;
+				let mut prev_line = 0usize;
+				let mut prev_off = 0usize;
+				for idx in 0..n {
+					let content_str = read_pooled_str(&mut cur, &self.pool)?;
+					let block = read_block(
+						&mut cur,
+						content_str.len(),
+						&mut prev_line,
+						&mut prev_off,
+						self,
+					)?;
+					let (namespace, origin) = if has_meta {
+						read_provider_meta(&mut cur, &self.pool)?
+					} else {
+						(None, TemplateOrigin::Local)
+					};
+					let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
+					let entry = ProviderEntry {
+						block,
+						file,
+						content: content_str.to_string(),
+						namespace,
+						origin,
+					};
+					if let Err(err) = insert_provider(&mut providers, root, entry) {
+						return Some(Err(err));
+					}
+				}
+			}
+
+			if has_cons {
+				let n = usize::try_from(cur.read_varint()?).ok()?;
+				let inside_root = !Path::new(&header.rel_key).is_absolute()
+					|| file_path.as_ref().is_some_and(|p| p.starts_with(root));
+				let last_section = !has_diag;
+				let mut prev_line = 0usize;
+				let mut prev_off = 0usize;
+				for idx in 0..n {
+					let content_str = read_pooled_str(&mut cur, &self.pool)?;
+					let block = read_block(
+						&mut cur,
+						content_str.len(),
+						&mut prev_line,
+						&mut prev_off,
+						self,
+					)?;
+					if inside_root {
+						let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
+						consumers.push(ConsumerEntry {
+							block,
+							file,
+							content: content_str.to_string(),
+						});
+					}
+				}
+			}
+
+			if has_diag {
+				let n = usize::try_from(cur.read_varint()?).ok()?;
+				for idx in 0..n {
+					let file = take_or_clone_path(&mut file_path, idx + 1 == n)?;
+					diagnostics.push(read_diagnostic(&mut cur, file)?);
+				}
+			}
+
+			if !cur.is_empty() {
+				return None;
+			}
+		}
+
+		Some(Ok(Project {
+			providers,
+			consumers,
+			diagnostics,
+		}))
+	}
+
+	/// Decode a single reused file's payload from Section 2 without touching
+	/// any modified or deleted file entries.
+	pub(crate) fn decode_entry_data(
+		&self,
+		header: &CachedFileHeader,
+		root: &Path,
+	) -> Option<CachedFileData> {
+		if header.payload_len == 0 {
+			return Some(CachedFileData {
+				providers: Vec::new(),
+				consumers: Vec::new(),
+				diagnostics: Vec::new(),
+			});
+		}
+
+		let end = header.payload_offset.checked_add(header.payload_len)?;
+		let mut cur = Cursor::new(self.payloads.get(header.payload_offset..end)?);
+		let flags = header.flags;
+		let has_prov = (flags & FLAG_HAS_PROVIDERS) != 0;
+		let has_cons = (flags & FLAG_HAS_CONSUMERS) != 0;
+		let has_diag = (flags & FLAG_HAS_DIAGNOSTICS) != 0;
+		let mut file_path = Some(path_from_rel_key(root, &header.rel_key));
+
+		let providers = if has_prov {
 			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
 			let n = usize::try_from(cur.read_varint()?).ok()?;
-			let path = file_path.as_ref()?;
+			let last_section = !has_cons && !has_diag;
 			let mut vec = Vec::with_capacity(n.min(4096));
 			let mut prev_line = 0usize;
 			let mut prev_off = 0usize;
-			for _ in 0..n {
-				let content_str = read_pooled_str(&mut cur, &pool)?;
+			for idx in 0..n {
+				let content_str = read_pooled_str(&mut cur, &self.pool)?;
 				let block = read_block(
 					&mut cur,
 					content_str.len(),
 					&mut prev_line,
 					&mut prev_off,
-					&pool,
+					self,
 				)?;
 				let (namespace, origin) = if has_meta {
-					let meta_byte = cur.read_u8()?;
-					let origin = match meta_byte & 0b11 {
-						0 => TemplateOrigin::Local,
-						1 => TemplateOrigin::External,
-						2 => TemplateOrigin::Remote,
-						_ => return None,
-					};
-					let namespace = if (meta_byte & 4) != 0 {
-						Some(read_pooled_str(&mut cur, &pool)?.to_string())
-					} else {
-						None
-					};
-					(namespace, origin)
+					read_provider_meta(&mut cur, &self.pool)?
 				} else {
 					(None, TemplateOrigin::Local)
 				};
+				let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
 				vec.push(ProviderEntry {
 					block,
-					file: path.clone(),
+					file,
 					content: content_str.to_string(),
 					namespace,
 					origin,
@@ -611,24 +1186,25 @@ fn decode_binary_index(
 			Vec::new()
 		};
 
-		let consumers = if (flags & FLAG_HAS_CONSUMERS) != 0 {
+		let consumers = if has_cons {
 			let n = usize::try_from(cur.read_varint()?).ok()?;
-			let path = file_path.as_ref()?;
+			let last_section = !has_diag;
 			let mut vec = Vec::with_capacity(n.min(4096));
 			let mut prev_line = 0usize;
 			let mut prev_off = 0usize;
-			for _ in 0..n {
-				let content_str = read_pooled_str(&mut cur, &pool)?;
+			for idx in 0..n {
+				let content_str = read_pooled_str(&mut cur, &self.pool)?;
 				let block = read_block(
 					&mut cur,
 					content_str.len(),
 					&mut prev_line,
 					&mut prev_off,
-					&pool,
+					self,
 				)?;
+				let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
 				vec.push(ConsumerEntry {
 					block,
-					file: path.clone(),
+					file,
 					content: content_str.to_string(),
 				});
 			}
@@ -637,39 +1213,57 @@ fn decode_binary_index(
 			Vec::new()
 		};
 
-		let diagnostics = if (flags & FLAG_HAS_DIAGNOSTICS) != 0 {
+		let diagnostics = if has_diag {
 			let n = usize::try_from(cur.read_varint()?).ok()?;
-			let path = file_path.as_ref()?;
 			let mut vec = Vec::with_capacity(n.min(4096));
-			for _ in 0..n {
-				vec.push(read_diagnostic(&mut cur, path)?);
+			for idx in 0..n {
+				let file = take_or_clone_path(&mut file_path, idx + 1 == n)?;
+				vec.push(read_diagnostic(&mut cur, file)?);
 			}
 			vec
 		} else {
 			Vec::new()
 		};
 
-		entries.push(CachedFileEntry {
-			rel_key,
-			fingerprint: FileFingerprint {
-				size,
-				modified_unix_ms,
-				changed_unix_ns,
-				content_hash,
-			},
-			data: CachedFileData {
-				providers,
-				consumers,
-				diagnostics,
-			},
-		});
-	}
+		if !cur.is_empty() {
+			return None;
+		}
 
-	if !cur.is_empty() {
-		return None;
+		Some(CachedFileData {
+			providers,
+			consumers,
+			diagnostics,
+		})
 	}
+}
 
-	Some(entries)
+#[inline]
+fn take_or_clone_path(slot: &mut Option<PathBuf>, is_last: bool) -> Option<PathBuf> {
+	if is_last {
+		slot.take()
+	} else {
+		slot.clone()
+	}
+}
+
+#[inline]
+fn read_provider_meta(
+	cur: &mut Cursor<'_>,
+	pool: &[&str],
+) -> Option<(Option<String>, TemplateOrigin)> {
+	let meta_byte = cur.read_u8()?;
+	let origin = match meta_byte & 0b11 {
+		0 => TemplateOrigin::Local,
+		1 => TemplateOrigin::External,
+		2 => TemplateOrigin::Remote,
+		_ => return None,
+	};
+	let namespace = if (meta_byte & 4) != 0 {
+		Some(read_pooled_str(cur, pool)?.to_string())
+	} else {
+		None
+	};
+	Some((namespace, origin))
 }
 
 #[inline]
@@ -705,10 +1299,12 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 
 const BLOCK_FLAG_HAS_TRANSFORMERS: u8 = 1 << 2;
 const BLOCK_FLAG_HAS_ARGUMENTS: u8 = 1 << 3;
-const BLOCK_FLAG_OPEN_SINGLE_LINE: u8 = 1 << 4;
-const BLOCK_FLAG_CLOSE_SINGLE_LINE: u8 = 1 << 5;
-const BLOCK_FLAG_CLOSE_MATCHES_CONTENT: u8 = 1 << 6;
-const BLOCK_FLAG_BOTH_COL_ONE: u8 = 1 << 7;
+const BLOCK_FLAG_SINGLE_LINE: u8 = 1 << 4;
+const BLOCK_FLAG_CLOSE_MATCHES_CONTENT: u8 = 1 << 5;
+const BLOCK_FLAG_BOTH_COL_ONE: u8 = 1 << 6;
+const BLOCK_FLAG_DEFAULT_CLOSE_LEN: u8 = 1 << 7;
+/// Byte length of the literal framing around `name` in `<!-- {/name} -->`.
+const DEFAULT_CLOSE_TAG_OVERHEAD: usize = 12;
 
 fn write_block<'a>(
 	buf: &mut Vec<u8>,
@@ -716,9 +1312,9 @@ fn write_block<'a>(
 	content_len: usize,
 	prev_line: &mut usize,
 	prev_off: &mut usize,
-	pool: &mut StringPool<'a>,
+	pools: &mut EncodePools<'a>,
 ) {
-	let name_id = pool.intern(&block.name);
+	let name_id = pools.strings.intern(&block.name);
 	write_varint(buf, name_id);
 
 	let open_off_len = block
@@ -739,9 +1335,12 @@ fn write_block<'a>(
 		&& block.closing.end.offset >= block.closing.start.offset
 		&& block.closing.end.column == block.closing.start.column.saturating_add(close_off_len);
 
+	let single_line = open_single_line && close_single_line;
 	let close_matches_content =
 		block.closing.start.offset == block.opening.end.offset.saturating_add(content_len);
 	let both_col_one = block.opening.start.column == 1 && block.closing.start.column == 1;
+	let default_close_len =
+		close_off_len == DEFAULT_CLOSE_TAG_OVERHEAD.saturating_add(block.name.len());
 
 	let mut bflags = match block.r#type {
 		BlockType::Provider => 0u8,
@@ -754,17 +1353,17 @@ fn write_block<'a>(
 	if !block.arguments.is_empty() {
 		bflags |= BLOCK_FLAG_HAS_ARGUMENTS;
 	}
-	if open_single_line {
-		bflags |= BLOCK_FLAG_OPEN_SINGLE_LINE;
-	}
-	if close_single_line {
-		bflags |= BLOCK_FLAG_CLOSE_SINGLE_LINE;
+	if single_line {
+		bflags |= BLOCK_FLAG_SINGLE_LINE;
 	}
 	if close_matches_content {
 		bflags |= BLOCK_FLAG_CLOSE_MATCHES_CONTENT;
 	}
 	if both_col_one {
 		bflags |= BLOCK_FLAG_BOTH_COL_ONE;
+	}
+	if default_close_len {
+		bflags |= BLOCK_FLAG_DEFAULT_CLOSE_LEN;
 	}
 	buf.push(bflags);
 
@@ -777,7 +1376,7 @@ fn write_block<'a>(
 
 	// Opening end.
 	write_varint(buf, open_off_len as u64);
-	if !open_single_line {
+	if !single_line {
 		write_zigzag_delta(
 			buf,
 			block.opening.start.line as u64,
@@ -804,8 +1403,10 @@ fn write_block<'a>(
 	}
 
 	// Closing end.
-	write_varint(buf, close_off_len as u64);
-	if !close_single_line {
+	if !default_close_len {
+		write_varint(buf, close_off_len as u64);
+	}
+	if !single_line {
 		write_zigzag_delta(
 			buf,
 			block.closing.start.line as u64,
@@ -818,48 +1419,16 @@ fn write_block<'a>(
 	*prev_off = block.closing.end.offset;
 
 	if !block.transformers.is_empty() {
-		write_varint(buf, block.transformers.len() as u64);
-		for t in &block.transformers {
-			buf.push(match t.r#type {
-				TransformerType::Trim => 0,
-				TransformerType::TrimStart => 1,
-				TransformerType::TrimEnd => 2,
-				TransformerType::Wrap => 3,
-				TransformerType::Indent => 4,
-				TransformerType::CodeBlock => 5,
-				TransformerType::Code => 6,
-				TransformerType::Replace => 7,
-				TransformerType::Prefix => 8,
-				TransformerType::Suffix => 9,
-				TransformerType::LinePrefix => 10,
-				TransformerType::LineSuffix => 11,
-				TransformerType::If => 12,
-			});
-			write_varint(buf, t.args.len() as u64);
-			for arg in &t.args {
-				match arg {
-					Argument::String(s) => {
-						buf.push(0);
-						let id = pool.intern(s);
-						write_varint(buf, id);
-					}
-					Argument::Number(n) => {
-						buf.push(1);
-						buf.extend_from_slice(&n.0.to_bits().to_le_bytes());
-					}
-					Argument::Boolean(b) => {
-						buf.push(2);
-						buf.push(u8::from(*b));
-					}
-				}
-			}
-		}
+		let pipeline_id = pools
+			.transformers
+			.intern(&block.transformers, &mut pools.strings);
+		write_varint(buf, pipeline_id);
 	}
 
 	if !block.arguments.is_empty() {
 		write_varint(buf, block.arguments.len() as u64);
 		for arg in &block.arguments {
-			let id = pool.intern(arg);
+			let id = pools.strings.intern(arg);
 			write_varint(buf, id);
 		}
 	}
@@ -870,9 +1439,9 @@ fn read_block(
 	content_len: usize,
 	prev_line: &mut usize,
 	prev_off: &mut usize,
-	pool: &[&str],
+	body: &DecodedCacheBody<'_>,
 ) -> Option<Block> {
-	let name = read_pooled_str(cur, pool)?.to_string();
+	let name = read_pooled_str(cur, &body.pool)?.to_string();
 	let bflags = cur.read_u8()?;
 	let r#type = match bflags & 0b11 {
 		0 => BlockType::Provider,
@@ -880,7 +1449,9 @@ fn read_block(
 		2 => BlockType::Inline,
 		_ => return None,
 	};
+	let single_line = (bflags & BLOCK_FLAG_SINGLE_LINE) != 0;
 	let both_col_one = (bflags & BLOCK_FLAG_BOTH_COL_ONE) != 0;
+	let default_close_len = (bflags & BLOCK_FLAG_DEFAULT_CLOSE_LEN) != 0;
 
 	let open_start_line = usize::try_from(read_zigzag_delta(cur, *prev_line as u64)?).ok()?;
 	let open_start_off = usize::try_from(read_zigzag_delta(cur, *prev_off as u64)?).ok()?;
@@ -892,7 +1463,7 @@ fn read_block(
 
 	let open_off_len = usize::try_from(cur.read_varint()?).ok()?;
 	let open_end_off = open_start_off.checked_add(open_off_len)?;
-	let (open_end_line, open_end_col) = if (bflags & BLOCK_FLAG_OPEN_SINGLE_LINE) != 0 {
+	let (open_end_line, open_end_col) = if single_line {
 		(open_start_line, open_start_col.checked_add(open_off_len)?)
 	} else {
 		let line = usize::try_from(read_zigzag_delta(cur, open_start_line as u64)?).ok()?;
@@ -912,9 +1483,13 @@ fn read_block(
 		usize::try_from(read_zigzag_delta(cur, open_end_off as u64)?).ok()?
 	};
 
-	let close_off_len = usize::try_from(cur.read_varint()?).ok()?;
+	let close_off_len = if default_close_len {
+		DEFAULT_CLOSE_TAG_OVERHEAD.checked_add(name.len())?
+	} else {
+		usize::try_from(cur.read_varint()?).ok()?
+	};
 	let close_end_off = close_start_off.checked_add(close_off_len)?;
-	let (close_end_line, close_end_col) = if (bflags & BLOCK_FLAG_CLOSE_SINGLE_LINE) != 0 {
+	let (close_end_line, close_end_col) = if single_line {
 		(
 			close_start_line,
 			close_start_col.checked_add(close_off_len)?,
@@ -938,46 +1513,8 @@ fn read_block(
 	);
 
 	let transformers = if (bflags & BLOCK_FLAG_HAS_TRANSFORMERS) != 0 {
-		let t_len = usize::try_from(cur.read_varint()?).ok()?;
-		let mut vec = Vec::with_capacity(t_len.min(64));
-		for _ in 0..t_len {
-			let t_type = match cur.read_u8()? {
-				0 => TransformerType::Trim,
-				1 => TransformerType::TrimStart,
-				2 => TransformerType::TrimEnd,
-				3 => TransformerType::Wrap,
-				4 => TransformerType::Indent,
-				5 => TransformerType::CodeBlock,
-				6 => TransformerType::Code,
-				7 => TransformerType::Replace,
-				8 => TransformerType::Prefix,
-				9 => TransformerType::Suffix,
-				10 => TransformerType::LinePrefix,
-				11 => TransformerType::LineSuffix,
-				12 => TransformerType::If,
-				_ => return None,
-			};
-			let a_len = usize::try_from(cur.read_varint()?).ok()?;
-			let mut args = Vec::with_capacity(a_len.min(16));
-			for _ in 0..a_len {
-				let arg = match cur.read_u8()? {
-					0 => Argument::String(read_pooled_str(cur, pool)?.to_string()),
-					1 => {
-						Argument::Number(OrderedFloat(f64::from_bits(u64::from_le_bytes(
-							cur.read_exact::<8>()?,
-						))))
-					}
-					2 => Argument::Boolean(cur.read_u8()? != 0),
-					_ => return None,
-				};
-				args.push(arg);
-			}
-			vec.push(Transformer {
-				r#type: t_type,
-				args,
-			});
-		}
-		vec
+		let pipeline_id = usize::try_from(cur.read_varint()?).ok()?;
+		body.transformers.get(pipeline_id)?.clone()
 	} else {
 		Vec::new()
 	};
@@ -986,7 +1523,7 @@ fn read_block(
 		let arg_len = usize::try_from(cur.read_varint()?).ok()?;
 		let mut vec = Vec::with_capacity(arg_len.min(64));
 		for _ in 0..arg_len {
-			vec.push(read_pooled_str(cur, pool)?.to_string());
+			vec.push(read_pooled_str(cur, &body.pool)?.to_string());
 		}
 		vec
 	} else {
@@ -1049,7 +1586,7 @@ fn write_diagnostic(buf: &mut Vec<u8>, diag: &ProjectDiagnostic) {
 	}
 }
 
-fn read_diagnostic(cur: &mut Cursor<'_>, file: &Path) -> Option<ProjectDiagnostic> {
+fn read_diagnostic(cur: &mut Cursor<'_>, file: PathBuf) -> Option<ProjectDiagnostic> {
 	let line = usize::try_from(cur.read_varint()?).ok()?;
 	let column = usize::try_from(cur.read_varint()?).ok()?;
 	let kind = match cur.read_u8()? {
@@ -1099,7 +1636,7 @@ fn read_diagnostic(cur: &mut Cursor<'_>, file: &Path) -> Option<ProjectDiagnosti
 		_ => return None,
 	};
 	Some(ProjectDiagnostic {
-		file: file.to_path_buf(),
+		file,
 		kind,
 		line,
 		column,
@@ -1120,6 +1657,11 @@ impl<'a> Cursor<'a> {
 	#[inline]
 	fn is_empty(&self) -> bool {
 		self.pos == self.bytes.len()
+	}
+
+	#[inline]
+	fn remaining(&self) -> &'a [u8] {
+		&self.bytes[self.pos..]
 	}
 
 	#[inline]

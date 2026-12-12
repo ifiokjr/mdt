@@ -37,6 +37,7 @@ use mdt_core::TemplateWarning;
 use mdt_core::UpdateScope;
 use mdt_core::block_matches_pattern;
 use mdt_core::check_project;
+use mdt_core::compute_and_write_updates;
 use mdt_core::compute_updates;
 use mdt_core::doctor::DoctorStatus;
 use mdt_core::doctor::display_path;
@@ -50,9 +51,9 @@ use mdt_core::project::ValidationOptions;
 use mdt_core::project::normalize_lexically;
 use mdt_core::project::relative_display_path;
 use mdt_core::project::resolve_root as resolve_root_path;
+use mdt_core::project::scan_project_for_list;
 use mdt_core::project::scan_project_with_config_and_remote_options;
 use mdt_core::project::suggest_similar_provider_names;
-use mdt_core::write_updates;
 
 static NO_COLOR_FLAG: AtomicBool = AtomicBool::new(false);
 static STDOUT_COLOR: OnceLock<bool> = OnceLock::new();
@@ -510,7 +511,17 @@ fn scan_with_refresh(
 ) -> Result<ProjectContext, Box<dyn std::error::Error>> {
 	let ctx =
 		scan_project_with_config_and_remote_options(root, remote_options_from_args(args, refresh))?;
+	print_verbose_scan(args, root, &ctx);
+	Ok(ctx)
+}
 
+fn scan_for_list(args: &MdtCli, root: &Path) -> Result<ProjectContext, Box<dyn std::error::Error>> {
+	let ctx = scan_project_for_list(root, remote_options_from_args(args, false))?;
+	print_verbose_scan(args, root, &ctx);
+	Ok(ctx)
+}
+
+fn print_verbose_scan(args: &MdtCli, root: &Path, ctx: &ProjectContext) {
 	if args.verbose {
 		println!(
 			"Scanned project: {} provider(s), {} consumer(s)",
@@ -529,8 +540,6 @@ fn scan_with_refresh(
 			}
 		}
 	}
-
-	Ok(ctx)
 }
 
 /// Diagnostics paired with their display-relative path, sorted in file and
@@ -1693,14 +1702,18 @@ fn run_update_once(
 	} else {
 		0
 	};
-	let updates = compute_updates(&ctx, &scope)?;
+	let summary = if dry_run {
+		compute_updates(&ctx, &scope)?.into()
+	} else {
+		compute_and_write_updates(&ctx, &scope)?
+	};
 
 	// Print template variable warnings (they don't prevent updates).
-	if matches!(format, OutputMode::Text) && !updates.warnings.is_empty() {
-		print_template_warnings(&updates.warnings, root);
+	if matches!(format, OutputMode::Text) && !summary.warnings.is_empty() {
+		print_template_warnings(&summary.warnings, root);
 	}
 
-	let mut render_errors: Vec<_> = updates
+	let mut render_errors: Vec<_> = summary
 		.render_errors
 		.iter()
 		.map(|err| (relative_display_path(&err.file, root), err))
@@ -1726,7 +1739,7 @@ fn run_update_once(
 		}
 	}
 
-	if matches!(format, OutputMode::Text) && updates.updated_files.is_empty() {
+	if matches!(format, OutputMode::Text) && summary.updated_paths.is_empty() {
 		if render_errors.is_empty() {
 			let linked = if orphan_count > 0 { "linked " } else { "" };
 			let in_scope = if scoped { "in-scope " } else { "" };
@@ -1742,20 +1755,20 @@ fn run_update_once(
 
 	if dry_run {
 		if matches!(format, OutputMode::Text) {
-			if updates.updated_count == 0 {
+			if summary.updated_count == 0 {
 				println!(
 					"Dry run: would normalize {} file(s) via formatter integration:",
-					updates.updated_files.len()
+					summary.updated_paths.len()
 				);
 			} else {
 				println!(
 					"Dry run: would update {} block(s) in {} file(s):",
-					updates.updated_count,
-					updates.updated_files.len()
+					summary.updated_count,
+					summary.updated_paths.len()
 				);
 			}
 
-			let mut paths: Vec<_> = updates.updated_files.keys().collect();
+			let mut paths: Vec<_> = summary.updated_paths.iter().collect();
 			paths.sort();
 
 			for path in paths {
@@ -1763,46 +1776,42 @@ fn run_update_once(
 				println!("  {rel}");
 			}
 		}
-	} else {
-		write_updates(&updates)?;
+	} else if matches!(format, OutputMode::Text) {
+		if summary.updated_count == 0 {
+			println!(
+				"Normalized {} file(s) via formatter integration.",
+				summary.updated_paths.len()
+			);
+		} else {
+			println!(
+				"Updated {} block(s) in {} file(s).",
+				summary.updated_count,
+				summary.updated_paths.len()
+			);
+		}
 
-		if matches!(format, OutputMode::Text) {
-			if updates.updated_count == 0 {
-				println!(
-					"Normalized {} file(s) via formatter integration.",
-					updates.updated_files.len()
-				);
-			} else {
-				println!(
-					"Updated {} block(s) in {} file(s).",
-					updates.updated_count,
-					updates.updated_files.len()
-				);
-			}
+		if args.verbose {
+			let mut paths: Vec<_> = summary.updated_paths.iter().collect();
+			paths.sort();
 
-			if args.verbose {
-				let mut paths: Vec<_> = updates.updated_files.keys().collect();
-				paths.sort();
-
-				for path in paths {
-					let rel = relative_display_path(path, root);
-					println!("  {rel}");
-				}
+			for path in paths {
+				let rel = relative_display_path(path, root);
+				println!("  {rel}");
 			}
 		}
 	}
 
 	if matches!(format, OutputMode::Json) {
 		let updated_files: Vec<String> = {
-			let mut paths: Vec<_> = updates
-				.updated_files
-				.keys()
+			let mut paths: Vec<_> = summary
+				.updated_paths
+				.iter()
 				.map(|path| relative_display_path(path, root))
 				.collect();
 			paths.sort();
 			paths
 		};
-		let warnings: Vec<_> = template_warning_locations(&updates.warnings, &ctx)
+		let warnings: Vec<_> = template_warning_locations(&summary.warnings, &ctx)
 			.into_iter()
 			.map(|(warning, location)| template_warning_json(warning, location, root))
 			.collect();
@@ -1817,7 +1826,7 @@ fn run_update_once(
 		let output = serde_json::json!({
 			"ok": render_errors.is_empty(),
 			"dry_run": dry_run,
-			"updated_blocks": updates.updated_count,
+			"updated_blocks": summary.updated_count,
 			"updated_files": updated_files,
 			"errors": error_entries,
 			"orphans": orphan_json_entries(&ctx, root),
@@ -1849,7 +1858,7 @@ fn run_fetch(
 
 	match format {
 		OutputMode::Json => {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+			println!("{}", report.to_json_pretty());
 		}
 		OutputMode::Text => {
 			if report.namespaces.is_empty() {
@@ -1914,7 +1923,7 @@ fn run_list(
 ) -> Result<(), Box<dyn std::error::Error>> {
 	use std::io::Write as _;
 
-	let ctx = scan(args, root)?;
+	let ctx = scan_for_list(args, root)?;
 
 	let filter_pattern = namespace_filter.map(|ns| format!("{ns}.*"));
 	let matches_ns = |name: &str| {
@@ -1957,7 +1966,7 @@ fn run_list(
 						map.insert("namespace".to_string(), serde_json::json!(ns));
 					}
 					if entry.origin != mdt_core::TemplateOrigin::Local {
-						map.insert("origin".to_string(), serde_json::json!(entry.origin));
+						map.insert("origin".to_string(), serde_json::json!(entry.origin.as_str()));
 					}
 				}
 				obj
@@ -2156,7 +2165,7 @@ fn run_info(
 
 	match format {
 		OutputMode::Json => {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+			println!("{}", report.to_json_pretty());
 		}
 		OutputMode::Text => {
 			println!("{}", styled!(stdout, "mdt info", bold));
@@ -2334,7 +2343,7 @@ fn run_doctor(
 
 	match format {
 		OutputMode::Json => {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+			println!("{}", report.to_json_pretty());
 		}
 		OutputMode::Text => {
 			println!("{}", styled!(stdout, "mdt doctor", bold));

@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::fs::Metadata;
 use std::hash::Hash;
@@ -16,8 +18,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-
-use serde::Serialize;
 
 use crate::Block;
 use crate::BlockType;
@@ -129,6 +129,37 @@ impl ScanOptions {
 			disable_gitignore,
 			markdown_codeblocks,
 			excluded_blocks,
+			cache_verify_hash,
+		}
+	}
+
+	/// Construct [`ScanOptions`] by moving owned fields out of an [`MdtConfig`]
+	/// to avoid cloning pattern lists and namespace maps during config-backed scans.
+	fn from_config_taking(
+		config: Option<&mut MdtConfig>,
+		remote_options: RemoteFetchOptions,
+	) -> Self {
+		let cache_verify_hash = std::env::var_os("MDT_CACHE_VERIFY_HASH").is_some();
+		let Some(config) = config else {
+			return Self {
+				remote_options,
+				cache_verify_hash,
+				..Self::default()
+			};
+		};
+
+		let include_set = build_glob_set(&config.include.patterns);
+
+		Self {
+			exclude_patterns: std::mem::take(&mut config.exclude.patterns),
+			include_set,
+			template_paths: std::mem::take(&mut config.templates.paths),
+			template_namespaces: std::mem::take(&mut config.templates.namespaces),
+			remote_options,
+			max_file_size: config.max_file_size,
+			disable_gitignore: config.disable_gitignore,
+			markdown_codeblocks: std::mem::take(&mut config.exclude.markdown_codeblocks),
+			excluded_blocks: std::mem::take(&mut config.exclude.blocks),
 			cache_verify_hash,
 		}
 	}
@@ -362,6 +393,48 @@ pub struct ProjectContext {
 }
 
 impl ProjectContext {
+	/// Construct a [`ProjectContext`] from pre-scanned parts, consuming
+	/// [`MdtConfig`] fields without cloning.
+	pub(crate) fn from_parts(
+		root: PathBuf,
+		project: Project,
+		data: HashMap<String, serde_json::Value>,
+		config: Option<MdtConfig>,
+	) -> Self {
+		match config {
+			Some(config) => {
+				let format = config.format.resolved();
+				let namespace_contexts = NamespaceRenderConfig::from_config(Some(&config));
+				Self {
+					root,
+					project,
+					data,
+					padding: config.padding,
+					format,
+					formatters: config.formatters,
+					markdown_codeblocks: config.exclude.markdown_codeblocks,
+					comparison: config.check.comparison,
+					namespace_contexts,
+					template_namespaces: config.templates.namespaces,
+				}
+			}
+			None => {
+				Self {
+					root,
+					project,
+					data,
+					padding: None,
+					format: crate::config::ResolvedFormatRules::default(),
+					formatters: Vec::new(),
+					markdown_codeblocks: CodeBlockFilter::default(),
+					comparison: crate::config::ComparisonMode::default(),
+					namespace_contexts: HashMap::new(),
+					template_namespaces: BTreeMap::new(),
+				}
+			}
+		}
+	}
+
 	/// Find all provider block names referenced by consumers but missing a
 	/// provider definition.
 	pub fn find_missing_providers(&self) -> Vec<String> {
@@ -432,14 +505,13 @@ pub fn relative_display_path(path: &Path, root: &Path) -> String {
 }
 
 /// Returns true if the path uses a markdown-style extension supported by mdt.
+#[inline]
 pub fn is_markdown_path(path: &Path) -> bool {
-	path.extension()
-		.and_then(|ext| ext.to_str())
-		.is_some_and(|ext| matches!(ext, "md" | "mdx" | "markdown"))
+	is_markdown_file(path)
 }
 
 /// Metrics for the most recent cache-assisted project scan.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProjectCacheLastScan {
 	/// Unix timestamp in milliseconds when the scan completed.
 	pub timestamp_unix_ms: u64,
@@ -454,7 +526,7 @@ pub struct ProjectCacheLastScan {
 }
 
 /// Cumulative cache telemetry persisted in the project index cache artifact.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProjectCacheTelemetry {
 	/// Number of scans recorded in this cache artifact lineage.
 	pub scan_count: u64,
@@ -469,7 +541,7 @@ pub struct ProjectCacheTelemetry {
 }
 
 /// Readability and validity of the cache artifact itself.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProjectCacheArtifactState {
 	/// Whether a cache artifact file exists at the expected path.
 	pub exists: bool,
@@ -480,7 +552,7 @@ pub struct ProjectCacheArtifactState {
 }
 
 /// Compatibility details for the current scan mode vs cached metadata.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProjectCacheCompatibilityState {
 	/// Whether the artifact schema matches the current implementation.
 	pub schema_supported: bool,
@@ -491,7 +563,7 @@ pub struct ProjectCacheCompatibilityState {
 }
 
 /// Read-only inspection of the on-disk project index cache artifact.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ProjectCacheInspection {
 	/// Absolute path to the cache artifact.
 	pub path: PathBuf,
@@ -574,8 +646,7 @@ impl From<index_cache::CacheTelemetry> for ProjectCacheTelemetry {
 }
 
 /// Where a provider template file originated.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TemplateOrigin {
 	/// Discovered inside the project root.
@@ -587,6 +658,19 @@ pub enum TemplateOrigin {
 	/// Materialized from a remote Git repository or HTTP(S) URL via
 	/// `[templates.namespaces]`.
 	Remote,
+}
+
+impl TemplateOrigin {
+	/// Return the lowercase string representation (`"local"`, `"external"`, or
+	/// `"remote"`).
+	#[must_use]
+	pub const fn as_str(&self) -> &'static str {
+		match self {
+			Self::Local => "local",
+			Self::External => "external",
+			Self::Remote => "remote",
+		}
+	}
 }
 
 /// A provider block with its source file and content.
@@ -644,6 +728,55 @@ pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
 	scan_project_with_config_and_remote_options(root, RemoteFetchOptions::default())
 }
 
+/// Scan a project with config and explicit remote template fetch options,
+/// returning both the [`ProjectContext`] and the in-memory
+/// [`ProjectCacheInspection`] without re-reading the cache manifest.
+///
+/// When `load_data` is `false`, `[data]` sources are skipped. When
+/// `write_cache` is `false`, the on-disk index cache is left untouched.
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, data file
+/// reading, or I/O operations fail.
+pub(crate) fn scan_project_with_config_detailed(
+	root: &Path,
+	remote_options: RemoteFetchOptions,
+	load_data: bool,
+	write_cache: bool,
+) -> MdtResult<(ProjectContext, ProjectCacheInspection)> {
+	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
+	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
+	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
+	let (project, cache_inspection) =
+		scan_project_with_options_detailed(root, &options, write_cache)?;
+	crate::mdt_debug!(
+		"project scan complete providers={} consumers={} diagnostics={}",
+		project.providers.len(),
+		project.consumers.len(),
+		project.diagnostics.len()
+	);
+
+	if let Some(cfg) = config.as_mut() {
+		cfg.exclude.markdown_codeblocks = options.markdown_codeblocks;
+		cfg.templates.namespaces = options.template_namespaces;
+	}
+
+	let data = if load_data {
+		match config.as_ref() {
+			Some(cfg) => cfg.load_data(root)?,
+			None => HashMap::new(),
+		}
+	} else {
+		HashMap::new()
+	};
+
+	crate::mdt_debug!("loaded data sources data_namespaces={}", data.len());
+
+	let ctx = ProjectContext::from_parts(root.to_path_buf(), project, data, config);
+	Ok((ctx, cache_inspection))
+}
+
 /// Scan a project with config and explicit remote template fetch options
 /// (`--offline`, `--refresh`, `--frozen`).
 ///
@@ -655,48 +788,21 @@ pub fn scan_project_with_config_and_remote_options(
 	root: &Path,
 	remote_options: RemoteFetchOptions,
 ) -> MdtResult<ProjectContext> {
-	let config = MdtConfig::load(root)?;
-	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
-	let mut options = ScanOptions::from_config(config.as_ref());
-	options.remote_options = remote_options;
-	let project = scan_project_with_options(root, &options)?;
-	crate::mdt_debug!("project scan complete providers={} consumers={} diagnostics={}", project.providers.len(), project.consumers.len(), project.diagnostics.len());
-	let padding = config.as_ref().and_then(|c| c.padding.clone());
-	let format = config
-		.as_ref()
-		.map_or_else(crate::config::ResolvedFormatRules::default, |c| {
-			c.format.resolved()
-		});
-	let formatters = config
-		.as_ref()
-		.map_or_else(Vec::new, |c| c.formatters.clone());
-	let comparison = config
-		.as_ref()
-		.map_or_else(Default::default, |c| c.check.comparison.clone());
-	let namespace_contexts = NamespaceRenderConfig::from_config(config.as_ref());
+	scan_project_with_config_detailed(root, remote_options, true, true).map(|(ctx, _)| ctx)
+}
 
-	let markdown_codeblocks = options.markdown_codeblocks;
-	let template_namespaces = options.template_namespaces;
-
-	let data = match config {
-		Some(config) => config.load_data(root)?,
-		None => HashMap::new(),
-	};
-
-	crate::mdt_debug!("loaded data sources data_namespaces={}", data.len());
-
-	Ok(ProjectContext {
-		root: root.to_path_buf(),
-		project,
-		data,
-		padding,
-		format,
-		formatters,
-		markdown_codeblocks,
-		comparison,
-		namespace_contexts,
-		template_namespaces,
-	})
+/// Scan a project with config while skipping `[data]` loading (for read-only
+/// inspection commands such as `mdt list` that do not render templates).
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, or I/O
+/// operations fail.
+pub fn scan_project_for_list(
+	root: &Path,
+	remote_options: RemoteFetchOptions,
+) -> MdtResult<ProjectContext> {
+	scan_project_with_config_detailed(root, remote_options, false, true).map(|(ctx, _)| ctx)
 }
 
 /// Build a `GlobSet` from a list of glob pattern strings.
@@ -748,35 +854,89 @@ pub fn restore_line_endings(normalized: &str, raw: &str) -> String {
 	restore_line_endings_cow(normalized, raw).into_owned()
 }
 
-/// The cache stores absolute file paths, so the key includes the root: a
-/// project that moved, or is reached through another path, rescans instead
-/// of reusing paths that point at the old location.
-pub(crate) fn build_project_cache_key(root: &Path, options: &ScanOptions) -> String {
-	let mut exclude_patterns = options.exclude_patterns.clone();
-	exclude_patterns.sort();
+/// Compute the 16-byte binary project key digest and its 32-character
+/// lowercase hex representation.
+///
+/// In-project files are keyed relative to `root`, so `root` is omitted unless
+/// `[templates] paths` or `[templates.namespaces]` reference paths outside
+/// `root`.
+fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16], String) {
+	let has_external_paths = if options.template_paths.is_empty()
+		&& options.template_namespaces.is_empty()
+	{
+		false
+	} else {
+		let norm_root = normalize_lexically(root);
+		options
+			.template_paths
+			.iter()
+			.any(|path| !normalize_lexically(&norm_root.join(path)).starts_with(&norm_root))
+			|| options.template_namespaces.values().any(|source| {
+				source.local_path().is_some_and(|path| {
+					!normalize_lexically(&norm_root.join(path)).starts_with(&norm_root)
+				})
+			})
+	};
 
-	let mut template_paths: Vec<String> = options
-		.template_paths
-		.iter()
-		.map(|path| path.to_string_lossy().replace('\\', "/"))
-		.collect();
-	template_paths.sort();
-
-	let mut excluded_blocks = options.excluded_blocks.clone();
-	excluded_blocks.sort();
-
-	let mut key = format!(
-		"index-v3|root={}|max={}|disable_gitignore={}|markdown={:?\
-		 }|exclude={}|templates={}|excluded_blocks={}|cache_verify_hash={}",
-		root.display(),
-		options.max_file_size,
-		options.disable_gitignore,
-		options.markdown_codeblocks,
-		exclude_patterns.join("\u{1f}"),
-		template_paths.join("\u{1f}"),
-		excluded_blocks.join("\u{1f}"),
-		options.cache_verify_hash,
+	let mut key = String::with_capacity(128);
+	key.push_str("index-v4");
+	if has_external_paths {
+		let _ = write!(key, "|root={}", root.display());
+	}
+	let _ = write!(
+		key,
+		"|max={}|disable_gitignore={}|markdown={:?}|exclude=",
+		options.max_file_size, options.disable_gitignore, options.markdown_codeblocks,
 	);
+
+	if !options.exclude_patterns.is_empty() {
+		let mut exclude_patterns: Vec<&str> = options
+			.exclude_patterns
+			.iter()
+			.map(String::as_str)
+			.collect();
+		exclude_patterns.sort_unstable();
+		for (idx, pattern) in exclude_patterns.iter().enumerate() {
+			if idx > 0 {
+				key.push('\u{1f}');
+			}
+			key.push_str(pattern);
+		}
+	}
+
+	key.push_str("|templates=");
+	if !options.template_paths.is_empty() {
+		let mut template_paths: Vec<String> = options
+			.template_paths
+			.iter()
+			.map(|path| path.to_string_lossy().replace('\\', "/"))
+			.collect();
+		template_paths.sort_unstable();
+		for (idx, path) in template_paths.iter().enumerate() {
+			if idx > 0 {
+				key.push('\u{1f}');
+			}
+			key.push_str(path);
+		}
+	}
+
+	key.push_str("|excluded_blocks=");
+	if !options.excluded_blocks.is_empty() {
+		let mut excluded_blocks: Vec<&str> = options
+			.excluded_blocks
+			.iter()
+			.map(String::as_str)
+			.collect();
+		excluded_blocks.sort_unstable();
+		for (idx, block) in excluded_blocks.iter().enumerate() {
+			if idx > 0 {
+				key.push('\u{1f}');
+			}
+			key.push_str(block);
+		}
+	}
+
+	let _ = write!(key, "|cache_verify_hash={}", options.cache_verify_hash);
 
 	if !options.template_namespaces.is_empty() {
 		key.push_str("|namespaces=");
@@ -790,7 +950,11 @@ pub(crate) fn build_project_cache_key(root: &Path, options: &ScanOptions) -> Str
 		}
 	}
 
-	key
+	index_cache::hash_project_key(&key)
+}
+
+pub(crate) fn build_project_cache_key(root: &Path, options: &ScanOptions) -> String {
+	build_project_cache_key_parts(root, options).1
 }
 
 /// Return the absolute path to the current project's cache artifact.
@@ -798,16 +962,11 @@ pub fn project_cache_path(root: &Path) -> PathBuf {
 	index_cache::cache_path(root)
 }
 
-/// Inspect the project's cache artifact without mutating it.
-///
-/// This is intended for diagnostics surfaces (`mdt info`, `mdt doctor`) that
-/// need to report cache health and telemetry details.
-pub fn inspect_project_cache(root: &Path, options: &ScanOptions) -> ProjectCacheInspection {
-	let path = project_cache_path(root);
-	let mut inspection = ProjectCacheInspection {
-		path: path.clone(),
+fn empty_cache_inspection(root: &Path, hash_verification_enabled: bool) -> ProjectCacheInspection {
+	ProjectCacheInspection {
+		path: project_cache_path(root),
 		artifact: ProjectCacheArtifactState {
-			exists: path.is_file(),
+			exists: false,
 			readable: false,
 			valid: false,
 		},
@@ -815,10 +974,54 @@ pub fn inspect_project_cache(root: &Path, options: &ScanOptions) -> ProjectCache
 		compatibility: ProjectCacheCompatibilityState {
 			schema_supported: false,
 			project_key_matches: false,
-			hash_verification_enabled: options.cache_verify_hash,
+			hash_verification_enabled,
 		},
 		telemetry: None,
-	};
+	}
+}
+
+fn inspection_from_manifest(
+	root: &Path,
+	manifest: index_cache::CacheManifest,
+	expected_project_key: &str,
+	hash_verification_enabled: bool,
+) -> ProjectCacheInspection {
+	let schema_supported = manifest.schema_version == index_cache::CACHE_SCHEMA_VERSION;
+	let project_key_matches = manifest.project_key == expected_project_key;
+	ProjectCacheInspection {
+		path: project_cache_path(root),
+		artifact: ProjectCacheArtifactState {
+			exists: true,
+			readable: true,
+			valid: schema_supported,
+		},
+		schema_version: Some(manifest.schema_version),
+		compatibility: ProjectCacheCompatibilityState {
+			schema_supported,
+			project_key_matches,
+			hash_verification_enabled,
+		},
+		telemetry: Some(manifest.telemetry.into()),
+	}
+}
+
+/// Inspect the project's cache artifact without mutating it.
+///
+/// This is intended for diagnostics surfaces (`mdt info`, `mdt doctor`) that
+/// need to report cache health and telemetry details.
+pub fn inspect_project_cache(root: &Path, options: &ScanOptions) -> ProjectCacheInspection {
+	let expected_project_key = build_project_cache_key(root, options);
+	inspect_project_cache_with_key(root, options.cache_verify_hash, &expected_project_key)
+}
+
+fn inspect_project_cache_with_key(
+	root: &Path,
+	hash_verification_enabled: bool,
+	expected_project_key: &str,
+) -> ProjectCacheInspection {
+	let path = project_cache_path(root);
+	let mut inspection = empty_cache_inspection(root, hash_verification_enabled);
+	inspection.artifact.exists = path.is_file();
 
 	if !inspection.artifact.exists {
 		return inspection;
@@ -829,21 +1032,18 @@ pub fn inspect_project_cache(root: &Path, options: &ScanOptions) -> ProjectCache
 	};
 	inspection.artifact.readable = true;
 
-	let expected_project_key = build_project_cache_key(root, options);
-
-	if let Ok(manifest) = serde_json::from_slice::<index_cache::CacheManifest>(&bytes) {
-		inspection.schema_version = Some(manifest.schema_version);
-		inspection.compatibility.schema_supported =
-			manifest.schema_version == index_cache::CACHE_SCHEMA_VERSION;
-		inspection.compatibility.project_key_matches = manifest.project_key == expected_project_key;
-		inspection.artifact.valid = inspection.compatibility.schema_supported;
-		inspection.telemetry = Some(manifest.telemetry.into());
-		return inspection;
-	}
-
 	let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
 		return inspection;
 	};
+
+	if let Some(manifest) = index_cache::CacheManifest::from_json_value(&value) {
+		return inspection_from_manifest(
+			root,
+			manifest,
+			expected_project_key,
+			hash_verification_enabled,
+		);
+	}
 
 	let schema_version = value
 		.get("schema_version")
@@ -966,29 +1166,72 @@ fn parse_diagnostic_to_project(file: &Path, diag: ParseDiagnostic) -> ProjectDia
 	}
 }
 
-const READ_BUF_LEN: usize = 16 * 1024;
+const READ_BUF_LEN: usize = 64 * 1024;
 
 fn read_file_bytes<'a>(
 	file: &Path,
 	known_size: u64,
-	stack_buf: &'a mut [u8; READ_BUF_LEN],
+	stack_buf: &'a mut [u8],
 	scratch: &'a mut Vec<u8>,
 ) -> std::io::Result<&'a [u8]> {
 	let mut handle = File::open(file)?;
 
-	// For files larger than the stack buffer, read straight into the reusable
-	// heap scratch buffer to avoid an extra 16 KiB copy and extra read syscall.
 	if let Ok(expected_len) = usize::try_from(known_size) {
-		if expected_len > stack_buf.len() {
+		if expected_len >= stack_buf.len() {
+			// For files at or above the stack buffer size, read straight into
+			// the reusable heap scratch buffer to avoid an extra copy.
 			scratch.clear();
 			scratch.reserve(expected_len.saturating_add(1).min(16 * 1024 * 1024));
 			handle.read_to_end(scratch)?;
 			return Ok(scratch.as_slice());
 		}
+
+		if expected_len > 0 {
+			// Request `expected_len + 1` bytes in a single `read()` syscall:
+			// when the OS returns exactly `expected_len`, EOF has already been
+			// reached so we skip the trailing zero-byte EOF `read()`.
+			let limit = expected_len + 1;
+			let first = loop {
+				match handle.read(&mut stack_buf[..limit]) {
+					Ok(n) => break n,
+					Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+					Err(err) => return Err(err),
+				}
+			};
+
+			if first == 0 || first == expected_len {
+				return Ok(&stack_buf[..first]);
+			}
+
+			if first > expected_len {
+				// File grew after `stat`; spill to `scratch` and read to EOF.
+				scratch.clear();
+				scratch.reserve(first.saturating_mul(2).min(16 * 1024 * 1024));
+				scratch.extend_from_slice(&stack_buf[..first]);
+				loop {
+					match handle.read(stack_buf) {
+						Ok(0) => return Ok(scratch.as_slice()),
+						Ok(n) => scratch.extend_from_slice(&stack_buf[..n]),
+						Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+						Err(err) => return Err(err),
+					}
+				}
+			}
+
+			return read_remaining_into_buf(&mut handle, first, known_size, stack_buf, scratch);
+		}
 	}
 
-	let mut filled = 0usize;
+	read_remaining_into_buf(&mut handle, 0, known_size, stack_buf, scratch)
+}
 
+fn read_remaining_into_buf<'a>(
+	handle: &mut File,
+	mut filled: usize,
+	known_size: u64,
+	stack_buf: &'a mut [u8],
+	scratch: &'a mut Vec<u8>,
+) -> std::io::Result<&'a [u8]> {
 	loop {
 		match handle.read(&mut stack_buf[filled..]) {
 			Ok(0) => return Ok(&stack_buf[..filled]),
@@ -1112,7 +1355,7 @@ fn parse_file_for_scan(
 	namespace: Option<&str>,
 	origin: TemplateOrigin,
 	options: &ScanOptions,
-	stack_buf: &mut [u8; READ_BUF_LEN],
+	stack_buf: &mut [u8],
 	scratch: &mut Vec<u8>,
 ) -> MdtResult<index_cache::CachedFileData> {
 	let read_error = |reason: String| {
@@ -1178,52 +1421,45 @@ fn parse_file_for_scan(
 			}
 		})
 		.collect();
-	let mut providers = Vec::new();
-	let mut consumers = Vec::with_capacity(if origin == TemplateOrigin::Local {
+	let has_excluded_blocks = !options.excluded_blocks.is_empty();
+	let mut providers = Vec::with_capacity(if is_template { blocks.len() } else { 0 });
+	let mut consumers = Vec::with_capacity(if !is_template && origin == TemplateOrigin::Local {
 		blocks.len()
 	} else {
 		0
 	});
 
-	for block in &blocks {
-		let check_name = if block.r#type == BlockType::Provider {
-			qualify_block_name(effective_ns, &block.name)
-		} else {
-			Cow::Borrowed(block.name.as_str())
-		};
-		if is_excluded_name(&check_name) {
-			continue;
-		}
-		if let Err(MdtError::InvalidTransformerArgs {
-			name,
-			expected,
-			got,
-		}) = validate_transformers(&block.transformers)
-		{
-			diagnostics.push(ProjectDiagnostic {
-				file: file.to_path_buf(),
-				kind: DiagnosticKind::InvalidTransformerArgs {
-					name,
-					expected,
-					got,
-				},
-				line: block.opening.start.line,
-				column: block.opening.start.column,
-			});
-		}
-	}
-
 	for block in blocks {
-		let check_name = if block.r#type == BlockType::Provider {
-			qualify_block_name(effective_ns, &block.name)
-		} else {
-			Cow::Borrowed(block.name.as_str())
-		};
-		if is_excluded_name(&check_name) {
-			continue;
+		if has_excluded_blocks {
+			let check_name = if block.r#type == BlockType::Provider {
+				qualify_block_name(effective_ns, &block.name)
+			} else {
+				Cow::Borrowed(block.name.as_str())
+			};
+			if is_excluded_name(&check_name) {
+				continue;
+			}
 		}
 
-		let block_content = extract_content_between_tags(&content, &block);
+		if !block.transformers.is_empty() {
+			if let Err(MdtError::InvalidTransformerArgs {
+				name,
+				expected,
+				got,
+			}) = validate_transformers(&block.transformers)
+			{
+				diagnostics.push(ProjectDiagnostic {
+					file: file.to_path_buf(),
+					kind: DiagnosticKind::InvalidTransformerArgs {
+						name,
+						expected,
+						got,
+					},
+					line: block.opening.start.line,
+					column: block.opening.start.column,
+				});
+			}
+		}
 
 		match block.r#type {
 			BlockType::Provider => {
@@ -1239,6 +1475,7 @@ fn parse_file_for_scan(
 					continue;
 				}
 
+				let block_content = extract_content_between_tags(&content, &block);
 				providers.push(ProviderEntry {
 					block,
 					file: file.to_path_buf(),
@@ -1252,6 +1489,7 @@ fn parse_file_for_scan(
 				// shared directories and cached remote checkouts are read-only
 				// provider libraries.
 				if origin == TemplateOrigin::Local {
+					let block_content = extract_content_between_tags(&content, &block);
 					consumers.push(ConsumerEntry {
 						block,
 						file: file.to_path_buf(),
@@ -1285,7 +1523,7 @@ fn parse_files_parallel(
 	};
 
 	if worker_count <= 1 {
-		let mut stack_buf = [0u8; READ_BUF_LEN];
+		let mut stack_buf = vec![0u8; READ_BUF_LEN];
 		let mut scratch = Vec::new();
 		return files
 			.iter()
@@ -1306,7 +1544,7 @@ fn parse_files_parallel(
 	let batch_size = (files.len() / (worker_count * 4)).clamp(1, 8);
 	let cursor = AtomicUsize::new(0);
 	let run_worker = || {
-		let mut stack_buf = [0u8; READ_BUF_LEN];
+		let mut stack_buf = vec![0u8; READ_BUF_LEN];
 		let mut scratch = Vec::new();
 		let mut local = Vec::new();
 		loop {
@@ -1362,6 +1600,45 @@ fn parse_files_parallel(
 		.collect()
 }
 
+fn duplicate_provider_error(
+	root: &Path,
+	name: String,
+	first: &ProviderEntry,
+	second: &ProviderEntry,
+) -> MdtError {
+	let location = |entry: &ProviderEntry| {
+		format!(
+			"{}:{}",
+			relative_display_path(&entry.file, root),
+			entry.block.opening.start.line
+		)
+	};
+	MdtError::DuplicateProvider {
+		name,
+		first_file: location(first),
+		second_file: location(second),
+	}
+}
+
+pub(crate) fn insert_provider(
+	providers: &mut HashMap<String, ProviderEntry>,
+	root: &Path,
+	provider: ProviderEntry,
+) -> MdtResult<()> {
+	let qualified_name = provider.qualified_name().into_owned();
+	if let Some(existing) = providers.get(&qualified_name) {
+		return Err(duplicate_provider_error(
+			root,
+			qualified_name,
+			existing,
+			&provider,
+		));
+	}
+
+	providers.insert(qualified_name, provider);
+	Ok(())
+}
+
 fn check_duplicate_providers(root: &Path, entries: &[CachedFileEntry]) -> MdtResult<()> {
 	let mut seen: HashMap<Cow<'_, str>, &ProviderEntry> = HashMap::new();
 
@@ -1369,18 +1646,12 @@ fn check_duplicate_providers(root: &Path, entries: &[CachedFileEntry]) -> MdtRes
 		for provider in &entry.data.providers {
 			let qualified_name = provider.qualified_name();
 			if let Some(existing) = seen.get(&qualified_name) {
-				let location = |entry: &ProviderEntry| {
-					format!(
-						"{}:{}",
-						relative_display_path(&entry.file, root),
-						entry.block.opening.start.line
-					)
-				};
-				return Err(MdtError::DuplicateProvider {
-					name: qualified_name.into_owned(),
-					first_file: location(existing),
-					second_file: location(provider),
-				});
+				return Err(duplicate_provider_error(
+					root,
+					qualified_name.into_owned(),
+					existing,
+					provider,
+				));
 			}
 			seen.insert(qualified_name, provider);
 		}
@@ -1402,23 +1673,7 @@ fn build_project_from_entries_owned(
 		diagnostics.extend(entry.data.diagnostics);
 
 		for provider in entry.data.providers {
-			let qualified_name = provider.qualified_name().into_owned();
-			if let Some(existing) = providers.get(&qualified_name) {
-				let location = |entry: &ProviderEntry| {
-					format!(
-						"{}:{}",
-						relative_display_path(&entry.file, root),
-						entry.block.opening.start.line
-					)
-				};
-				return Err(MdtError::DuplicateProvider {
-					name: qualified_name,
-					first_file: location(existing),
-					second_file: location(&provider),
-				});
-			}
-
-			providers.insert(qualified_name, provider);
+			insert_provider(&mut providers, root, provider)?;
 		}
 
 		// Only the project's own files are consumers: a shared `*.t.md` read
@@ -1498,123 +1753,230 @@ fn add_unused_provider_diagnostics(
 ///
 /// Returns [`MdtError`] if I/O operations fail, file reading fails, or duplicate providers are found.
 pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResult<Project> {
+	scan_project_with_options_detailed(root, options, true).map(|(project, _)| project)
+}
+
+/// Scan a directory with the given [`ScanOptions`], returning both the scanned
+/// [`Project`] and an in-memory [`ProjectCacheInspection`] without re-reading
+/// `.mdt/cache/index-v2.json`.
+///
+/// When `write_cache` is `false`, the on-disk index cache is left untouched.
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if I/O operations fail, file reading fails, or
+/// duplicate providers are found.
+pub(crate) fn scan_project_with_options_detailed(
+	root: &Path,
+	options: &ScanOptions,
+	write_cache: bool,
+) -> MdtResult<(Project, ProjectCacheInspection)> {
 	let (files, mounts) = collect_project_files(root, options)?;
 
 	crate::mdt_debug!("collected files for scanning files={}", files.len());
 
-	let project_key = build_project_cache_key(root, options);
-	let collected = collect_file_fingerprints(
+	let (project_key_hash, project_key) = build_project_cache_key_parts(root, options);
+	let mut collected = collect_file_fingerprints(
 		root,
 		files,
 		options.max_file_size,
 		options.cache_verify_hash,
 	)?;
+	// Guarantee strict `rel_key` order for the O(N) sorted two-pointer merge.
+	if !collected.windows(2).all(|w| w[0].0 <= w[1].0) {
+		collected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+	}
 	let total_files = collected.len();
-	let cache = index_cache::load(root, &project_key);
+	let (loaded_cache, manifest_existed) =
+		index_cache::load_headers(root, &project_key, project_key_hash);
 
-	if let Some(mut cached) = cache {
-		let full_hit = cached.entries.len() == total_files
-			&& cached
-				.entries
+	if let Some(mut loaded) = loaded_cache {
+		let full_hit = loaded.headers.len() == total_files
+			&& loaded
+				.headers
 				.iter()
 				.zip(&collected)
-				.all(|(entry, (rel_key, _, fp))| {
-					entry.fingerprint == *fp && entry.rel_key == *rel_key
+				.all(|(header, (rel_key, _, fp))| {
+					header.fingerprint == *fp && header.rel_key == *rel_key
 				});
 
 		if full_hit {
-			cached
-				.manifest
-				.telemetry
-				.record_scan(true, total_files, 0, total_files);
-			index_cache::save_manifest_only(root, &cached.manifest);
+			if let Some(body) = loaded.decode_body() {
+				if let Some(project_result) = body.decode_all_into_project(&loaded.headers, root) {
+					let mut project = project_result?;
+					add_unused_provider_diagnostics(
+						root,
+						&project.providers,
+						&project.consumers,
+						&mut project.diagnostics,
+					);
 
-			return build_project_from_entries_owned(root, cached.entries);
-		}
+					let inspection = if write_cache {
+						loaded
+							.manifest
+							.telemetry
+							.record_scan(true, total_files, 0, total_files);
+						if index_cache::save_manifest_only(root, &loaded.manifest) {
+							inspection_from_manifest(
+								root,
+								loaded.manifest,
+								&project_key,
+								options.cache_verify_hash,
+							)
+						} else {
+							inspect_project_cache_with_key(
+								root,
+								options.cache_verify_hash,
+								&project_key,
+							)
+						}
+					} else {
+						inspection_from_manifest(
+							root,
+							loaded.manifest,
+							&project_key,
+							options.cache_verify_hash,
+						)
+					};
 
-		// Partial / incremental reuse: index previous entries by rel_key and
-		// move unchanged entries directly into the next entry list.
-		let previous_telemetry = Some(cached.manifest.telemetry);
-		let previous_generation = cached.manifest.generation;
-		let mut prev_slots: Vec<Option<CachedFileEntry>> =
-			cached.entries.into_iter().map(Some).collect();
-		let prev_index: HashMap<&str, usize> = prev_slots
-			.iter()
-			.enumerate()
-			.filter_map(|(idx, slot)| slot.as_ref().map(|entry| (entry.rel_key.as_str(), idx)))
-			.collect();
-
-		let mut reuse_slot: Vec<Option<usize>> = Vec::with_capacity(total_files);
-		let mut miss_indices: Vec<usize> = Vec::new();
-		let mut reused_file_count = 0usize;
-
-		for (idx, (rel_key, _, fp)) in collected.iter().enumerate() {
-			if let Some(&prev_idx) = prev_index.get(rel_key.as_str()) {
-				if prev_slots[prev_idx]
-					.as_ref()
-					.is_some_and(|entry| entry.fingerprint == *fp)
+					return Ok((project, inspection));
+				}
+			}
+		} else if let Some(body) = loaded.decode_body() {
+			// Partial / incremental reuse via zero-alloc O(N) sorted two-pointer merge.
+			let mut miss_indices: Vec<usize> = Vec::new();
+			let mut h_idx = 0usize;
+			for (c_idx, (rel_key, _, fp)) in collected.iter().enumerate() {
+				while h_idx < loaded.headers.len()
+					&& loaded.headers[h_idx].rel_key.as_str() < rel_key.as_str()
 				{
-					reuse_slot.push(Some(prev_idx));
-					reused_file_count += 1;
-					continue;
+					h_idx += 1;
+				}
+				if h_idx < loaded.headers.len()
+					&& loaded.headers[h_idx].rel_key.as_str() == rel_key.as_str()
+				{
+					let matched = loaded.headers[h_idx].fingerprint == *fp;
+					h_idx += 1;
+					if matched {
+						continue;
+					}
+				}
+				miss_indices.push(c_idx);
+			}
+
+			let reparsed_file_count = miss_indices.len();
+			let reused_file_count = total_files - reparsed_file_count;
+
+			let parsed_misses = if miss_indices.is_empty() {
+				Vec::new()
+			} else {
+				let miss_paths: Vec<(&Path, u64, Option<&str>, TemplateOrigin)> = miss_indices
+					.iter()
+					.map(|&idx| {
+						let path = collected[idx].1.as_path();
+						let (ns, origin) = resolve_file_mount(path, root, &mounts);
+						(path, collected[idx].2.size, ns, origin)
+					})
+					.collect();
+				let parse_results = parse_files_parallel(&miss_paths, options);
+				let mut parsed = Vec::with_capacity(miss_indices.len());
+				for result in parse_results {
+					parsed.push(result?);
+				}
+				parsed
+			};
+
+			// Pass 2: decode only the reused files from Section 2 and merge with
+			// parsed misses in sorted `rel_key` order.
+			let mut miss_iter = parsed_misses.into_iter();
+			let mut next_entries = Vec::with_capacity(total_files);
+			let mut decode_ok = true;
+			let mut h_idx = 0usize;
+
+			for (rel_key, _, fp) in &mut collected {
+				while h_idx < loaded.headers.len()
+					&& loaded.headers[h_idx].rel_key.as_str() < rel_key.as_str()
+				{
+					h_idx += 1;
+				}
+				if h_idx < loaded.headers.len()
+					&& loaded.headers[h_idx].rel_key.as_str() == rel_key.as_str()
+				{
+					let header = &loaded.headers[h_idx];
+					h_idx += 1;
+					if header.fingerprint == *fp {
+						let Some(data) = body.decode_entry_data(header, root) else {
+							decode_ok = false;
+							break;
+						};
+						next_entries.push(CachedFileEntry {
+							rel_key: std::mem::take(rel_key),
+							fingerprint: *fp,
+							data,
+						});
+						continue;
+					}
+				}
+				let data = miss_iter
+					.next()
+					.unwrap_or_else(|| panic!("missing parsed result for cache miss"));
+				next_entries.push(CachedFileEntry {
+					rel_key: std::mem::take(rel_key),
+					fingerprint: *fp,
+					data,
+				});
+			}
+
+			if decode_ok {
+				drop(body);
+				drop(collected);
+
+				if write_cache {
+					check_duplicate_providers(root, &next_entries)?;
+					let mut next_cache = ProjectIndexCache::new(
+						project_key.clone(),
+						next_entries,
+						Some(loaded.manifest.telemetry),
+						loaded.manifest.generation,
+					);
+					next_cache.manifest.telemetry.record_scan(
+						false,
+						reused_file_count,
+						reparsed_file_count,
+						total_files,
+					);
+					let saved = index_cache::save(root, &next_cache);
+					let project = build_project_from_entries_owned(root, next_cache.entries)?;
+					let inspection = if saved {
+						inspection_from_manifest(
+							root,
+							next_cache.manifest,
+							&project_key,
+							options.cache_verify_hash,
+						)
+					} else {
+						inspect_project_cache_with_key(root, options.cache_verify_hash, &project_key)
+					};
+					return Ok((project, inspection));
+				}
+
+				let project = build_project_from_entries_owned(root, next_entries)?;
+				let inspection = inspection_from_manifest(
+					root,
+					loaded.manifest,
+					&project_key,
+					options.cache_verify_hash,
+				);
+				return Ok((project, inspection));
+			}
+
+			// Corrupt binary body: restore taken keys before falling back to cold scan.
+			for (rel_key, path, _) in &mut collected {
+				if rel_key.is_empty() {
+					*rel_key = index_cache::relative_file_key(root, path);
 				}
 			}
-			reuse_slot.push(None);
-			miss_indices.push(idx);
 		}
-
-		drop(prev_index);
-
-		let miss_paths: Vec<(&Path, u64, Option<&str>, TemplateOrigin)> = miss_indices
-			.iter()
-			.map(|&idx| {
-				let path = collected[idx].1.as_path();
-				let (ns, origin) = resolve_file_mount(path, root, &mounts);
-				(path, collected[idx].2.size, ns, origin)
-			})
-			.collect();
-		let parse_results = parse_files_parallel(&miss_paths, options);
-		let mut parsed_misses = Vec::with_capacity(miss_indices.len());
-		for result in parse_results {
-			parsed_misses.push(result?);
-		}
-
-		let mut miss_iter = parsed_misses.into_iter();
-		let mut next_entries = Vec::with_capacity(total_files);
-		for (idx, (rel_key, _, fp)) in collected.into_iter().enumerate() {
-			if let Some(prev_idx) = reuse_slot[idx] {
-				if let Some(entry) = prev_slots[prev_idx].take() {
-					next_entries.push(entry);
-					continue;
-				}
-			}
-			let data = miss_iter
-				.next()
-				.unwrap_or_else(|| panic!("missing parsed result for cache miss"));
-			next_entries.push(CachedFileEntry {
-				rel_key,
-				fingerprint: fp,
-				data,
-			});
-		}
-
-		let reparsed_file_count = miss_indices.len();
-		check_duplicate_providers(root, &next_entries)?;
-		let mut next_cache = ProjectIndexCache::new(
-			project_key,
-			next_entries,
-			previous_telemetry,
-			previous_generation,
-		);
-		next_cache.manifest.telemetry.record_scan(
-			false,
-			reused_file_count,
-			reparsed_file_count,
-			total_files,
-		);
-		index_cache::save(root, &next_cache);
-
-		return build_project_from_entries_owned(root, next_cache.entries);
 	}
 
 	// Cold scan: no compatible cache exists.
@@ -1636,15 +1998,35 @@ pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResul
 		});
 	}
 
-	check_duplicate_providers(root, &next_entries)?;
-	let mut next_cache = ProjectIndexCache::new(project_key, next_entries, None, 0);
-	next_cache
-		.manifest
-		.telemetry
-		.record_scan(false, 0, total_files, total_files);
-	index_cache::save(root, &next_cache);
-
-	build_project_from_entries_owned(root, next_cache.entries)
+	if write_cache {
+		check_duplicate_providers(root, &next_entries)?;
+		let mut next_cache = ProjectIndexCache::new(project_key.clone(), next_entries, None, 0);
+		next_cache
+			.manifest
+			.telemetry
+			.record_scan(false, 0, total_files, total_files);
+		let saved = index_cache::save(root, &next_cache);
+		let project = build_project_from_entries_owned(root, next_cache.entries)?;
+		let inspection = if saved {
+			inspection_from_manifest(
+				root,
+				next_cache.manifest,
+				&project_key,
+				options.cache_verify_hash,
+			)
+		} else {
+			inspect_project_cache_with_key(root, options.cache_verify_hash, &project_key)
+		};
+		Ok((project, inspection))
+	} else {
+		let project = build_project_from_entries_owned(root, next_entries)?;
+		let inspection = if manifest_existed {
+			inspect_project_cache_with_key(root, options.cache_verify_hash, &project_key)
+		} else {
+			empty_cache_inspection(root, options.cache_verify_hash)
+		};
+		Ok((project, inspection))
+	}
 }
 
 /// Extract the text content between a block's opening tag end and closing tag
@@ -1761,7 +2143,8 @@ fn collect_template_namespaces(
 				exclude: &empty_exclude,
 				use_gitignore: false,
 				nested_gitignore: false,
-				accept: &is_template_file,
+				accept: FileAcceptMode::TemplateOnly,
+				include_root: None,
 			};
 			let outcome = walk_tree(target, meta, None, &walk_config, files)?;
 			*saw_symlink |= outcome.saw_symlink;
@@ -1770,7 +2153,8 @@ fn collect_template_namespaces(
 				exclude,
 				use_gitignore,
 				nested_gitignore: base_ignores.nested,
-				accept: &is_template_file,
+				accept: FileAcceptMode::TemplateOnly,
+				include_root: None,
 			};
 			let outcome = walk_tree(
 				target,
@@ -1796,6 +2180,28 @@ fn collect_template_namespaces(
 	Ok(mounts)
 }
 
+#[inline]
+fn strip_root_bytes<'a>(
+	path: &'a Path,
+	root_bytes: &[u8],
+	root_ends_sep: bool,
+) -> Option<&'a [u8]> {
+	let bytes = path.as_os_str().as_encoded_bytes();
+	if !bytes.starts_with(root_bytes) {
+		return None;
+	}
+	if root_ends_sep {
+		Some(&bytes[root_bytes.len()..])
+	} else if bytes
+		.get(root_bytes.len())
+		.is_some_and(|&b| b == b'/' || b == b'\\')
+	{
+		Some(&bytes[root_bytes.len() + 1..])
+	} else {
+		None
+	}
+}
+
 /// Collect every file the scan should parse: markdown and supported source
 /// files, `*.t.md` files from `[templates] paths` and `[templates.namespaces]`
 /// (local, external, and remote), and files matching `[include] patterns`.
@@ -1810,14 +2216,7 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 	let mut saw_symlink = false;
 	let mut root_visited_dirs = HashSet::new();
 
-	let has_include = !options.include_set.is_empty();
-	let accept_root = |path: &Path| {
-		is_scannable_file(path)
-			|| (has_include
-				&& path
-					.strip_prefix(root)
-					.is_ok_and(|relative| options.include_set.is_match(relative)))
-	};
+	let include_root = (!options.include_set.is_empty()).then_some((root, &options.include_set));
 
 	if let Ok(root_meta) = std::fs::metadata(root) {
 		if root_meta.is_dir() {
@@ -1825,7 +2224,8 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 				exclude: &exclude,
 				use_gitignore,
 				nested_gitignore: base_ignores.nested,
-				accept: &accept_root,
+				accept: FileAcceptMode::Scannable,
+				include_root,
 			};
 			let outcome = walk_tree(
 				root.to_path_buf(),
@@ -1838,6 +2238,8 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 			root_visited_dirs = outcome.visited_dirs;
 		}
 	}
+
+	let root_file_count = files.len();
 
 	for template_dir in &options.template_paths {
 		// Normalized so shared directories outside the project are
@@ -1869,7 +2271,8 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 			exclude: &exclude,
 			use_gitignore,
 			nested_gitignore: base_ignores.nested,
-			accept: &is_template_file,
+			accept: FileAcceptMode::TemplateOnly,
+			include_root: None,
 		};
 		let outcome = walk_tree(
 			dir,
@@ -1895,12 +2298,24 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 		)?
 	};
 
-	// Overlapping walks (`[templates] paths` / local namespaces inside the
-	// project) may find the same paths again. Only symlinks can make two
-	// different paths name one file, so deduplicate by inode (Unix) /
-	// canonical path (non-Unix) only when a walk encountered a symlink.
-	files.sort_by(|a, b| a.0.as_os_str().cmp(b.0.as_os_str()));
-	files.dedup_by(|a, b| a.0 == b.0);
+	let used_extra_walks = files.len() > root_file_count;
+
+	// Sort comparing only the suffix after `root` to avoid re-comparing the
+	// shared root prefix on every comparison. Only deduplicate by path when
+	// extra walks (`[templates] paths` / namespaces) appended entries, and only
+	// deduplicate by inode/canonical path when a walk encountered a symlink.
+	let root_bytes = root.as_os_str().as_encoded_bytes();
+	let root_ends_sep = root_bytes.last().is_some_and(|&b| b == b'/' || b == b'\\');
+	files.sort_unstable_by(|a, b| {
+		let ka = strip_root_bytes(&a.0, root_bytes, root_ends_sep)
+			.unwrap_or_else(|| a.0.as_os_str().as_encoded_bytes());
+		let kb = strip_root_bytes(&b.0, root_bytes, root_ends_sep)
+			.unwrap_or_else(|| b.0.as_os_str().as_encoded_bytes());
+		ka.cmp(kb)
+	});
+	if used_extra_walks {
+		files.dedup_by(|a, b| a.0 == b.0);
+	}
 
 	if saw_symlink {
 		#[cfg(unix)]
@@ -1932,13 +2347,27 @@ struct IgnoreChain {
 
 impl IgnoreChain {
 	fn push_file(parent: Option<Arc<Self>>, dir: &Path, file: &Path) -> Option<Arc<Self>> {
-		if !file.is_file() {
+		let Ok(content) = std::fs::read_to_string(file) else {
+			return parent;
+		};
+
+		let mut builder = GitignoreBuilder::new(dir);
+		let mut has_rules = false;
+		for line in content.lines() {
+			let trimmed = line.strip_suffix('\r').unwrap_or(line).trim_end_matches(' ');
+			if trimmed.is_empty() || trimmed.starts_with('#') {
+				continue;
+			}
+			// A malformed line only disables that line, as in git.
+			if builder.add_line(line).is_ok() {
+				has_rules = true;
+			}
+		}
+
+		if !has_rules {
 			return parent;
 		}
 
-		let mut builder = GitignoreBuilder::new(dir);
-		// A malformed line only disables that line, as in git.
-		builder.add(file);
 		Some(Arc::new(Self {
 			matcher: builder.build(),
 			parent,
@@ -2013,11 +2442,56 @@ type VisitedDirKey = (u64, u64);
 #[cfg(not(unix))]
 type VisitedDirKey = PathBuf;
 
+#[derive(Clone, Copy)]
+enum FileAcceptMode {
+	Scannable,
+	TemplateOnly,
+}
+
 struct WalkConfig<'a> {
 	exclude: &'a Gitignore,
 	use_gitignore: bool,
 	nested_gitignore: bool,
-	accept: &'a (dyn Fn(&Path) -> bool + Sync),
+	accept: FileAcceptMode,
+	include_root: Option<(&'a Path, &'a GlobSet)>,
+}
+
+impl WalkConfig<'_> {
+	/// Fast pre-`PathBuf` filter on a regular file's `OsStr` name.
+	///
+	/// Returns `Some(true)` if definitely accepted, `Some(false)` if definitely
+	/// rejected (skipping `entry.path()` allocation), or `None` when an
+	/// `[include] patterns` glob check against the relative path is required.
+	#[inline]
+	fn pre_accept_file_name(&self, name: &OsStr) -> Option<bool> {
+		let path = Path::new(name);
+		match self.accept {
+			FileAcceptMode::Scannable => {
+				if is_scannable_file(path) {
+					Some(true)
+				} else if self.include_root.is_none() {
+					Some(false)
+				} else {
+					None
+				}
+			}
+			FileAcceptMode::TemplateOnly => Some(is_template_file(path)),
+		}
+	}
+
+	#[inline]
+	fn accepts_path(&self, path: &Path) -> bool {
+		match self.accept {
+			FileAcceptMode::Scannable => {
+				is_scannable_file(path)
+					|| self.include_root.is_some_and(|(root, include_set)| {
+						path.strip_prefix(root)
+							.is_ok_and(|relative| include_set.is_match(relative))
+					})
+			}
+			FileAcceptMode::TemplateOnly => is_template_file(path),
+		}
+	}
 }
 
 struct DirTask {
@@ -2060,10 +2534,11 @@ pub(crate) fn cached_parallelism() -> usize {
 /// applied; sub-projects with their own mdt config skipped; cycle-safe via
 /// `(dev, ino)`).
 ///
-/// Small trees stay completely single-threaded (avoiding OS thread spawn and
-/// condvar synchronization overhead). Once traversal discovers enough
-/// concurrent subdirectories on a multi-core machine, remaining directories
-/// fan out across cores with the calling thread participating as worker 0.
+/// Small and medium trees stay completely single-threaded (avoiding OS thread
+/// spawn and condvar synchronization overhead). Once traversal discovers a
+/// wide pending directory frontier on a multi-core machine, remaining
+/// directories fan out across cores with the calling thread participating as
+/// worker 0.
 fn walk_tree(
 	root_dir: PathBuf,
 	root_meta: Metadata,
@@ -2072,7 +2547,7 @@ fn walk_tree(
 	files: &mut Vec<(PathBuf, Metadata)>,
 ) -> MdtResult<WalkOutcome> {
 	const INLINE_DIR_LIMIT: usize = 4;
-	const PARALLEL_MIN_PENDING: usize = 3;
+	const PARALLEL_MIN_PENDING: usize = 24;
 
 	let shared = SharedWalkState {
 		visited_dirs: Mutex::new(HashSet::new()),
@@ -2095,9 +2570,8 @@ fn walk_tree(
 		&mut pending,
 	)?;
 
-	// Walk tiny 1-2 subdirectory trees inline without touching thread-spawning
-	// or condvar state, while fanning out immediately once a broader subtree
-	// appears (such as `modules/group-*` or workspace crates).
+	// Walk shallow trees inline without touching thread-spawning or condvar
+	// state, only fanning out when a genuinely wide directory tree appears.
 	let mut walked_inline = 1usize;
 	while !pending.is_empty()
 		&& pending.len() < PARALLEL_MIN_PENDING
@@ -2109,10 +2583,11 @@ fn walk_tree(
 		}
 	}
 
-	let worker_count = if pending.len() < PARALLEL_MIN_PENDING {
+	let max_parallel = cached_parallelism().saturating_sub(1);
+	let worker_count = if pending.len() < PARALLEL_MIN_PENDING || max_parallel <= 1 {
 		1
 	} else {
-		cached_parallelism()
+		(pending.len() / 8).clamp(1, max_parallel)
 	};
 
 	if worker_count <= 1 {
@@ -2177,8 +2652,13 @@ fn walk_tree(
 					break;
 				}
 				if !local_subdirs.is_empty() {
+					let added = local_subdirs.len();
 					q.tasks.append(&mut local_subdirs);
-					cvar.notify_all();
+					if added == 1 {
+						cvar.notify_one();
+					} else {
+						cvar.notify_all();
+					}
 				} else if q.tasks.is_empty() && q.active == 0 {
 					cvar.notify_all();
 				}
@@ -2227,19 +2707,28 @@ fn walk_single_dir(
 ) -> MdtResult<()> {
 	let dir_key = visited_dir_key(&task.dir, &task.meta);
 	{
-		let visited = shared
+		let mut visited = shared
 			.visited_dirs
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		if visited.contains(&dir_key) {
+		if !visited.insert(dir_key) {
 			return Ok(());
 		}
 	}
 
+	let unvisit = || {
+		let mut visited = shared
+			.visited_dirs
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		visited.remove(&visited_dir_key(&task.dir, &task.meta));
+	};
+
 	// Read directory entries once, inspecting names in memory to detect
-	// sub-project configs (`mdt.toml`, `.mdt.toml`, `.config/mdt.toml`)
-	// and nested `.gitignore` files without issuing 4 extra `statx` calls
-	// per directory.
+	// sub-project configs (`mdt.toml`, `.mdt.toml`, `.config/mdt.toml`) and
+	// nested `.gitignore` files without issuing extra `statx` calls per
+	// directory, and rejecting non-scannable regular files before allocating
+	// a `PathBuf` via `entry.path()`.
 	let mut entries = Vec::new();
 	let mut has_gitignore = false;
 	let check_gitignore = task.is_subdir && config.use_gitignore && config.nested_gitignore;
@@ -2261,10 +2750,12 @@ fn walk_single_dir(
 						Err(_) => entry.path().is_file(),
 					};
 					if is_file {
+						unvisit();
 						return Ok(());
 					}
 				}
 				Some(".config") if entry.path().join("mdt.toml").is_file() => {
+					unvisit();
 					return Ok(());
 				}
 				_ => {}
@@ -2279,20 +2770,19 @@ fn walk_single_dir(
 			continue;
 		}
 
-		entries.push(entry);
-	}
+		let file_type = entry.file_type();
+		let pre_accepted = match &file_type {
+			Ok(ft) if ft.is_file() => {
+				match config.pre_accept_file_name(&file_name) {
+					Some(true) => true,
+					Some(false) => continue,
+					None => false,
+				}
+			}
+			_ => false,
+		};
 
-	// Record this directory as visited only after confirming it is not a
-	// separate sub-project, and before enqueueing any children so symlink
-	// cycles still terminate immediately.
-	{
-		let mut visited = shared
-			.visited_dirs
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		if !visited.insert(dir_key) {
-			return Ok(());
-		}
+		entries.push((entry, file_type, pre_accepted));
 	}
 
 	let ignores = if has_gitignore {
@@ -2301,15 +2791,14 @@ fn walk_single_dir(
 		task.ignores
 	};
 
-	for entry in entries {
+	for (entry, file_type, pre_accepted) in entries {
 		let path = entry.path();
-		let file_type = entry.file_type();
 
 		match file_type {
 			Ok(ft) if ft.is_file() => {
 				// Reject non-scannable regular files before touching
 				// ignore rules or issuing a `statx` syscall.
-				if !(config.accept)(&path) {
+				if !pre_accepted && !config.accepts_path(&path) {
 					continue;
 				}
 				if IgnoreChain::is_ignored(ignores.as_ref(), &path, false)
@@ -2358,7 +2847,7 @@ fn walk_single_dir(
 						is_subdir: true,
 						ignores: ignores.clone(),
 					});
-				} else if metadata.is_file() && (config.accept)(&path) {
+				} else if metadata.is_file() && config.accepts_path(&path) {
 					out_files.push((path, metadata));
 				}
 			}
@@ -2465,10 +2954,15 @@ pub fn find_missing_providers(project: &Project) -> Vec<String> {
 	missing
 }
 
-/// Compute the Levenshtein edit distance between two strings.
+/// Compute the Levenshtein edit distance between two strings (by Unicode
+/// scalar value).
 pub fn levenshtein_distance(a: &str, b: &str) -> usize {
-	let a_len = a.len();
-	let b_len = b.len();
+	if a == b {
+		return 0;
+	}
+
+	let a_len = a.chars().count();
+	let b_len = b.chars().count();
 
 	if a_len == 0 {
 		return b_len;
@@ -2478,23 +2972,40 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
 		return a_len;
 	}
 
-	let mut prev_row: Vec<usize> = (0..=b_len).collect();
-	let mut curr_row = vec![0; b_len + 1];
+	let (a, b, b_len) = if a_len < b_len {
+		(b, a, a_len)
+	} else {
+		(a, b, b_len)
+	};
 
-	for (i, a_char) in a.chars().enumerate() {
-		curr_row[0] = i + 1;
+	const STACK_MAX: usize = 64;
+	if b_len <= STACK_MAX {
+		let mut stack_row = [0usize; STACK_MAX + 1];
+		levenshtein_with_row(a, b, &mut stack_row[..=b_len])
+	} else {
+		let mut heap_row = vec![0usize; b_len + 1];
+		levenshtein_with_row(a, b, &mut heap_row)
+	}
+}
 
-		for (j, b_char) in b.chars().enumerate() {
-			let cost = usize::from(a_char != b_char);
-			curr_row[j + 1] = (prev_row[j + 1] + 1)
-				.min(curr_row[j] + 1)
-				.min(prev_row[j] + cost);
-		}
-
-		std::mem::swap(&mut prev_row, &mut curr_row);
+fn levenshtein_with_row(a: &str, b: &str, row: &mut [usize]) -> usize {
+	for (j, slot) in row.iter_mut().enumerate() {
+		*slot = j;
 	}
 
-	prev_row[b_len]
+	for (i, a_char) in a.chars().enumerate() {
+		let mut prev_diag = row[0];
+		row[0] = i + 1;
+
+		for (j, b_char) in b.chars().enumerate() {
+			let old_above = row[j + 1];
+			let cost = usize::from(a_char != b_char);
+			row[j + 1] = (old_above + 1).min(row[j] + 1).min(prev_diag + cost);
+			prev_diag = old_above;
+		}
+	}
+
+	row[row.len() - 1]
 }
 
 /// Suggest up to three similar provider names for a missing consumer reference.
@@ -2505,10 +3016,19 @@ pub fn suggest_similar_provider_names<'a>(
 	name: &str,
 	provider_names: impl IntoIterator<Item = &'a str>,
 ) -> Vec<&'a str> {
-	let max_distance = (name.len() / 2).max(2);
+	let mut iter = provider_names.into_iter();
+	suggest_similar_inner(name, &mut iter)
+}
+
+#[cold]
+#[inline(never)]
+fn suggest_similar_inner<'a>(
+	name: &str,
+	provider_names: &mut dyn Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+	let max_distance = (name.chars().count() / 2).max(2);
 	let query_leaf = split_qualified_name(name).1;
 	let mut candidates: Vec<(&'a str, usize, usize)> = provider_names
-		.into_iter()
 		.filter_map(|provider_name| {
 			if provider_name == name {
 				return None;

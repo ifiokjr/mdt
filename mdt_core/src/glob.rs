@@ -1192,17 +1192,6 @@ impl GitignoreBuilder {
 		}
 	}
 
-	/// Parse and add all lines from a `.gitignore` file, skipping malformed lines
-	/// (matching Git's lenient behavior for `.gitignore` files).
-	pub(crate) fn add(&mut self, path: &Path) {
-		let Ok(content) = std::fs::read_to_string(path) else {
-			return;
-		};
-		for line in content.lines() {
-			let _ = self.add_line(line);
-		}
-	}
-
 	/// Parse and add a single `.gitignore`-syntax line, returning an error if the
 	/// glob syntax is invalid.
 	pub(crate) fn add_line(&mut self, line: &str) -> Result<(), GlobError> {
