@@ -18,8 +18,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use serde::Serialize;
-use tracing::debug;
-use tracing::instrument;
 
 use crate::Block;
 use crate::BlockType;
@@ -633,7 +631,6 @@ pub struct ConsumerEntry {
 /// # Errors
 ///
 /// Returns [`MdtError`] if I/O operations fail or if config parsing fails.
-#[instrument]
 pub fn scan_project(root: &Path) -> MdtResult<Project> {
 	scan_project_with_options(root, &ScanOptions::default())
 }
@@ -643,7 +640,6 @@ pub fn scan_project(root: &Path) -> MdtResult<Project> {
 /// # Errors
 ///
 /// Returns [`MdtError`] if config loading, data file reading, or I/O operations fail.
-#[instrument]
 pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
 	scan_project_with_config_and_remote_options(root, RemoteFetchOptions::default())
 }
@@ -655,22 +651,16 @@ pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
 ///
 /// Returns [`MdtError`] if config loading, remote materialization, data file
 /// reading, or I/O operations fail.
-#[instrument]
 pub fn scan_project_with_config_and_remote_options(
 	root: &Path,
 	remote_options: RemoteFetchOptions,
 ) -> MdtResult<ProjectContext> {
 	let config = MdtConfig::load(root)?;
-	debug!(config_found = config.is_some(), "loaded project config");
+	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
 	let mut options = ScanOptions::from_config(config.as_ref());
 	options.remote_options = remote_options;
 	let project = scan_project_with_options(root, &options)?;
-	debug!(
-		providers = project.providers.len(),
-		consumers = project.consumers.len(),
-		diagnostics = project.diagnostics.len(),
-		"project scan complete",
-	);
+	crate::mdt_debug!("project scan complete providers={} consumers={} diagnostics={}", project.providers.len(), project.consumers.len(), project.diagnostics.len());
 	let padding = config.as_ref().and_then(|c| c.padding.clone());
 	let format = config
 		.as_ref()
@@ -693,7 +683,7 @@ pub fn scan_project_with_config_and_remote_options(
 		None => HashMap::new(),
 	};
 
-	debug!(data_namespaces = data.len(), "loaded data sources");
+	crate::mdt_debug!("loaded data sources data_namespaces={}", data.len());
 
 	Ok(ProjectContext {
 		root: root.to_path_buf(),
@@ -1507,17 +1497,10 @@ fn add_unused_provider_diagnostics(
 /// # Errors
 ///
 /// Returns [`MdtError`] if I/O operations fail, file reading fails, or duplicate providers are found.
-#[instrument(skip(options), fields(
-	exclude_count = options.exclude_patterns.len(),
-	template_paths = options.template_paths.len(),
-	template_namespaces = options.template_namespaces.len(),
-	max_file_size = options.max_file_size,
-	disable_gitignore = options.disable_gitignore,
-))]
 pub fn scan_project_with_options(root: &Path, options: &ScanOptions) -> MdtResult<Project> {
 	let (files, mounts) = collect_project_files(root, options)?;
 
-	debug!(files = files.len(), "collected files for scanning");
+	crate::mdt_debug!("collected files for scanning files={}", files.len());
 
 	let project_key = build_project_cache_key(root, options);
 	let collected = collect_file_fingerprints(
@@ -2463,10 +2446,6 @@ pub fn is_template_file(path: &Path) -> bool {
 
 /// Find all provider block names that are referenced by consumers but have no
 /// matching provider.
-#[instrument(skip(project), fields(
-	providers = project.providers.len(),
-	consumers = project.consumers.len(),
-))]
 pub fn find_missing_providers(project: &Project) -> Vec<String> {
 	let mut missing = Vec::new();
 
@@ -2482,7 +2461,7 @@ pub fn find_missing_providers(project: &Project) -> Vec<String> {
 		}
 	}
 
-	debug!(missing = missing.len(), "found missing providers");
+	crate::mdt_debug!("found missing providers missing={}", missing.len());
 	missing
 }
 
@@ -2565,10 +2544,6 @@ pub fn suggest_similar_provider_names<'a>(
 }
 
 /// Validate that all consumer blocks have matching providers.
-#[instrument(skip(project), fields(
-	providers = project.providers.len(),
-	consumers = project.consumers.len(),
-))]
 pub fn validate_project(project: &Project) -> MdtResult<()> {
 	let missing = find_missing_providers(project);
 
@@ -2576,6 +2551,6 @@ pub fn validate_project(project: &Project) -> MdtResult<()> {
 		return Err(MdtError::MissingProvider(name));
 	}
 
-	debug!("project validation passed");
+	crate::mdt_debug!("project validation passed");
 	Ok(())
 }

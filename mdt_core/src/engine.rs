@@ -9,10 +9,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 
-use tracing::debug;
-use tracing::instrument;
-use tracing::trace;
-use tracing::warn;
 
 use crate::Argument;
 use crate::Block;
@@ -338,12 +334,11 @@ fn render_with_env(
 /// If data is empty or the content has no template syntax, returns the
 /// content unchanged.
 #[allow(clippy::implicit_hasher)]
-#[instrument(skip(content, data), fields(content_len = content.len(), data_keys = data.len()))]
 pub fn render_template(
 	content: &str,
 	data: &HashMap<String, serde_json::Value>,
 ) -> MdtResult<String> {
-	trace!("rendering template");
+	crate::mdt_trace!("rendering template content_len={} data_keys={}", content.len(), data.len());
 
 	if data.is_empty() || !has_template_syntax(content) {
 		return Ok(content.to_string());
@@ -1133,14 +1128,8 @@ fn stale_entry(consumer: &ConsumerEntry, expected_content: String) -> StaleEntry
 /// they are reported through [`ProjectContext::find_missing_providers`].
 /// Template render errors are collected rather than aborting, so the check
 /// reports all problems in a single pass.
-#[instrument(skip(ctx), fields(
-	root = %ctx.root.display(),
-	providers = ctx.project.providers.len(),
-	consumers = ctx.project.consumers.len(),
-	has_formatters = !ctx.formatters.is_empty(),
-))]
 pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
-	debug!("checking project");
+	crate::mdt_debug!("checking project providers={} consumers={} has_formatters={}", ctx.project.providers.len(), ctx.project.consumers.len(), !ctx.formatters.is_empty());
 
 	if ctx.formatters.is_empty() {
 		return check_project_without_formatters(ctx);
@@ -1153,12 +1142,12 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	let mut render_errors = Vec::new();
 	let mut orphans = Vec::new();
 	let warnings = collect_template_warnings(ctx, &UpdateScope::all(), &mut render_cache.env);
-	debug!(warnings = warnings.len(), "collected template warnings");
+	crate::mdt_debug!("collected template warnings warnings={}", warnings.len());
 
 	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
 
 	for (file, consumers) in consumers_by_file {
-		trace!(file = %file.display(), consumers = consumers.len(), "checking file");
+		crate::mdt_trace!("checking file file={} consumers={}", file.display(), consumers.len());
 		let original = normalize_line_endings(&std::fs::read_to_string(file)?);
 		let ordered_consumers = sort_consumers_in_file(consumers);
 		let mut candidate = original.clone();
@@ -1174,12 +1163,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 					continue;
 				}
 				ExpectedContentCow::RenderFailed(message) => {
-					warn!(
-						file = %consumer.file.display(),
-						block = consumer.block.name,
-						error = %message,
-						"template render failed",
-					);
+					crate::mdt_warn!("template render failed file={} block={} error={message}", consumer.file.display(), consumer.block.name);
 					render_errors.push(render_error(consumer, message));
 					continue;
 				}
@@ -1252,13 +1236,7 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 
 	check_provider_tables(ctx, &mut stale);
 
-	debug!(
-		stale = stale.len(),
-		stale_files = stale_files.len(),
-		render_errors = render_errors.len(),
-		orphans = orphans.len(),
-		"check complete",
-	);
+	crate::mdt_debug!("check complete stale={} stale_files={} render_errors={} orphans={}", stale.len(), stale_files.len(), render_errors.len(), orphans.len());
 
 	Ok(CheckResult {
 		stale,
@@ -1279,14 +1257,8 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 /// pipeline when at least one of its consumers is in scope. Use
 /// [`UpdateScope::all`] to update every consumer, like an unscoped
 /// `mdt update`.
-#[instrument(skip(ctx, scope), fields(
-	root = %ctx.root.display(),
-	providers = ctx.project.providers.len(),
-	consumers = ctx.project.consumers.len(),
-	has_formatters = !ctx.formatters.is_empty(),
-))]
 pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<UpdateResult> {
-	debug!("computing updates");
+	crate::mdt_debug!("computing updates providers={} consumers={} has_formatters={}", ctx.project.providers.len(), ctx.project.consumers.len(), !ctx.formatters.is_empty());
 
 	validate_scope(ctx, scope)?;
 
@@ -1314,7 +1286,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 			continue;
 		}
 
-		trace!(file = %file.display(), "processing file for updates");
+		crate::mdt_trace!("processing file for updates file={}", file.display());
 		let raw = std::fs::read_to_string(file)?;
 		let original = normalize_line_endings(&raw);
 		let ordered_consumers = sort_consumers_in_file(scoped_consumers);
@@ -1379,10 +1351,7 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 		file_contents.insert(file.to_path_buf(), restore_line_endings(&candidate, &raw));
 	}
 
-	debug!(
-		updated_files = file_contents.len(),
-		updated_count, "updates computed"
-	);
+	crate::mdt_debug!("updates computed updated_files={} updated_count={updated_count}", file_contents.len());
 
 	apply_provider_table_updates(ctx, &mut file_contents, &mut updated_count)?;
 
@@ -2098,12 +2067,12 @@ fn collect_template_warnings(
 /// parent directory across workers so distinct directories write concurrently
 /// while files within the same directory remain strictly serialized (avoiding
 /// parent directory inode `i_rwsem` contention on Linux).
-#[instrument(skip(updates), fields(file_count = updates.updated_files.len()))]
 pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
+	crate::mdt_debug!("write_updates file_count={}", updates.updated_files.len());
 	let pid = std::process::id();
 	if updates.updated_files.len() < 8 {
 		for (path, content) in &updates.updated_files {
-			trace!(path = %path.display(), "writing updated file");
+			crate::mdt_trace!("writing updated file path={}", path.display());
 			write_file_atomically(path, content, pid)?;
 		}
 		return Ok(());
@@ -2121,7 +2090,7 @@ pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
 	let workers = crate::project::cached_parallelism().min(by_dir.len());
 	if workers <= 1 {
 		for (path, content) in &updates.updated_files {
-			trace!(path = %path.display(), "writing updated file");
+			crate::mdt_trace!("writing updated file path={}", path.display());
 			write_file_atomically(path, content, pid)?;
 		}
 		return Ok(());
@@ -2142,7 +2111,7 @@ pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
 				return Ok(());
 			};
 			for &(path, content) in group {
-				trace!(path = %path.display(), "writing updated file");
+				crate::mdt_trace!("writing updated file path={}", path.display());
 				if let Err(err) = write_file_atomically(path, content, pid) {
 					aborted.store(true, std::sync::atomic::Ordering::Relaxed);
 					return Err(err);
@@ -2241,7 +2210,6 @@ fn write_file_atomically(path: &Path, content: &str, pid: u32) -> MdtResult<()> 
 }
 
 /// Apply a sequence of transformers to content.
-#[instrument(skip(content), fields(content_len = content.len(), transformer_count = transformers.len()))]
 pub fn apply_transformers(content: &str, transformers: &[Transformer]) -> String {
 	apply_transformers_with_data(content, transformers, None)
 }
@@ -2259,7 +2227,7 @@ fn apply_transformers_cow<'a>(
 	let mut current = Cow::Borrowed(content);
 
 	for transformer in transformers {
-		trace!(transformer = ?transformer.r#type, "applying transformer");
+		crate::mdt_trace!("applying transformer transformer={:?}", transformer.r#type);
 		current = match current {
 			Cow::Borrowed(s) => apply_transformer_cow(s, transformer, data),
 			Cow::Owned(s) => {
@@ -2278,12 +2246,12 @@ fn apply_transformers_cow<'a>(
 /// Apply a sequence of transformers to content with an optional data context.
 /// The data context is used by data-dependent transformers like `if`.
 #[allow(clippy::implicit_hasher)]
-#[instrument(skip(content, data), fields(content_len = content.len(), transformer_count = transformers.len(), has_data = data.is_some()))]
 pub fn apply_transformers_with_data(
 	content: &str,
 	transformers: &[Transformer],
 	data: Option<&HashMap<String, serde_json::Value>>,
 ) -> String {
+	crate::mdt_trace!("apply_transformers transformer_count={} has_data={}", transformers.len(), data.is_some());
 	apply_transformers_cow(content, transformers, data).into_owned()
 }
 

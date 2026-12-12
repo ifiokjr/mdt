@@ -1,4 +1,3 @@
-use tracing::debug;
 
 use super::MdtError;
 use super::MdtResult;
@@ -65,7 +64,7 @@ pub enum ParseDiagnostic {
 /// Parse markdown content and return all blocks (provider and consumer) found
 /// within it.
 pub fn parse(content: &str) -> MdtResult<Vec<Block>> {
-	debug!(content_len = content.len(), "parsing markdown");
+	crate::mdt_debug!("parsing markdown content_len={}", content.len());
 	let mut builder = BlockBuilder::new();
 	scan_markdown_comments(content, |comment, position| {
 		if let TagParseOutcome::Recognized(tag) = parse_tag_comment(comment, None) {
@@ -79,10 +78,7 @@ pub fn parse(content: &str) -> MdtResult<Vec<Block>> {
 /// Unlike [`parse`], this does not error on unclosed blocks — instead they
 /// are collected as diagnostics.
 pub fn parse_with_diagnostics(content: &str) -> (Vec<Block>, Vec<ParseDiagnostic>) {
-	debug!(
-		content_len = content.len(),
-		"parsing markdown with diagnostics"
-	);
+	crate::mdt_debug!("parsing markdown with diagnostics content_len={}", content.len());
 	let mut builder = DiagnosticBlockBuilder::new();
 	let mut unknown_buf = Vec::new();
 	scan_markdown_comments(content, |comment, position| {

@@ -6,11 +6,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use tracing::debug;
+use serde_json::Map;
+use serde_json::Value;
 
 use crate::MdtConfig;
 use crate::MdtError;
@@ -22,8 +25,11 @@ use crate::project::is_template_file;
 use crate::project::normalize_lexically;
 
 const REMOTE_STATE_FILE_NAME: &str = "state-v1.cache";
+const REMOTE_STATE_VERSION: u64 = 2;
 const LOCKFILE_NAME: &str = "mdt.lock";
 const LOCKFILE_VERSION: u32 = 1;
+
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Options controlling how remote template namespaces are materialized.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,12 +113,29 @@ struct RemoteStateCache {
 #[derive(Debug, Clone)]
 struct RemoteStateEntry {
 	config_hash: String,
-	kind: String,
-	source: String,
 	local_path: PathBuf,
 	resolved_rev: Option<String>,
 	sha256: Option<String>,
-	fetched_unix_ms: u64,
+}
+
+/// Loaded snapshot of `.mdt/cache/templates/state-v1.cache` and `mdt.lock`
+/// for inspecting multiple remote namespaces without repeating disk I/O.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RemoteCacheSnapshot {
+	state: RemoteStateCache,
+	lock: Option<TemplateLockfile>,
+}
+
+fn remote_err(
+	namespace: &str,
+	location: impl Into<String>,
+	reason: impl Into<String>,
+) -> MdtError {
+	MdtError::RemoteTemplate {
+		namespace: namespace.to_string(),
+		location: location.into(),
+		reason: reason.into(),
+	}
 }
 
 fn templates_cache_dir(root: &Path) -> PathBuf {
@@ -154,130 +177,72 @@ pub fn load_lockfile(root: &Path) -> MdtResult<Option<TemplateLockfile>> {
 #[cold]
 #[inline(never)]
 fn parse_lockfile(raw: &str) -> Result<TemplateLockfile, String> {
-	let mut version: Option<u32> = None;
-	let mut namespaces: BTreeMap<String, LockedNamespace> = BTreeMap::new();
-	let mut current_ns: Option<String> = None;
-	let mut cur_kind: Option<String> = None;
-	let mut cur_source: Option<String> = None;
-	let mut cur_rev: Option<String> = None;
-	let mut cur_sha: Option<String> = None;
-
-	let flush = |ns_opt: &mut Option<String>,
-	             kind: &mut Option<String>,
-	             source: &mut Option<String>,
-	             rev: &mut Option<String>,
-	             sha: &mut Option<String>,
-	             out: &mut BTreeMap<String, LockedNamespace>|
-	 -> Result<(), String> {
-		let Some(ns) = ns_opt.take() else {
-			return Ok(());
-		};
-		let kind = kind
-			.take()
-			.ok_or_else(|| format!("namespace `{ns}` missing `kind`"))?;
-		let source = source
-			.take()
-			.ok_or_else(|| format!("namespace `{ns}` missing `source`"))?;
-		out.insert(
-			ns,
-			LockedNamespace {
-				kind,
-				source,
-				rev: rev.take(),
-				sha256: sha.take(),
-			},
-		);
-		Ok(())
+	let Value::Object(root) = crate::data_parsers::parse_toml_str(raw)? else {
+		return Err("expected top-level table".to_string());
 	};
 
-	for (idx, raw_line) in raw.lines().enumerate() {
-		let line = raw_line.trim();
-		if line.is_empty() || line.starts_with('#') {
-			continue;
-		}
-		if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-			flush(
-				&mut current_ns,
-				&mut cur_kind,
-				&mut cur_source,
-				&mut cur_rev,
-				&mut cur_sha,
-				&mut namespaces,
-			)?;
-			let rest = header
-				.trim()
-				.strip_prefix("namespaces.")
-				.ok_or_else(|| format!("line {}: unexpected table `[{header}]`", idx + 1))?;
-			let ns = if rest.starts_with('"') {
-				unescape_toml_string(rest)
-					.ok_or_else(|| format!("line {}: invalid quoted namespace `{rest}`", idx + 1))?
-			} else {
-				rest.trim().to_string()
-			};
-			current_ns = Some(ns);
-			continue;
-		}
-		let Some((k, v)) = line.split_once('=') else {
-			return Err(format!("line {}: expected `key = value`", idx + 1));
-		};
-		let key = k.trim();
-		let val = v.trim();
-		if current_ns.is_none() {
-			if key == "version" {
-				version = Some(
-					val.parse::<u32>()
-						.map_err(|_| format!("line {}: invalid version `{val}`", idx + 1))?,
-				);
-			} else {
-				return Err(format!("line {}: unknown top-level key `{key}`", idx + 1));
+	let mut version: Option<u32> = None;
+	let mut namespaces = BTreeMap::new();
+
+	for (key, value) in root {
+		match key.as_str() {
+			"version" => {
+				let v = value
+					.as_u64()
+					.and_then(|n| u32::try_from(n).ok())
+					.ok_or_else(|| "invalid `version` field".to_string())?;
+				version = Some(v);
 			}
-		} else {
-			let s = unescape_toml_string(val)
-				.ok_or_else(|| format!("line {}: expected quoted string for `{key}`", idx + 1))?;
-			match key {
-				"kind" => cur_kind = Some(s),
-				"source" => cur_source = Some(s),
-				"rev" => cur_rev = Some(s),
-				"sha256" => cur_sha = Some(s),
-				_ => return Err(format!("line {}: unknown field `{key}`", idx + 1)),
+			"namespaces" => {
+				let Value::Object(ns_table) = value else {
+					return Err("expected table for `namespaces`".to_string());
+				};
+				for (ns, entry_val) in ns_table {
+					let Value::Object(entry_map) = entry_val else {
+						return Err(format!("expected table for namespace `{ns}`"));
+					};
+					let mut kind = None;
+					let mut source = None;
+					let mut rev = None;
+					let mut sha256 = None;
+					for (field, field_val) in entry_map {
+						let Value::String(s) = field_val else {
+							return Err(format!(
+								"expected string for `{field}` in namespace `{ns}`"
+							));
+						};
+						match field.as_str() {
+							"kind" => kind = Some(s),
+							"source" => source = Some(s),
+							"rev" => rev = Some(s),
+							"sha256" => sha256 = Some(s),
+							other => {
+								return Err(format!("unknown field `{other}` in namespace `{ns}`"));
+							}
+						}
+					}
+					let kind = kind.ok_or_else(|| format!("namespace `{ns}` missing `kind`"))?;
+					let source =
+						source.ok_or_else(|| format!("namespace `{ns}` missing `source`"))?;
+					namespaces.insert(
+						ns,
+						LockedNamespace {
+							kind,
+							source,
+							rev,
+							sha256,
+						},
+					);
+				}
 			}
+			other => return Err(format!("unknown top-level key `{other}`")),
 		}
 	}
-
-	flush(
-		&mut current_ns,
-		&mut cur_kind,
-		&mut cur_source,
-		&mut cur_rev,
-		&mut cur_sha,
-		&mut namespaces,
-	)?;
 
 	Ok(TemplateLockfile {
 		version: version.ok_or_else(|| "missing `version` field".to_string())?,
 		namespaces,
 	})
-}
-
-fn unescape_toml_string(raw: &str) -> Option<String> {
-	let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-	let mut out = String::with_capacity(inner.len());
-	let mut chars = inner.chars();
-	while let Some(ch) = chars.next() {
-		if ch == '\\' {
-			match chars.next()? {
-				'\\' => out.push('\\'),
-				'"' => out.push('"'),
-				'n' => out.push('\n'),
-				'r' => out.push('\r'),
-				't' => out.push('\t'),
-				other => out.push(other),
-			}
-		} else {
-			out.push(ch);
-		}
-	}
-	Some(out)
 }
 
 /// Write `mdt.lock` deterministically and atomically.
@@ -318,7 +283,8 @@ pub fn write_lockfile(root: &Path, lock: &TemplateLockfile) -> MdtResult<()> {
 		}
 	}
 
-	write_file_atomic(&path, out.as_bytes())
+	write_file_atomic(&path, out.as_bytes())?;
+	Ok(())
 }
 
 fn push_escaped(out: &mut String, value: &str) {
@@ -337,54 +303,50 @@ fn push_escaped(out: &mut String, value: &str) {
 #[cold]
 #[inline(never)]
 fn load_state_cache(root: &Path) -> RemoteStateCache {
-	let Ok(raw) = std::fs::read_to_string(state_cache_path(root)) else {
+	let Ok(bytes) = std::fs::read(state_cache_path(root)) else {
 		return RemoteStateCache::default();
 	};
-	let mut lines = raw.lines();
-	let Some(header) = lines.next() else {
+	let Ok(Value::Object(mut root_obj)) = serde_json::from_slice::<Value>(&bytes) else {
 		return RemoteStateCache::default();
 	};
-	if header != "v1" {
+	if root_obj.get("v").and_then(Value::as_u64) != Some(REMOTE_STATE_VERSION) {
 		return RemoteStateCache::default();
 	}
+	let Some(Value::Object(raw_entries)) = root_obj.remove("entries") else {
+		return RemoteStateCache::default();
+	};
+
 	let mut entries = BTreeMap::new();
-	for line in lines {
-		let mut parts = line.split('\t');
-		let (
-			Some(ns),
-			Some(config_hash),
-			Some(kind),
-			Some(source),
-			Some(local_path),
-			Some(rev),
-			Some(sha),
-			Some(ts),
-		) = (
-			parts.next(),
-			parts.next(),
-			parts.next(),
-			parts.next(),
-			parts.next(),
-			parts.next(),
-			parts.next(),
-			parts.next(),
-		)
-		else {
+	for (ns, val) in raw_entries {
+		let Value::Array(mut fields) = val else {
 			continue;
 		};
-		let Ok(fetched_unix_ms) = ts.parse::<u64>() else {
+		if fields.len() != 4 {
+			continue;
+		}
+		let sha256 = match fields.pop() {
+			Some(Value::String(s)) => Some(s),
+			Some(Value::Null) => None,
+			_ => continue,
+		};
+		let resolved_rev = match fields.pop() {
+			Some(Value::String(s)) => Some(s),
+			Some(Value::Null) => None,
+			_ => continue,
+		};
+		let Some(Value::String(local_path)) = fields.pop() else {
+			continue;
+		};
+		let Some(Value::String(config_hash)) = fields.pop() else {
 			continue;
 		};
 		entries.insert(
-			ns.to_string(),
+			ns,
 			RemoteStateEntry {
-				config_hash: config_hash.to_string(),
-				kind: kind.to_string(),
-				source: source.to_string(),
+				config_hash,
 				local_path: PathBuf::from(local_path),
-				resolved_rev: (!rev.is_empty()).then(|| rev.to_string()),
-				sha256: (!sha.is_empty()).then(|| sha.to_string()),
-				fetched_unix_ms,
+				resolved_rev,
+				sha256,
 			},
 		);
 	}
@@ -394,58 +356,46 @@ fn load_state_cache(root: &Path) -> RemoteStateCache {
 #[cold]
 #[inline(never)]
 fn save_state_cache(root: &Path, cache: &RemoteStateCache) {
-	let path = state_cache_path(root);
-	let Some(parent) = path.parent() else {
-		return;
-	};
-	if std::fs::create_dir_all(parent).is_err() {
-		return;
-	}
-	let mut out = String::from("v1\n");
+	let mut entries = Map::with_capacity(cache.entries.len());
 	for (ns, entry) in &cache.entries {
-		out.push_str(ns);
-		out.push('\t');
-		out.push_str(&entry.config_hash);
-		out.push('\t');
-		out.push_str(&entry.kind);
-		out.push('\t');
-		out.push_str(&entry.source);
-		out.push('\t');
-		out.push_str(&entry.local_path.to_string_lossy());
-		out.push('\t');
-		if let Some(rev) = &entry.resolved_rev {
-			out.push_str(rev);
-		}
-		out.push('\t');
-		if let Some(sha) = &entry.sha256 {
-			out.push_str(sha);
-		}
-		out.push('\t');
-		out.push_str(&entry.fetched_unix_ms.to_string());
-		out.push('\n');
+		entries.insert(
+			ns.clone(),
+			Value::Array(vec![
+				Value::String(entry.config_hash.clone()),
+				Value::String(entry.local_path.to_string_lossy().into_owned()),
+				entry.resolved_rev.clone().map_or(Value::Null, Value::String),
+				entry.sha256.clone().map_or(Value::Null, Value::String),
+			]),
+		);
 	}
-	let _ = write_file_atomic(&path, out.as_bytes());
+	let mut obj = Map::with_capacity(2);
+	obj.insert("v".to_string(), Value::from(REMOTE_STATE_VERSION));
+	obj.insert("entries".to_string(), Value::Object(entries));
+	if let Ok(payload) = serde_json::to_vec(&Value::Object(obj)) {
+		let _ = write_file_atomic(&state_cache_path(root), &payload);
+	}
 }
 
 #[cold]
 #[inline(never)]
-fn write_file_atomic(target: &Path, payload: &[u8]) -> MdtResult<()> {
-	if let Some(parent) = target.parent() {
-		std::fs::create_dir_all(parent)?;
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+	if let Some(parent) = path.parent() {
+		if !parent.as_os_str().is_empty() {
+			std::fs::create_dir_all(parent)?;
+		}
 	}
-	let temp = target.with_extension(format!("tmp-{}-{}", std::process::id(), now_unix_nanos()));
-	std::fs::write(&temp, payload)?;
-	if let Err(err) = std::fs::rename(&temp, target) {
+	let temp = path.with_extension(format!(
+		"tmp-{}-{}-{}",
+		std::process::id(),
+		now_unix_nanos(),
+		ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+	));
+	std::fs::write(&temp, bytes)?;
+	if let Err(err) = std::fs::rename(&temp, path) {
 		let _ = std::fs::remove_file(&temp);
-		return Err(err.into());
+		return Err(err);
 	}
 	Ok(())
-}
-
-fn now_unix_ms() -> u64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn now_unix_nanos() -> u128 {
@@ -454,23 +404,35 @@ fn now_unix_nanos() -> u128 {
 		.map_or(0, |d| d.as_nanos())
 }
 
-/// Inspect cached + locked status of a single remote namespace without
-/// performing any network operations.
+/// Load the local remote-template cache state and `mdt.lock` once for batch
+/// inspection via [`inspect_remote_namespace_with_snapshot`].
 #[must_use]
-pub fn inspect_remote_namespace(
-	root: &Path,
+#[cold]
+#[inline(never)]
+pub(crate) fn load_remote_cache_snapshot(root: &Path) -> RemoteCacheSnapshot {
+	RemoteCacheSnapshot {
+		state: load_state_cache(root),
+		lock: load_lockfile(root).ok().flatten(),
+	}
+}
+
+/// Inspect cached + locked status of one remote namespace against a preloaded
+/// [`RemoteCacheSnapshot`].
+#[must_use]
+pub(crate) fn inspect_remote_namespace_with_snapshot(
+	snapshot: &RemoteCacheSnapshot,
 	namespace: &str,
 	source: &TemplateNamespaceSource,
 ) -> RemoteCacheStatus {
-	let state = load_state_cache(root);
-	let lock = load_lockfile(root).ok().flatten();
-	let locked = lock
+	let locked = snapshot
+		.lock
 		.as_ref()
 		.and_then(|l| l.namespaces.get(namespace))
 		.filter(|entry| lock_matches_source(entry, source));
 
 	let expected_hash = remote_config_hash(namespace, source);
-	let cached_entry = state
+	let cached_entry = snapshot
+		.state
 		.entries
 		.get(namespace)
 		.filter(|entry| cache_entry_matches(entry, &expected_hash, locked));
@@ -482,6 +444,18 @@ pub fn inspect_remote_namespace(
 		locked_rev: locked.and_then(|l| l.rev.clone()),
 		locked_sha256: locked.and_then(|l| l.sha256.clone()),
 	}
+}
+
+/// Inspect cached + locked status of a single remote namespace without
+/// performing any network operations.
+#[must_use]
+pub fn inspect_remote_namespace(
+	root: &Path,
+	namespace: &str,
+	source: &TemplateNamespaceSource,
+) -> RemoteCacheStatus {
+	let snapshot = load_remote_cache_snapshot(root);
+	inspect_remote_namespace_with_snapshot(&snapshot, namespace, source)
 }
 
 fn cache_entry_matches(
@@ -526,6 +500,18 @@ pub(crate) fn materialize_remote_namespaces(
 	}
 
 	let mut lock = load_lockfile(root)?;
+	materialize_remote_namespaces_inner(root, namespaces, options, &mut lock, true)
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_remote_namespaces_inner(
+	root: &Path,
+	namespaces: &BTreeMap<String, TemplateNamespaceSource>,
+	options: RemoteFetchOptions,
+	lock: &mut Option<TemplateLockfile>,
+	write_lock_updates: bool,
+) -> MdtResult<BTreeMap<String, MaterializedRemote>> {
 	let mut lock_dirty = false;
 	let mut state = load_state_cache(root);
 	let mut state_dirty = false;
@@ -543,13 +529,12 @@ pub(crate) fn materialize_remote_namespaces(
 			.cloned();
 
 		if options.frozen && locked.is_none() {
-			return Err(MdtError::RemoteTemplate {
-				namespace: namespace.clone(),
-				location: source.display_location(),
-				reason: "missing or outdated entry in `mdt.lock` while `--frozen` is set; run \
-				         `mdt fetch` to update `mdt.lock`"
-					.to_string(),
-			});
+			return Err(remote_err(
+				namespace,
+				source.display_location(),
+				"missing or outdated entry in `mdt.lock` while `--frozen` is set; run `mdt fetch` \
+				 to update `mdt.lock`",
+			));
 		}
 
 		let effective_lock = if options.refresh && !options.frozen {
@@ -565,27 +550,21 @@ pub(crate) fn materialize_remote_namespaces(
 			TemplateNamespaceSource::Url(url) => url.sha256.is_some() || effective_lock.is_some(),
 			TemplateNamespaceSource::Path(_) | TemplateNamespaceSource::Local(_) => true,
 		};
-		if (!options.refresh || is_immutably_pinned)
-			&& state
+		if !options.refresh || is_immutably_pinned {
+			if let Some(entry) = state
 				.entries
 				.get(namespace)
-				.is_some_and(|e| cache_entry_matches(e, &config_hash, effective_lock))
-		{
-			if let Some(entry) = state.entries.get(namespace) {
+				.filter(|e| cache_entry_matches(e, &config_hash, effective_lock))
+			{
 				// For URLs with a checksum, verify cached bytes still match on refresh.
-				let checksum_ok = if options.refresh {
-					if let Some(expected) = entry.sha256.as_deref() {
+				let checksum_ok = !options.refresh
+					|| entry.sha256.as_deref().is_none_or(|expected| {
 						std::fs::read(&entry.local_path)
 							.is_ok_and(|bytes| sha256_hex(&bytes).eq_ignore_ascii_case(expected))
-					} else {
-						true
-					}
-				} else {
-					true
-				};
+					});
 
 				if checksum_ok {
-					debug!(namespace = %namespace, "reusing cached remote template namespace");
+					crate::mdt_debug!("reusing cached remote template namespace namespace={namespace}");
 					results.insert(
 						namespace.clone(),
 						MaterializedRemote {
@@ -602,13 +581,12 @@ pub(crate) fn materialize_remote_namespaces(
 		}
 
 		if options.offline {
-			return Err(MdtError::RemoteTemplate {
-				namespace: namespace.clone(),
-				location: source.display_location(),
-				reason: "remote template is not cached and `--offline` was specified; run `mdt \
-				         fetch` while online first"
-					.to_string(),
-			});
+			return Err(remote_err(
+				namespace,
+				source.display_location(),
+				"remote template is not cached and `--offline` was specified; run `mdt fetch` \
+				 while online first",
+			));
 		}
 
 		let materialized = match source {
@@ -625,18 +603,15 @@ pub(crate) fn materialize_remote_namespaces(
 			namespace.clone(),
 			RemoteStateEntry {
 				config_hash,
-				kind: source.kind_label().to_string(),
-				source: remote_source_id(source),
 				local_path: materialized.scan_path.clone(),
 				resolved_rev: materialized.resolved_rev.clone(),
 				sha256: materialized.sha256.clone(),
-				fetched_unix_ms: now_unix_ms(),
 			},
 		);
 		state_dirty = true;
 
 		// Keep an existing `mdt.lock` consistent when `--refresh` resolves a new revision.
-		if options.refresh && !options.frozen {
+		if write_lock_updates && options.refresh && !options.frozen {
 			if let Some(existing_lock) = lock.as_mut() {
 				existing_lock.namespaces.insert(
 					namespace.clone(),
@@ -658,7 +633,7 @@ pub(crate) fn materialize_remote_namespaces(
 		save_state_cache(root, &state);
 	}
 	if lock_dirty {
-		if let Some(updated_lock) = &lock {
+		if let Some(updated_lock) = lock.as_ref() {
 			write_lockfile(root, updated_lock)?;
 		}
 	}
@@ -679,13 +654,12 @@ pub fn fetch_remote_namespaces(root: &Path, options: RemoteFetchOptions) -> MdtR
 		});
 	};
 
-	let remote_count = config
+	if !config
 		.templates
 		.namespaces
 		.values()
-		.filter(|source| source.is_remote())
-		.count();
-	if remote_count == 0 {
+		.any(TemplateNamespaceSource::is_remote)
+	{
 		return Ok(FetchReport {
 			namespaces: Vec::new(),
 			lockfile_updated: false,
@@ -693,7 +667,14 @@ pub fn fetch_remote_namespaces(root: &Path, options: RemoteFetchOptions) -> MdtR
 		});
 	}
 
-	let materialized = materialize_remote_namespaces(root, &config.templates.namespaces, options)?;
+	let mut existing_lock = load_lockfile(root)?;
+	let materialized = materialize_remote_namespaces_inner(
+		root,
+		&config.templates.namespaces,
+		options,
+		&mut existing_lock,
+		false,
+	)?;
 
 	let mut next_lock = TemplateLockfile {
 		version: LOCKFILE_VERSION,
@@ -726,16 +707,11 @@ pub fn fetch_remote_namespaces(root: &Path, options: RemoteFetchOptions) -> MdtR
 		});
 	}
 
-	let lockfile_updated = if options.frozen {
+	let lockfile_updated = if options.frozen || existing_lock.as_ref() == Some(&next_lock) {
 		false
 	} else {
-		let existing = load_lockfile(root)?;
-		if existing.as_ref() == Some(&next_lock) {
-			false
-		} else {
-			write_lockfile(root, &next_lock)?;
-			true
-		}
+		write_lockfile(root, &next_lock)?;
+		true
 	};
 
 	Ok(FetchReport {
@@ -810,13 +786,7 @@ fn run_git(args: &[&str], namespace: &str, source_display: &str) -> MdtResult<St
 		.args(args)
 		.env("GIT_TERMINAL_PROMPT", "0")
 		.output()
-		.map_err(|err| {
-			MdtError::RemoteTemplate {
-				namespace: namespace.to_string(),
-				location: source_display.to_string(),
-				reason: format!("failed to execute `git`: {err}"),
-			}
-		})?;
+		.map_err(|err| remote_err(namespace, source_display, format!("failed to execute `git`: {err}")))?;
 
 	if !output.status.success() {
 		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -825,11 +795,7 @@ fn run_git(args: &[&str], namespace: &str, source_display: &str) -> MdtResult<St
 		} else {
 			stderr
 		};
-		return Err(MdtError::RemoteTemplate {
-			namespace: namespace.to_string(),
-			location: source_display.to_string(),
-			reason,
-		});
+		return Err(remote_err(namespace, source_display, reason));
 	}
 
 	Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -943,37 +909,31 @@ fn fetch_git_namespace(
 		if let Some(subpath) = &git.path {
 			let candidate = tmp_dir.join(subpath);
 			let Ok(meta) = std::fs::metadata(&candidate) else {
-				return Err(MdtError::RemoteTemplate {
-					namespace: namespace.to_string(),
-					location: source_display.to_string(),
-					reason: format!(
-						"subpath `{}` does not exist in repository",
-						subpath.display()
-					),
-				});
+				return Err(remote_err(
+					namespace,
+					source_display,
+					format!("subpath `{}` does not exist in repository", subpath.display()),
+				));
 			};
 			if !(meta.is_dir() || (meta.is_file() && is_template_file(&candidate))) {
-				return Err(MdtError::RemoteTemplate {
-					namespace: namespace.to_string(),
-					location: source_display.to_string(),
-					reason: format!(
+				return Err(remote_err(
+					namespace,
+					source_display,
+					format!(
 						"subpath `{}` must be a directory or `*.t.md` file",
 						subpath.display()
 					),
-				});
+				));
 			}
 			if let (Ok(canon_root), Ok(canon_sub)) =
 				(tmp_dir.canonicalize(), candidate.canonicalize())
 			{
 				if !canon_sub.starts_with(&canon_root) {
-					return Err(MdtError::RemoteTemplate {
-						namespace: namespace.to_string(),
-						location: source_display.to_string(),
-						reason: format!(
-							"subpath `{}` escapes the repository root",
-							subpath.display()
-						),
-					});
+					return Err(remote_err(
+						namespace,
+						source_display,
+						format!("subpath `{}` escapes the repository root", subpath.display()),
+					));
 				}
 			}
 		}
@@ -1077,13 +1037,7 @@ fn fetch_url_namespace(
 	let output = Command::new("curl")
 		.args(["-fsSL", "--max-time", "30", "--", url])
 		.output()
-		.map_err(|err| {
-			MdtError::RemoteTemplate {
-				namespace: namespace.to_string(),
-				location: url.to_string(),
-				reason: format!("failed to execute `curl`: {err}"),
-			}
-		})?;
+		.map_err(|err| remote_err(namespace, url, format!("failed to execute `curl`: {err}")))?;
 
 	if !output.status.success() {
 		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1092,20 +1046,16 @@ fn fetch_url_namespace(
 		} else {
 			stderr
 		};
-		return Err(MdtError::RemoteTemplate {
-			namespace: namespace.to_string(),
-			location: url.to_string(),
-			reason,
-		});
+		return Err(remote_err(namespace, url, reason));
 	}
 
 	let bytes = output.stdout;
 	if std::str::from_utf8(&bytes).is_err() {
-		return Err(MdtError::RemoteTemplate {
-			namespace: namespace.to_string(),
-			location: url.to_string(),
-			reason: "downloaded template is not valid UTF-8 text".to_string(),
-		});
+		return Err(remote_err(
+			namespace,
+			url,
+			"downloaded template is not valid UTF-8 text",
+		));
 	}
 
 	let actual_sha = sha256_hex(&bytes);
@@ -1116,11 +1066,11 @@ fn fetch_url_namespace(
 
 	if let Some(expected) = expected_sha {
 		if !actual_sha.eq_ignore_ascii_case(expected) {
-			return Err(MdtError::RemoteTemplate {
-				namespace: namespace.to_string(),
-				location: url.to_string(),
-				reason: format!("SHA-256 mismatch: expected `{expected}`, got `{actual_sha}`"),
-			});
+			return Err(remote_err(
+				namespace,
+				url,
+				format!("SHA-256 mismatch: expected `{expected}`, got `{actual_sha}`"),
+			));
 		}
 	}
 
@@ -1209,11 +1159,10 @@ const SHA256_K: [u32; 64] = [
 	0xc671_78f2,
 ];
 
-/// Compute the lowercase hex SHA-256 digest of `data`.
+/// Compute the raw 32-byte SHA-256 digest of `data`.
 #[must_use]
-#[cold]
 #[inline(never)]
-pub fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 	let mut h: [u32; 8] = [
 		0x6a09_e667,
 		0xbb67_ae85,
@@ -1244,18 +1193,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
 		sha256_compress(&mut h, &tail[64..128]);
 	}
 
-	const HEX: &[u8; 16] = b"0123456789abcdef";
-	let mut out = String::with_capacity(64);
-	for word in h {
-		for byte in word.to_be_bytes() {
-			out.push(HEX[(byte >> 4) as usize] as char);
-			out.push(HEX[(byte & 0x0f) as usize] as char);
-		}
+	let mut out = [0u8; 32];
+	for (i, word) in h.into_iter().enumerate() {
+		out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
 	}
 	out
 }
 
+/// Compute the lowercase hex SHA-256 digest of `data`.
+#[must_use]
 #[cold]
+#[inline(never)]
+pub fn sha256_hex(data: &[u8]) -> String {
+	const HEX: &[u8; 16] = b"0123456789abcdef";
+	let digest = sha256_bytes(data);
+	let mut out = String::with_capacity(64);
+	for byte in digest {
+		out.push(HEX[(byte >> 4) as usize] as char);
+		out.push(HEX[(byte & 0x0f) as usize] as char);
+	}
+	out
+}
+
 #[inline(never)]
 #[allow(clippy::many_single_char_names)]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {

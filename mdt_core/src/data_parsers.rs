@@ -161,7 +161,6 @@ enum TomlNumberResult {
 ///
 /// Syntax errors return [`MdtError::DataFile`]; non-finite floats (`inf`,
 /// `+inf`, `-inf`, `nan`, `+nan`, `-nan`) return [`MdtError::UnconvertibleFloat`].
-#[allow(dead_code)]
 pub fn parse_toml(input: &str, path: &Path) -> MdtResult<Value> {
 	parse_toml_inner(input).map_err(|err| {
 		match err {
@@ -183,7 +182,6 @@ pub fn parse_toml(input: &str, path: &Path) -> MdtResult<Value> {
 
 /// Parse a TOML 1.0 document string into a `serde_json::Value`, returning a
 /// human-readable error message on failure.
-#[allow(dead_code)]
 pub fn parse_toml_str(input: &str) -> Result<Value, String> {
 	parse_toml_inner(input).map_err(|err| {
 		match err {

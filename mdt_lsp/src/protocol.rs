@@ -1037,7 +1037,7 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
 
 	let len = content_length?;
 	if len > MAX_LSP_FRAME_BYTES {
-		tracing::error!(
+		mdt_core::mdt_error!(
 			"rejecting LSP frame of {len} bytes (exceeds limit of {MAX_LSP_FRAME_BYTES} bytes)"
 		);
 		return None;

@@ -19,5 +19,5 @@ fn remove_abort_hook() {
 fuzz_target!(|data: &str| {
 	remove_abort_hook();
 
-	let _ = toml::from_str::<mdt_core::MdtConfig>(data);
+	let _ = mdt_core::MdtConfig::from_toml_str(data);
 });

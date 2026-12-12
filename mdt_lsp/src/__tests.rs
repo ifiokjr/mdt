@@ -6905,7 +6905,7 @@ fn structural_parse_diagnostics_are_published(
 fn init_tracing_keeps_an_existing_global_subscriber() {
 	// `MDT_LOG=info mdt lsp`: the CLI installs its subscriber before the
 	// server starts.
-	let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new());
+	let _ = mdt_core::logging::init_env_logging("MDT_LOG", Some("off"));
 	init_tracing();
 }
 

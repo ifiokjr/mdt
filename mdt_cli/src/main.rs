@@ -1203,8 +1203,7 @@ impl GithubAnchor {
 fn error_code(error: &(dyn std::error::Error + 'static)) -> String {
 	error
 		.downcast_ref::<MdtError>()
-		.and_then(|error| miette::Diagnostic::code(error).map(|code| code.to_string()))
-		.unwrap_or_else(|| "mdt::error".to_string())
+		.map_or_else(|| "mdt::error".to_string(), |error| error.code().to_string())
 }
 
 /// Each template warning with the location of its provider's opening tag.

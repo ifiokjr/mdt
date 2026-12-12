@@ -156,7 +156,7 @@ fn serve_dyn(server: &MdtMcpServer, reader: &mut dyn BufRead, writer: &mut dyn W
 			Ok(0) => break,
 			Ok(_) => {}
 			Err(error) => {
-				tracing::error!("failed reading MCP input: {error}");
+				mdt_core::mdt_error!("failed reading MCP input: {error}");
 				break;
 			}
 		}

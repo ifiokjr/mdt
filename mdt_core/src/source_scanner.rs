@@ -1,4 +1,3 @@
-use tracing::debug;
 
 use crate::config::CodeBlockFilter;
 use crate::lexer::TagParseOutcome;
@@ -17,10 +16,7 @@ pub fn parse_source_with_diagnostics(
 	filter: &CodeBlockFilter,
 ) -> (Vec<Block>, Vec<ParseDiagnostic>) {
 	let Some(first_open) = find_comment_open(content.as_bytes()) else {
-		debug!(
-			content_len = content.len(),
-			"parsing source file with diagnostics"
-		);
+		crate::mdt_debug!("parsing source file with diagnostics content_len={}", content.len());
 		return (Vec::new(), Vec::new());
 	};
 	parse_source_with_diagnostics_from(content, filter, first_open)
@@ -34,10 +30,7 @@ pub(crate) fn parse_source_with_diagnostics_from(
 	filter: &CodeBlockFilter,
 	first_open: usize,
 ) -> (Vec<Block>, Vec<ParseDiagnostic>) {
-	debug!(
-		content_len = content.len(),
-		"parsing source file with diagnostics"
-	);
+	crate::mdt_debug!("parsing source file with diagnostics content_len={}", content.len());
 
 	let code_block_ranges = if filter.is_enabled() {
 		find_fenced_code_block_ranges(content, filter)

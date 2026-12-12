@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 use similar_asserts::assert_eq;
-use tracing_test::traced_test;
 
 use super::*;
 use crate::config::CodeBlockFilter;
@@ -1233,15 +1232,8 @@ fn compute_updates_scope_with_unknown_block_name_errors() -> MdtResult<()> {
 	let rendered = error.to_string();
 	assert!(rendered.contains("alpga"), "got: {rendered}");
 
-	use miette::Diagnostic as _;
-	assert_eq!(
-		error.code().map(|code| code.to_string()),
-		Some("mdt::unknown_block".to_string())
-	);
-	let help = error
-		.help()
-		.map(|help| help.to_string())
-		.unwrap_or_default();
+	assert_eq!(error.code(), "mdt::unknown_block");
+	let help = error.help().unwrap_or_default();
 	assert!(
 		help.contains("alpha"),
 		"suggestions should mention `alpha`: {help}"
@@ -3779,14 +3771,7 @@ fn validate_transformers_empty_is_ok() -> MdtResult<()> {
 	Ok(())
 }
 
-// --- Unknown transformer and invalid args error tests ---
-#[test]
-fn error_unknown_transformer_message() {
-	let err = MdtError::UnknownTransformer("foobar".to_string());
-	let msg = err.to_string();
-	assert!(msg.contains("foobar"));
-}
-
+// --- Invalid transformer args error tests ---
 #[test]
 fn error_invalid_transformer_args_message() {
 	let err = MdtError::InvalidTransformerArgs {
@@ -5943,7 +5928,7 @@ disable_gitignore = true
 [exclude]
 patterns = ["build/", "*.bak"]
 "#;
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.exclude.patterns, vec!["build/", "*.bak"]);
 	assert!(config.disable_gitignore);
 }
@@ -5951,7 +5936,7 @@ patterns = ["build/", "*.bak"]
 #[test]
 fn config_defaults_for_exclude_fields() {
 	let toml_content = "";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(config.exclude.patterns.is_empty());
 	assert!(!config.disable_gitignore);
 }
@@ -6843,7 +6828,7 @@ fn default_max_file_size_value() {
 // --- config.rs: MdtConfig defaults ---
 #[test]
 fn config_default_max_file_size() {
-	let config: MdtConfig = toml::from_str("").unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str("").unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.max_file_size, DEFAULT_MAX_FILE_SIZE);
 	assert!(config.padding.is_none());
 	assert!(config.formatters.is_empty());
@@ -8657,7 +8642,7 @@ fn scan_project_with_config_all_sections_loaded() -> MdtResult<()> {
 #[test]
 fn config_parses_exclude_markdown_codeblocks_true() {
 	let toml_content = "[exclude]\nmarkdown_codeblocks = true\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(
 			config.exclude.markdown_codeblocks,
@@ -8672,7 +8657,7 @@ fn config_parses_exclude_markdown_codeblocks_true() {
 #[test]
 fn config_parses_exclude_markdown_codeblocks_string() {
 	let toml_content = "[exclude]\nmarkdown_codeblocks = \"ignore\"\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(
 			config.exclude.markdown_codeblocks,
@@ -8693,7 +8678,7 @@ fn config_parses_exclude_markdown_codeblocks_string() {
 #[test]
 fn config_parses_exclude_markdown_codeblocks_array() {
 	let toml_content = "[exclude]\nmarkdown_codeblocks = [\"ignore\", \"skip\"]\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(config.exclude.markdown_codeblocks, CodeBlockFilter::InfoStrings(ref v) if v.len() == 2),
 		"expected CodeBlockFilter::InfoStrings with 2 elements"
@@ -8717,7 +8702,7 @@ fn config_parses_exclude_markdown_codeblocks_array() {
 #[test]
 fn config_defaults_exclude_markdown_codeblocks_to_false() {
 	let toml_content = "";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(
 			config.exclude.markdown_codeblocks,
@@ -8740,7 +8725,7 @@ ignore = ["**/*.snap"]
 command = "prettier --stdin-filepath \"{{ filePath }}\""
 patterns = ["**/*.ts", "**/*.tsx"]
 "#;
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.formatters.len(), 2);
 	assert_eq!(
 		config.formatters[0],
@@ -8760,6 +8745,17 @@ patterns = ["**/*.ts", "**/*.tsx"]
 	);
 }
 
+fn formatter_matches(formatter: &FormatterConfig, root: &Path, file: &Path) -> bool {
+	let patterns = FormatterRuleSet::compile(&formatter.patterns);
+	let ignore = FormatterRuleSet::compile(&formatter.ignore);
+	let rel = file
+		.strip_prefix(root)
+		.unwrap_or(file)
+		.to_string_lossy()
+		.replace('\\', "/");
+	patterns.is_match(&rel) && !ignore.is_match(&rel)
+}
+
 #[test]
 fn formatter_config_matches_file_respects_ignore_patterns() {
 	let formatter = FormatterConfig {
@@ -8768,9 +8764,9 @@ fn formatter_config_matches_file_respects_ignore_patterns() {
 		ignore: vec!["docs/generated/**".to_string()],
 	};
 	let root = Path::new("/repo");
-	assert!(formatter.matches_file(root, Path::new("/repo/readme.md")));
-	assert!(!formatter.matches_file(root, Path::new("/repo/src/lib.rs")));
-	assert!(!formatter.matches_file(root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(&formatter, root, Path::new("/repo/readme.md")));
+	assert!(!formatter_matches(&formatter, root, Path::new("/repo/src/lib.rs")));
+	assert!(!formatter_matches(&formatter, root, Path::new("/repo/docs/generated/readme.md")));
 }
 
 #[test]
@@ -8781,8 +8777,8 @@ fn formatter_config_patterns_support_negation() {
 		ignore: Vec::new(),
 	};
 	let root = Path::new("/repo");
-	assert!(formatter.matches_file(root, Path::new("/repo/readme.md")));
-	assert!(!formatter.matches_file(root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(&formatter, root, Path::new("/repo/readme.md")));
+	assert!(!formatter_matches(&formatter, root, Path::new("/repo/docs/generated/readme.md")));
 }
 
 #[test]
@@ -8793,8 +8789,8 @@ fn formatter_config_ignore_supports_negation() {
 		ignore: vec!["docs/**".to_string(), "!docs/manual.md".to_string()],
 	};
 	let root = Path::new("/repo");
-	assert!(!formatter.matches_file(root, Path::new("/repo/docs/generated/readme.md")));
-	assert!(formatter.matches_file(root, Path::new("/repo/docs/manual.md")));
+	assert!(!formatter_matches(&formatter, root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(&formatter, root, Path::new("/repo/docs/manual.md")));
 }
 
 #[test]
@@ -8912,7 +8908,7 @@ fn source_scanner_filters_codeblock_with_info_string_match() {
 #[test]
 fn config_parses_exclude_blocks() {
 	let toml_content = "[exclude]\nblocks = [\"internal\", \"debug\"]\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(
 		config.exclude.blocks,
 		vec!["internal".to_string(), "debug".to_string()]
@@ -8976,7 +8972,7 @@ fn excluded_blocks_are_skipped_during_scan() -> MdtResult<()> {
 #[test]
 fn excluded_blocks_defaults_to_empty() {
 	let toml_content = "";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		config.exclude.blocks.is_empty(),
 		"expected exclude.blocks to default to empty"
@@ -11075,32 +11071,20 @@ fn scan_project_cache_telemetry_resets_after_cold_cache_rebuild() -> MdtResult<(
 #[test]
 fn data_source_accessors_cover_all_variants() {
 	let path = DataSource::Path(PathBuf::from("package.json"));
-	assert_eq!(path.path(), Some(Path::new("package.json")));
 	assert_eq!(path.format(), None);
-	assert_eq!(path.command(), None);
-	assert_eq!(path.watch(), None);
 
 	let typed = DataSource::Typed(TypedDataSource {
 		path: PathBuf::from("release-info"),
 		format: "json".to_string(),
 	});
-	assert_eq!(typed.path(), Some(Path::new("release-info")));
 	assert_eq!(typed.format(), Some("json"));
-	assert_eq!(typed.command(), None);
-	assert_eq!(typed.watch(), None);
 
 	let script = DataSource::Script(ScriptDataSource {
 		command: "printf hi".to_string(),
 		format: Some("text".to_string()),
 		watch: vec![PathBuf::from("VERSION")],
 	});
-	assert_eq!(script.path(), None);
 	assert_eq!(script.format(), Some("text"));
-	assert_eq!(script.command(), Some("printf hi"));
-	assert_eq!(
-		script.watch(),
-		Some(vec![PathBuf::from("VERSION")].as_slice())
-	);
 }
 
 #[test]
@@ -11152,7 +11136,8 @@ fn formatter_config_matches_file_ignores_invalid_patterns_during_rule_evaluation
 		ignore: vec!["!docs/readme.md".to_string()],
 	};
 
-	assert!(formatter.matches_file(
+	assert!(formatter_matches(
+		&formatter,
 		Path::new("/tmp/project"),
 		Path::new("/tmp/project/docs/readme.md")
 	));
@@ -11198,7 +11183,7 @@ fn config_load_data_script_without_watch_reruns_every_time() -> MdtResult<()> {
 		"2",
 		"script without watch files should rerun on every load"
 	);
-	assert!(tmp.path().join(".mdt/cache/data-v1.json").is_file());
+	assert!(!tmp.path().join(".mdt/cache/data-v1.json").exists());
 
 	Ok(())
 }
@@ -11751,23 +11736,21 @@ fn lenient_config_parsed_from_toml() {
 [check]
 comparison = "lenient"
 "#;
-	let config: MdtConfig = toml::from_str(toml).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.check.comparison, ComparisonMode::Lenient);
 }
 
 #[test]
 fn strict_config_is_default() {
-	let config: MdtConfig = toml::from_str("").unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str("").unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.check.comparison, ComparisonMode::Strict);
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Tracing instrumentation tests
+// Zero-dependency logging tests (replaces tracing-test)
 // ──────────────────────────────────────────────────────────────────────────────
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_check_project_creates_span_and_events() -> MdtResult<()> {
+fn logging_check_project_emits_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -11792,19 +11775,21 @@ fn tracing_check_project_creates_span_and_events() -> MdtResult<()> {
 		namespace_contexts: HashMap::new(),
 		template_namespaces: BTreeMap::new(),
 	};
-	let _result = check_project(&ctx)?;
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		check_project(&ctx)
+	});
+	res?;
 
-	assert!(logs_contain("checking project"));
-	assert!(logs_contain("providers=1"));
-	assert!(logs_contain("consumers=1"));
+	assert!(logs.contains("checking project"), "logs: {logs}");
+	assert!(logs.contains("providers=1"), "logs: {logs}");
+	assert!(logs.contains("consumers=1"), "logs: {logs}");
+	assert!(logs.contains("has_formatters=false"), "logs: {logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_check_project_warns_on_render_error() -> MdtResult<()> {
+fn logging_check_project_warns_on_render_error() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("mdt.toml"),
@@ -11825,18 +11810,19 @@ fn tracing_check_project_warns_on_render_error() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let ctx = scan_project_with_config(tmp.path())?;
-	let result = check_project(&ctx)?;
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		check_project(&ctx)
+	});
+	let result = res?;
 
 	assert!(!result.render_errors.is_empty());
-	assert!(logs_contain("checking project"));
+	assert!(logs.contains("checking project"), "logs: {logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_compute_updates_creates_span_and_events() -> MdtResult<()> {
+fn logging_compute_updates_and_write_updates_emit_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -11861,19 +11847,25 @@ fn tracing_compute_updates_creates_span_and_events() -> MdtResult<()> {
 		namespace_contexts: HashMap::new(),
 		template_namespaces: BTreeMap::new(),
 	};
-	let _updates = compute_updates(&ctx, &UpdateScope::all())?;
+	let (updates_res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		let updates = compute_updates(&ctx, &UpdateScope::all())?;
+		write_updates(&updates)?;
+		Ok::<(), MdtError>(())
+	});
+	updates_res?;
 
-	assert!(logs_contain("computing updates"));
-	assert!(logs_contain("providers=1"));
-	assert!(logs_contain("consumers=1"));
+	assert!(logs.contains("computing updates"), "logs: {logs}");
+	assert!(logs.contains("providers=1"), "logs: {logs}");
+	assert!(logs.contains("consumers=1"), "logs: {logs}");
+	assert!(logs.contains("has_formatters=false"), "logs: {logs}");
+	assert!(logs.contains("write_updates file_count=1"), "logs: {logs}");
+	assert!(logs.contains("writing updated file"), "logs: {logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_scan_project_with_config_creates_span_and_events() -> MdtResult<()> {
+fn logging_scan_and_config_emit_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -11881,106 +11873,64 @@ fn tracing_scan_project_with_config_creates_span_and_events() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
-	let _ctx = scan_project_with_config(tmp.path())?;
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		scan_project_with_config(tmp.path())
+	});
+	res?;
 
-	assert!(logs_contain("scan_project_with_config"));
-	assert!(logs_contain("loaded project config"));
-	assert!(logs_contain("project scan complete"));
-	assert!(logs_contain("loaded data sources"));
+	assert!(logs.contains("no config file found"), "logs: {logs}");
+	assert!(logs.contains("loaded project config"), "logs: {logs}");
+	assert!(logs.contains("collected files for scanning"), "logs: {logs}");
+	assert!(logs.contains("project scan complete"), "logs: {logs}");
+	assert!(logs.contains("loaded data sources"), "logs: {logs}");
 
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_scan_project_with_options_creates_span_and_events() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(tmp.path().join("readme.md"), "# Hello\n")
+	std::fs::write(
+		tmp.path().join("mdt.toml"),
+		"[data]\npkg = \"package.json\"\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+	std::fs::write(tmp.path().join("package.json"), r#"{"version":"1.0.0"}"#)
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
-	let _project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
-
-	assert!(logs_contain("scan_project_with_options"));
-	assert!(logs_contain("collected files for scanning"));
+	let (data_res, data_logs) =
+		logging::capture_logs(logging::LogLevel::Trace, || {
+			let config = MdtConfig::load(tmp.path())?
+				.unwrap_or_else(|| panic!("expected config"));
+			config.load_data(tmp.path())
+		});
+	assert_eq!(data_res?.len(), 1);
+	assert!(data_logs.contains("loading config file"), "logs: {data_logs}");
+	assert!(data_logs.contains("loading data namespace"), "logs: {data_logs}");
+	assert!(data_logs.contains("data_sources=1"), "logs: {data_logs}");
+	assert!(data_logs.contains("data loading complete"), "logs: {data_logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_render_template_creates_span_with_fields() -> MdtResult<()> {
+fn logging_render_transformers_and_parsers_skip_content() -> MdtResult<()> {
 	let mut data = HashMap::new();
 	data.insert(
 		"name".to_string(),
 		serde_json::Value::String("world".to_string()),
 	);
-	let result = render_template("Hello {{ name }}", &data)?;
+	let (rendered, render_logs) =
+		logging::capture_logs(logging::LogLevel::Trace, || {
+			render_template("Hello {{ name }}", &data)
+		});
+	assert_eq!(rendered?, "Hello world");
+	assert!(render_logs.contains("rendering template"), "logs: {render_logs}");
+	assert!(render_logs.contains("content_len="), "logs: {render_logs}");
+	assert!(render_logs.contains("data_keys=1"), "logs: {render_logs}");
 
-	assert_eq!(result, "Hello world");
-	assert!(logs_contain("rendering template"));
-	assert!(logs_contain("content_len"));
-	assert!(logs_contain("data_keys"));
+	let (secret_res, secret_logs) =
+		logging::capture_logs(logging::LogLevel::Trace, || {
+			render_template("secret content here", &HashMap::new())
+		});
+	secret_res?;
+	assert!(secret_logs.contains("rendering template"));
+	assert!(!secret_logs.contains("secret content here"));
 
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_render_template_skips_content_value() -> MdtResult<()> {
-	let data = HashMap::new();
-	let _result = render_template("secret content here", &data)?;
-
-	assert!(logs_contain("rendering template"));
-	assert!(!logs_contain("secret content here"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_write_updates_creates_span_and_traces_files() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	let file = tmp.path().join("test.md");
-	let mut updated_files = HashMap::new();
-	updated_files.insert(file, "content".to_string());
-	let updates = UpdateResult {
-		updated_files,
-		updated_count: 1,
-		render_errors: Vec::new(),
-		warnings: Vec::new(),
-	};
-	write_updates(&updates)?;
-
-	assert!(logs_contain("write_updates"));
-	assert!(logs_contain("file_count=1"));
-	assert!(logs_contain("writing updated file"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_apply_transformers_creates_span_with_fields() {
-	let transformers = vec![Transformer {
-		r#type: TransformerType::Trim,
-		args: Vec::new(),
-	}];
-	let result = apply_transformers("  hello  ", &transformers);
-
-	assert_eq!(result, "hello");
-	assert!(logs_contain("apply_transformers"));
-	assert!(logs_contain("transformer_count=1"));
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_apply_transformers_with_data_traces_each_transformer() {
 	let transformers = vec![
 		Transformer {
 			r#type: TransformerType::Trim,
@@ -11991,116 +11941,35 @@ fn tracing_apply_transformers_with_data_traces_each_transformer() {
 			args: vec![Argument::String("> ".to_string())],
 		},
 	];
-	let result = apply_transformers_with_data("  hello  ", &transformers, None);
+	let (tx_out, tx_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		apply_transformers_with_data("  hello  ", &transformers, None)
+	});
+	assert_eq!(tx_out, "> hello");
+	assert!(tx_logs.contains("transformer_count=2"), "logs: {tx_logs}");
+	assert!(tx_logs.contains("has_data=false"), "logs: {tx_logs}");
+	assert!(tx_logs.contains("applying transformer"), "logs: {tx_logs}");
 
-	assert_eq!(result, "> hello");
-	assert!(logs_contain("apply_transformers_with_data"));
-	assert!(logs_contain("transformer_count=2"));
-	assert!(logs_contain("has_data=false"));
-	assert!(logs_contain("applying transformer"));
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_config_load_traces_found() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(tmp.path().join("mdt.toml"), "").unwrap_or_else(|e| panic!("write: {e}"));
-
-	let config = MdtConfig::load(tmp.path())?;
-
-	assert!(config.is_some());
-	assert!(logs_contain("load"));
-	assert!(logs_contain("loading config file"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_config_load_traces_missing() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-
-	let config = MdtConfig::load(tmp.path())?;
-
-	assert!(config.is_none());
-	assert!(logs_contain("load"));
-	assert!(logs_contain("no config file found"));
+	let (blocks, parse_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		let b1 = parse("<!-- {@test} -->\nSecretText\n<!-- {/test} -->")?;
+		let (b2, _) = parse_with_diagnostics("<!-- {@test} -->\nContent\n<!-- {/test} -->");
+		let (b3, _) = parse_source_with_diagnostics(
+			"// <!-- {@block} -->\n// content\n// <!-- {/block} -->",
+			&CodeBlockFilter::default(),
+		);
+		Ok::<(usize, usize, usize), MdtError>((b1.len(), b2.len(), b3.len()))
+	});
+	assert_eq!(blocks?, (1, 1, 1));
+	assert!(parse_logs.contains("parsing markdown"), "logs: {parse_logs}");
+	assert!(parse_logs.contains("parsing markdown with diagnostics"), "logs: {parse_logs}");
+	assert!(parse_logs.contains("parsing source file with diagnostics"), "logs: {parse_logs}");
+	assert!(parse_logs.contains("content_len="), "logs: {parse_logs}");
+	assert!(!parse_logs.contains("SecretText"));
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_config_load_data_creates_span_and_events() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("mdt.toml"),
-		"[data]\npkg = \"package.json\"\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-	std::fs::write(tmp.path().join("package.json"), r#"{"version":"1.0.0"}"#)
-		.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let config = MdtConfig::load(tmp.path())?.unwrap_or_else(|| panic!("expected config"));
-	let data = config.load_data(tmp.path())?;
-
-	assert_eq!(data.len(), 1);
-	assert!(logs_contain("load_data"));
-	assert!(logs_contain("data_sources=1"));
-	assert!(logs_contain("loading data namespace"));
-	assert!(logs_contain("data loading complete"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_creates_span() -> MdtResult<()> {
-	let input = "<!-- {@test} -->\nHello\n<!-- {/test} -->";
-	let blocks = parse(input)?;
-
-	assert_eq!(blocks.len(), 1);
-	assert!(logs_contain("parsing markdown"));
-	// Content should NOT appear in logs (it was skipped)
-	assert!(!logs_contain("Hello"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_with_diagnostics_logs_event() {
-	let input = "<!-- {@test} -->\nContent\n<!-- {/test} -->";
-	let (blocks, diagnostics) = parse_with_diagnostics(input);
-
-	assert_eq!(blocks.len(), 1);
-	assert!(diagnostics.is_empty());
-	assert!(logs_contain("parsing markdown with diagnostics"));
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_source_with_diagnostics_logs_content_len() {
-	let content = "// <!-- {@block} -->\n// content\n// <!-- {/block} -->";
-	let filter = CodeBlockFilter::default();
-	let (blocks, diagnostics) = parse_source_with_diagnostics(content, &filter);
-
-	assert_eq!(blocks.len(), 1);
-	assert!(diagnostics.is_empty());
-	assert!(logs_contain("parsing source file with diagnostics"));
-	assert!(logs_contain("content_len"));
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_validate_project_creates_span() -> MdtResult<()> {
+fn logging_validate_and_find_missing_providers_emit_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -12114,117 +11983,12 @@ fn tracing_validate_project_creates_span() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let p = scan_project(tmp.path())?;
-	validate_project(&p)?;
-
-	assert!(logs_contain("validate_project"));
-	assert!(logs_contain("project validation passed"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_find_missing_providers_creates_span() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("readme.md"),
-		"<!-- {=missing} -->\nContent\n<!-- {/missing} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let p = scan_project(tmp.path())?;
-	let missing = find_missing_providers(&p);
-
-	assert_eq!(missing.len(), 1);
-	assert_eq!(missing[0], "missing");
-	assert!(logs_contain("find_missing_providers"));
-	assert!(logs_contain("found missing providers"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_scan_project_creates_span() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(tmp.path().join("readme.md"), "# Hello\n")
-		.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let _project = scan_project(tmp.path())?;
-
-	assert!(logs_contain("scan_project"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_check_project_has_formatters_flag() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("template.t.md"),
-		"<!-- {@a} -->\nA\n<!-- {/a} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-	std::fs::write(
-		tmp.path().join("readme.md"),
-		"<!-- {=a} -->\nA\n<!-- {/a} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let ctx = ProjectContext {
-		project: scan_project(tmp.path())?,
-		data: HashMap::new(),
-		padding: None,
-		formatters: Vec::new(),
-		markdown_codeblocks: CodeBlockFilter::default(),
-		format: ResolvedFormatRules::default(),
-		comparison: ComparisonMode::default(),
-		root: tmp.path().to_path_buf(),
-		namespace_contexts: HashMap::new(),
-		template_namespaces: BTreeMap::new(),
-	};
-	let _result = check_project(&ctx)?;
-
-	assert!(logs_contain("has_formatters=false"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_compute_updates_has_formatters_flag() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("template.t.md"),
-		"<!-- {@x} -->\nX\n<!-- {/x} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-	std::fs::write(
-		tmp.path().join("doc.md"),
-		"<!-- {=x} -->\nold\n<!-- {/x} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let ctx = ProjectContext {
-		project: scan_project(tmp.path())?,
-		data: HashMap::new(),
-		padding: None,
-		formatters: Vec::new(),
-		markdown_codeblocks: CodeBlockFilter::default(),
-		format: ResolvedFormatRules::default(),
-		comparison: ComparisonMode::default(),
-		root: tmp.path().to_path_buf(),
-		namespace_contexts: HashMap::new(),
-		template_namespaces: BTreeMap::new(),
-	};
-	let _updates = compute_updates(&ctx, &UpdateScope::all())?;
-
-	assert!(logs_contain("has_formatters=false"));
+	let (val_res, val_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		validate_project(&p)
+	});
+	val_res?;
+	assert!(val_logs.contains("found missing providers"), "logs: {val_logs}");
+	assert!(val_logs.contains("project validation passed"), "logs: {val_logs}");
 
 	Ok(())
 }
