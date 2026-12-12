@@ -1,9 +1,9 @@
 //! Tool implementations.
 //!
-//! Each function runs on the blocking thread pool against a project root that
-//! has already been confined to the server root, and builds the tool's JSON
-//! payload. Failures that stop a tool from doing its job are returned as
-//! [`ToolError`]s and become `isError` results.
+//! Each function runs against a project root that has already been confined to
+//! the server root, and builds the tool's JSON payload. Failures that stop a
+//! tool from doing its job are returned as [`ToolError`]s and become `isError`
+//! results.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -11,12 +11,14 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 
 use mdt_core::BlockType;
+use mdt_core::ConsumerEvaluator;
 use mdt_core::ExpectedContent;
 use mdt_core::MdtError;
 use mdt_core::UpdateScope;
 use mdt_core::check_project;
 use mdt_core::compute_updates;
-use mdt_core::expected_consumer_content;
+use mdt_core::content_matches;
+use mdt_core::doctor::DoctorStatus;
 use mdt_core::has_block_named;
 use mdt_core::init::ConfigOutcome;
 use mdt_core::init::GitignoreOutcome;
@@ -36,22 +38,24 @@ use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::render_provider_for_context;
 use mdt_core::write_updates;
-use serde::Serialize;
 use serde_json::Value;
-use serde_json::json;
 
 use crate::protocol::CallToolResult;
-use crate::response::ConsumerInfo;
 use crate::response::ConsumerStatus;
 use crate::response::ConsumerStatuses;
-use crate::response::RenderErrorInfo;
-use crate::response::TemplateWarningInfo;
+use crate::response::JsonObj;
 use crate::response::ToolError;
-use crate::response::diagnostics;
-use crate::response::error_count;
+use crate::response::check_render_errors_json;
+use crate::response::consumer_info_obj;
+use crate::response::diagnostics_json;
 use crate::response::json_result;
 use crate::response::render_failure_message;
+use crate::response::slice_render_errors_json;
 use crate::response::sort_by_location;
+use crate::response::sort_indices;
+use crate::response::string_slice_value;
+use crate::response::strings_value;
+use crate::response::template_warnings_json;
 use crate::reuse::MatchKind;
 use crate::reuse::NameMatch;
 use crate::reuse::content_contains;
@@ -64,68 +68,67 @@ const PROVIDER_NOT_FOUND: &str = "mdt::provider_not_found";
 // ---------------------------------------------------------------------------
 // mdt_check
 // ---------------------------------------------------------------------------
-/// A consumer whose content differs from what `mdt update` would write.
-#[derive(Debug, Serialize)]
-struct StaleInfo {
-	block_name: String,
-	file: String,
-	line: usize,
-	column: usize,
-}
-
-/// A consumer whose name matches no provider.
-#[derive(Debug, Serialize)]
-struct OrphanInfo {
-	block_name: String,
-	file: String,
-	line: usize,
-	column: usize,
-	/// Existing provider names close to `block_name`, best match first.
-	suggestions: Vec<String>,
-}
-
+#[inline(never)]
 pub(crate) fn check(root: &Path, options: &ValidationOptions) -> Result<CallToolResult, ToolError> {
 	let ctx = scan_project_with_config(root)?;
 	let result = check_project(&ctx)?;
-	let diagnostics = diagnostics(&ctx, root, options);
+	let (diagnostics, diagnostic_errors) = diagnostics_json(&ctx, root, options);
 
-	let mut stale: Vec<_> = result
+	let stale_entries: Vec<_> = result
 		.stale
 		.iter()
-		.map(|entry| {
-			StaleInfo {
-				block_name: entry.block_name.clone(),
-				file: relative_display_path(&entry.file, root),
-				line: entry.line,
-				column: entry.column,
-			}
+		.map(|entry| (relative_display_path(&entry.file, root), entry))
+		.collect();
+	let stale_order = sort_indices(stale_entries.len(), &mut |a, b| {
+		(
+			&stale_entries[a].0,
+			stale_entries[a].1.line,
+			stale_entries[a].1.column,
+		)
+			.cmp(&(
+				&stale_entries[b].0,
+				stale_entries[b].1.line,
+				stale_entries[b].1.column,
+			))
+	});
+	let stale: Vec<Value> = stale_order
+		.into_iter()
+		.map(|idx| {
+			let (file, entry) = &stale_entries[idx];
+			JsonObj::with_capacity(4)
+				.str("block_name", &entry.block_name)
+				.str("file", file)
+				.usize("line", entry.line)
+				.usize("column", entry.column)
+				.build()
 		})
 		.collect();
-	stale.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+
 	let mut stale_files: Vec<_> = result
 		.stale_files
 		.iter()
 		.map(|entry| relative_display_path(&entry.file, root))
 		.collect();
 	stale_files.sort();
-	let orphans: Vec<_> = result
+
+	let orphans: Vec<Value> = result
 		.orphans
 		.iter()
 		.map(|orphan| {
-			OrphanInfo {
-				block_name: orphan.block_name.clone(),
-				file: relative_display_path(&orphan.file, root),
-				line: orphan.line,
-				column: orphan.column,
-				suggestions: orphan.suggestions.clone(),
-			}
+			JsonObj::with_capacity(5)
+				.str("block_name", &orphan.block_name)
+				.string("file", relative_display_path(&orphan.file, root))
+				.usize("line", orphan.line)
+				.usize("column", orphan.column)
+				.set("suggestions", string_slice_value(&orphan.suggestions))
+				.build()
 		})
 		.collect();
-	let render_errors = RenderErrorInfo::list(&result.render_errors, root);
+
+	let render_errors = check_render_errors_json(&result, root);
 	let mut missing_provider_names = ctx.find_missing_providers();
 	missing_provider_names.sort();
 
-	let diagnostic_errors = error_count(&diagnostics);
 	let ok = result.is_ok() && diagnostic_errors == 0;
 	let summary = if ok {
 		"All consumer blocks are up to date.".to_string()
@@ -143,23 +146,26 @@ pub(crate) fn check(root: &Path, options: &ValidationOptions) -> Result<CallTool
 		format!("Check found {problems}.")
 	};
 
-	Ok(json_result(json!({
-		"ok": ok,
-		"action": "check",
-		"summary": summary,
-		"stale": stale,
-		"stale_files": stale_files,
-		"render_errors": render_errors,
-		"orphans": orphans,
-		"diagnostics": diagnostics,
-		"warnings": TemplateWarningInfo::list(&result.warnings, root),
-		"missing_provider_names": missing_provider_names,
-	})))
+	Ok(json_result(
+		JsonObj::with_capacity(10)
+			.bool("ok", ok)
+			.str("action", "check")
+			.string("summary", summary)
+			.values("stale", stale)
+			.strings("stale_files", stale_files)
+			.values("render_errors", render_errors)
+			.values("orphans", orphans)
+			.values("diagnostics", diagnostics)
+			.values("warnings", template_warnings_json(&result.warnings, root))
+			.strings("missing_provider_names", missing_provider_names)
+			.build(),
+	))
 }
 
 // ---------------------------------------------------------------------------
 // mdt_doctor
 // ---------------------------------------------------------------------------
+#[inline(never)]
 pub(crate) fn doctor(root: &Path, options: &ValidationOptions) -> CallToolResult {
 	let report = mdt_core::doctor::doctor_report(root, options);
 
@@ -168,21 +174,51 @@ pub(crate) fn doctor(root: &Path, options: &ValidationOptions) -> CallToolResult
 		report.summary.pass, report.summary.warn, report.summary.fail, report.summary.skip
 	);
 
-	json_result(json!({
-		"ok": report.ok,
-		"action": "doctor",
-		"summary": summary,
-		"counts": report.summary,
-		"checks": report.checks,
-	}))
+	let counts = JsonObj::with_capacity(4)
+		.usize("pass", report.summary.pass)
+		.usize("warn", report.summary.warn)
+		.usize("fail", report.summary.fail)
+		.usize("skip", report.summary.skip)
+		.build();
+
+	let checks: Vec<Value> = report
+		.checks
+		.into_iter()
+		.map(|check| {
+			let status = match check.status {
+				DoctorStatus::Pass => "pass",
+				DoctorStatus::Warn => "warn",
+				DoctorStatus::Fail => "fail",
+				DoctorStatus::Skip => "skip",
+			};
+			JsonObj::with_capacity(5)
+				.str("id", check.id)
+				.str("title", check.title)
+				.str("status", status)
+				.string("message", check.message)
+				.null_or_string("hint", check.hint)
+				.build()
+		})
+		.collect();
+
+	json_result(
+		JsonObj::with_capacity(5)
+			.bool("ok", report.ok)
+			.str("action", "doctor")
+			.string("summary", summary)
+			.set("counts", counts)
+			.values("checks", checks)
+			.build(),
+	)
 }
 
 // ---------------------------------------------------------------------------
 // mdt_info
 // ---------------------------------------------------------------------------
 /// Inspect `root` with [`mdt_core::info::info_report`], the implementation
-/// behind `mdt info`, flattening the report sections at the top level next to
+/// behind `mdt info`, placing the report sections at the top level next to
 /// `ok`, `action`, and `summary`.
+#[inline(never)]
 pub(crate) fn info(root: &Path, options: &ValidationOptions) -> Result<CallToolResult, ToolError> {
 	let report = mdt_core::info::info_report(root, options)?;
 
@@ -194,21 +230,139 @@ pub(crate) fn info(root: &Path, options: &ValidationOptions) -> Result<CallToolR
 		report.blocks.unused_providers
 	);
 
-	let mut payload = serde_json::to_value(&report)
-		.unwrap_or_else(|error| panic!("an info report always serializes: {error}"));
-	let object = payload
-		.as_object_mut()
-		.unwrap_or_else(|| panic!("an info report always serializes to an object"));
-	object.insert("ok".to_string(), Value::Bool(true));
-	object.insert("action".to_string(), Value::from("info"));
-	object.insert("summary".to_string(), Value::from(summary));
+	let project = JsonObj::with_capacity(2)
+		.string("root", report.project.root)
+		.string("resolved_config", report.project.resolved_config)
+		.build();
 
-	Ok(json_result(payload))
+	let blocks = JsonObj::with_capacity(4)
+		.usize("providers", report.blocks.providers)
+		.usize("consumers", report.blocks.consumers)
+		.usize("orphan_consumers", report.blocks.orphan_consumers)
+		.usize("unused_providers", report.blocks.unused_providers)
+		.build();
+
+	let data_namespaces: Vec<Value> = report
+		.data
+		.namespaces
+		.into_iter()
+		.map(|ns| {
+			JsonObj::with_capacity(5)
+				.string("namespace", ns.namespace)
+				.string("location", ns.location)
+				.string("kind", ns.kind)
+				.string("format", ns.format)
+				.bool("explicit_format", ns.explicit_format)
+				.build()
+		})
+		.collect();
+	let data = JsonObj::with_capacity(2)
+		.usize("namespace_count", report.data.namespace_count)
+		.values("namespaces", data_namespaces)
+		.build();
+
+	let mut templates_obj = JsonObj::with_capacity(5)
+		.usize("file_count", report.templates.file_count)
+		.strings("configured_dirs", report.templates.configured_dirs)
+		.strings("canonical_hints", report.templates.canonical_hints)
+		.strings("discovered_files", report.templates.discovered_files);
+	if !report.templates.namespaces.is_empty() {
+		let template_namespaces: Vec<Value> = report
+			.templates
+			.namespaces
+			.into_iter()
+			.map(|ns| {
+				JsonObj::with_capacity(6)
+					.string("namespace", ns.namespace)
+					.string("kind", ns.kind)
+					.string("location", ns.location)
+					.opt_bool("cached", ns.cached)
+					.opt_string("resolved_rev", ns.resolved_rev)
+					.opt_string("sha256", ns.sha256)
+					.build()
+			})
+			.collect();
+		templates_obj = templates_obj.values("namespaces", template_namespaces);
+	}
+
+	let diagnostics = JsonObj::with_capacity(5)
+		.usize("total", report.diagnostics.total)
+		.usize("errors", report.diagnostics.errors)
+		.usize("warnings", report.diagnostics.warnings)
+		.usize(
+			"missing_provider_count",
+			report.diagnostics.missing_provider_count,
+		)
+		.strings(
+			"missing_provider_names",
+			report.diagnostics.missing_provider_names,
+		)
+		.build();
+
+	let last_scan = match report.cache.last_scan {
+		Some(scan) => {
+			JsonObj::with_capacity(5)
+				.u64("timestamp_unix_ms", scan.timestamp_unix_ms)
+				.bool("full_project_hit", scan.full_project_hit)
+				.u64("reused_files", scan.reused_files)
+				.u64("reparsed_files", scan.reparsed_files)
+				.u64("total_files", scan.total_files)
+				.build()
+		}
+		None => Value::Null,
+	};
+	let cache = JsonObj::with_capacity(15)
+		.string("path", report.cache.path)
+		.bool("exists", report.cache.artifact.exists)
+		.bool("readable", report.cache.artifact.readable)
+		.bool("valid", report.cache.artifact.valid)
+		.null_or_u32("schema_version", report.cache.schema_version)
+		.bool(
+			"schema_supported",
+			report.cache.compatibility.schema_supported,
+		)
+		.bool(
+			"project_key_matches",
+			report.cache.compatibility.project_key_matches,
+		)
+		.bool(
+			"hash_verification_enabled",
+			report.cache.compatibility.hash_verification_enabled,
+		)
+		.u64("scan_count", report.cache.scan_count)
+		.u64("full_project_hit_count", report.cache.full_project_hit_count)
+		.string("full_project_hit_rate", report.cache.full_project_hit_rate)
+		.u64(
+			"reused_file_count_total",
+			report.cache.reused_file_count_total,
+		)
+		.u64(
+			"reparsed_file_count_total",
+			report.cache.reparsed_file_count_total,
+		)
+		.string("file_reuse_rate", report.cache.file_reuse_rate)
+		.set("last_scan", last_scan)
+		.build();
+
+	Ok(json_result(
+		JsonObj::with_capacity(9)
+			.bool("ok", true)
+			.str("action", "info")
+			.string("summary", summary)
+			.set("project", project)
+			.set("blocks", blocks)
+			.set("data", data)
+			.set("templates", templates_obj.build())
+			.set("diagnostics", diagnostics)
+			.set("cache", cache)
+			.build(),
+	))
 }
 
 // ---------------------------------------------------------------------------
 // mdt_update
 // ---------------------------------------------------------------------------
+#[inline(never)]
 pub(crate) fn update(
 	root: &Path,
 	options: &ValidationOptions,
@@ -216,12 +370,10 @@ pub(crate) fn update(
 	block_names: &[String],
 ) -> Result<CallToolResult, ToolError> {
 	let ctx = scan_project_with_config(root)?;
-	let diagnostics = diagnostics(&ctx, root, options);
+	let (diagnostics, diagnostic_errors) = diagnostics_json(&ctx, root, options);
 
 	// Like `mdt update`, validation errors stop the update before anything
 	// is written — project-wide, even for a block-scoped run.
-	let diagnostic_errors = error_count(&diagnostics);
-
 	if diagnostic_errors > 0 {
 		return Err(ToolError::new(
 			VALIDATION_FAILED,
@@ -230,10 +382,10 @@ pub(crate) fn update(
 				 them with the matching `ignore_*` option). No files were written."
 			),
 		)
-		.with_detail("dry_run", dry_run)
-		.with_detail("updated_count", 0)
-		.with_detail("updated_files", Vec::<String>::new())
-		.with_detail("diagnostics", &diagnostics));
+		.with_detail("dry_run", Value::Bool(dry_run))
+		.with_detail("updated_count", Value::from(0usize))
+		.with_detail("updated_files", Value::Array(Vec::new()))
+		.with_detail("diagnostics", Value::Array(diagnostics)));
 	}
 
 	let scope = if block_names.is_empty() {
@@ -252,8 +404,8 @@ pub(crate) fn update(
 					BLOCK_NOT_FOUND,
 					format!("No block named `{name}` found in the project."),
 				)
-				.with_detail("block_names", block_names)
-				.with_detail("suggestions", suggestions));
+				.with_detail("block_names", string_slice_value(block_names))
+				.with_detail("suggestions", strings_value(suggestions)));
 			}
 		}
 
@@ -272,7 +424,7 @@ pub(crate) fn update(
 		.map(|path| relative_display_path(path, root))
 		.collect();
 	updated_files.sort();
-	let render_errors = RenderErrorInfo::list(&updates.render_errors, root);
+	let render_errors = slice_render_errors_json(&updates.render_errors, root);
 	let mut missing_provider_names = ctx.find_missing_providers();
 	missing_provider_names.sort();
 
@@ -299,43 +451,33 @@ pub(crate) fn update(
 
 	// `null` when the update is not scoped, so clients can tell "every block"
 	// from "the empty set".
-	let scoped_block_names = (!block_names.is_empty()).then(|| json!(block_names));
+	let scoped_block_names = if block_names.is_empty() {
+		Value::Null
+	} else {
+		string_slice_value(block_names)
+	};
 
-	Ok(json_result(json!({
-		"ok": render_errors.is_empty(),
-		"action": "update",
-		"dry_run": dry_run,
-		"block_names": scoped_block_names,
-		"summary": summary,
-		"updated_count": updates.updated_count,
-		"updated_files": updated_files,
-		"render_errors": render_errors,
-		"diagnostics": diagnostics,
-		"warnings": TemplateWarningInfo::list(&updates.warnings, root),
-		"missing_provider_names": missing_provider_names,
-	})))
+	Ok(json_result(
+		JsonObj::with_capacity(11)
+			.bool("ok", render_errors.is_empty())
+			.str("action", "update")
+			.bool("dry_run", dry_run)
+			.set("block_names", scoped_block_names)
+			.string("summary", summary)
+			.usize("updated_count", updates.updated_count)
+			.strings("updated_files", updated_files)
+			.values("render_errors", render_errors)
+			.values("diagnostics", diagnostics)
+			.values("warnings", template_warnings_json(&updates.warnings, root))
+			.strings("missing_provider_names", missing_provider_names)
+			.build(),
+	))
 }
 
 // ---------------------------------------------------------------------------
 // mdt_list
 // ---------------------------------------------------------------------------
-/// A provider as `mdt_list` reports it.
-#[derive(Debug, Serialize)]
-struct ProviderSummary {
-	name: String,
-	file: String,
-	line: usize,
-	column: usize,
-	consumer_count: usize,
-	/// The trimmed provider body, only with `include_content`.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	content: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	namespace: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	origin: Option<TemplateOrigin>,
-}
-
+#[inline(never)]
 pub(crate) fn list(
 	root: &Path,
 	options: &ValidationOptions,
@@ -343,40 +485,53 @@ pub(crate) fn list(
 ) -> Result<CallToolResult, ToolError> {
 	let ctx = scan_project_with_config(root)?;
 	let statuses = ConsumerStatuses::new(&check_project(&ctx)?);
-	let diagnostics = diagnostics(&ctx, root, options);
+	let (diagnostics, diagnostic_errors) = diagnostics_json(&ctx, root, options);
 	let consumers_by_name = consumers_by_provider_name(&ctx);
 
-	let mut providers: Vec<_> = ctx
+	let provider_entries: Vec<(&str, &ProviderEntry)> = ctx
 		.project
 		.providers
 		.iter()
-		.map(|(name, provider)| {
-			ProviderSummary {
-				name: name.clone(),
-				file: relative_display_path(&provider.file, root),
-				line: provider.block.opening.start.line,
-				column: provider.block.opening.start.column,
-				consumer_count: consumers_by_name.get(name.as_str()).map_or(0, Vec::len),
-				content: include_content.then(|| provider.content.trim().to_string()),
-				namespace: provider.namespace.clone(),
-				origin: (provider.origin != TemplateOrigin::Local).then_some(provider.origin),
-			}
+		.map(|(name, provider)| (name.as_str(), provider))
+		.collect();
+	let provider_order = sort_indices(provider_entries.len(), &mut |a, b| {
+		provider_entries[a].0.cmp(provider_entries[b].0)
+	});
+
+	let providers: Vec<Value> = provider_order
+		.into_iter()
+		.map(|idx| {
+			let (name, provider) = provider_entries[idx];
+			JsonObj::with_capacity(8)
+				.str("name", name)
+				.string("file", relative_display_path(&provider.file, root))
+				.usize("line", provider.block.opening.start.line)
+				.usize("column", provider.block.opening.start.column)
+				.usize(
+					"consumer_count",
+					consumers_by_name.get(name).map_or(0, Vec::len),
+				)
+				.opt_str("content", include_content.then(|| provider.content.trim()))
+				.opt_str("namespace", provider.namespace.as_deref())
+				.opt_str("origin", template_origin_label(provider.origin))
+				.build()
 		})
 		.collect();
-	providers.sort_by(|a, b| a.name.cmp(&b.name));
 
-	let mut consumers: Vec<_> = ctx.project.consumers.iter().collect();
-	sort_by_location(&mut consumers);
-	let consumers: Vec<_> = consumers
+	let consumer_refs: Vec<_> = ctx.project.consumers.iter().collect();
+	let consumer_entries = sort_by_location(&consumer_refs);
+	let mut stale_count = 0usize;
+	let consumers: Vec<Value> = consumer_entries
 		.into_iter()
-		.map(|consumer| ConsumerInfo::new(consumer, root, &statuses))
+		.map(|consumer| {
+			let (status, render_error) = statuses.of(consumer);
+			if status == ConsumerStatus::Stale {
+				stale_count += 1;
+			}
+			consumer_info_obj(consumer, root, status, render_error).build()
+		})
 		.collect();
 
-	let stale_count = consumers
-		.iter()
-		.filter(|consumer| consumer.is_stale)
-		.count();
-	let diagnostic_errors = error_count(&diagnostics);
 	let counts = format!(
 		"{} provider(s), {} consumer(s), {stale_count} stale.",
 		providers.len(),
@@ -388,14 +543,16 @@ pub(crate) fn list(
 		errors => format!("{counts} {errors} validation error(s)."),
 	};
 
-	Ok(json_result(json!({
-		"ok": diagnostic_errors == 0,
-		"action": "list",
-		"summary": summary,
-		"providers": providers,
-		"consumers": consumers,
-		"diagnostics": diagnostics,
-	})))
+	Ok(json_result(
+		JsonObj::with_capacity(6)
+			.bool("ok", diagnostic_errors == 0)
+			.str("action", "list")
+			.string("summary", summary)
+			.values("providers", providers)
+			.values("consumers", consumers)
+			.values("diagnostics", diagnostics)
+			.build(),
+	))
 }
 
 // ---------------------------------------------------------------------------
@@ -408,27 +565,13 @@ pub(crate) struct ReuseQuery<'a> {
 	pub limit: usize,
 }
 
-/// A provider to consider reusing.
-#[derive(Debug, Serialize)]
-struct ReuseCandidate {
-	name: String,
-	file: String,
-	consumer_count: usize,
-	markdown_files: Vec<String>,
-	code_files: Vec<String>,
-	/// How the provider matched the query; `null` without a query.
-	#[serde(rename = "match")]
-	match_kind: Option<MatchKind>,
-	/// Edit distance between the normalized names, for name matches.
-	distance: Option<usize>,
-}
-
+#[inline(never)]
 pub(crate) fn find_reuse(root: &Path, query: &ReuseQuery<'_>) -> Result<CallToolResult, ToolError> {
 	let ctx = scan_project_with_config(root)?;
 	let consumers_by_name = consumers_by_provider_name(&ctx);
 	let has_query = query.block_name.is_some() || query.content.is_some();
 
-	let mut candidates: Vec<_> = ctx
+	let ranked: Vec<_> = ctx
 		.project
 		.providers
 		.iter()
@@ -449,39 +592,60 @@ pub(crate) fn find_reuse(root: &Path, query: &ReuseQuery<'_>) -> Result<CallTool
 			let consumers = consumers_by_name
 				.get(name.as_str())
 				.map_or(&[][..], Vec::as_slice);
-			Some(ReuseCandidate {
-				name: name.clone(),
-				file: relative_display_path(&provider.file, root),
-				consumer_count: consumers.len(),
-				markdown_files: unique_display_paths(
-					consumers
-						.iter()
-						.copied()
-						.filter(|consumer| is_markdown_path(&consumer.file)),
-					root,
-				),
-				code_files: unique_display_paths(
-					consumers
-						.iter()
-						.copied()
-						.filter(|consumer| !is_markdown_path(&consumer.file)),
-					root,
-				),
+			Some((
 				match_kind,
 				distance,
-			})
+				Reverse(consumers.len()),
+				name.as_str(),
+				provider,
+				consumers,
+			))
 		})
 		.collect();
 
-	candidates.sort_by(|a, b| {
-		(a.match_kind, a.distance, Reverse(a.consumer_count), &a.name).cmp(&(
-			b.match_kind,
-			b.distance,
-			Reverse(b.consumer_count),
-			&b.name,
+	let mut order = sort_indices(ranked.len(), &mut |a, b| {
+		(ranked[a].0, ranked[a].1, ranked[a].2, ranked[a].3).cmp(&(
+			ranked[b].0,
+			ranked[b].1,
+			ranked[b].2,
+			ranked[b].3,
 		))
 	});
-	candidates.truncate(query.limit);
+	order.truncate(query.limit);
+
+	let candidates: Vec<Value> = order
+		.into_iter()
+		.map(|idx| {
+			let (match_kind, distance, _, name, provider, consumers) = ranked[idx];
+			JsonObj::with_capacity(7)
+				.str("name", name)
+				.string("file", relative_display_path(&provider.file, root))
+				.usize("consumer_count", consumers.len())
+				.strings(
+					"markdown_files",
+					unique_display_paths(
+						consumers
+							.iter()
+							.copied()
+							.filter(|consumer| is_markdown_path(&consumer.file)),
+						root,
+					),
+				)
+				.strings(
+					"code_files",
+					unique_display_paths(
+						consumers
+							.iter()
+							.copied()
+							.filter(|consumer| !is_markdown_path(&consumer.file)),
+						root,
+					),
+				)
+				.null_or_str("match", match_kind.map(MatchKind::as_str))
+				.null_or_usize("distance", distance)
+				.build()
+		})
+		.collect();
 
 	let summary = match (has_query, candidates.len()) {
 		(false, count) => format!("{count} provider(s), most consumed first."),
@@ -489,21 +653,36 @@ pub(crate) fn find_reuse(root: &Path, query: &ReuseQuery<'_>) -> Result<CallTool
 		(true, count) => format!("Found {count} matching provider(s), best match first."),
 	};
 
-	Ok(json_result(json!({
-		"ok": true,
-		"action": "find_reuse",
-		"summary": summary,
-		"query": query.block_name,
-		"content_query": query.content,
-		"guidance": "Prefer reusing an existing provider when semantics match. Candidates show \
-					 where blocks are already consumed in markdown and source files.",
-		"candidates": candidates,
-		"next_steps": [
-			"If a candidate already matches your intent, reuse that block name in new consumers.",
-			"If no candidate fits, create a new provider in .templates/ (or another configured \
-			 template path)."
-		],
-	})))
+	Ok(json_result(
+		JsonObj::with_capacity(8)
+			.bool("ok", true)
+			.str("action", "find_reuse")
+			.string("summary", summary)
+			.null_or_str("query", query.block_name)
+			.null_or_str("content_query", query.content)
+			.str(
+				"guidance",
+				"Prefer reusing an existing provider when semantics match. Candidates show where \
+				 blocks are already consumed in markdown and source files.",
+			)
+			.values("candidates", candidates)
+			.values(
+				"next_steps",
+				vec![
+					Value::String(
+						"If a candidate already matches your intent, reuse that block name in new \
+						 consumers."
+							.to_string(),
+					),
+					Value::String(
+						"If no candidate fits, create a new provider in .templates/ (or another \
+						 configured template path)."
+							.to_string(),
+					),
+				],
+			)
+			.build(),
+	))
 }
 
 /// The sorted, deduplicated files of `consumers`, relative to `root`.
@@ -522,88 +701,79 @@ fn unique_display_paths<'a>(
 // ---------------------------------------------------------------------------
 // mdt_get_block and mdt_preview
 // ---------------------------------------------------------------------------
-/// A provider as `mdt_get_block` and `mdt_preview` report it.
-#[derive(Debug, Serialize)]
-struct ProviderDetail {
-	name: String,
-	file: String,
-	line: usize,
-	column: usize,
-	/// Parameter names declared on the provider tag.
-	parameters: Vec<String>,
+fn build_provider_detail(
+	ctx: &ProjectContext,
+	qualified_name: &str,
+	provider: &ProviderEntry,
 	consumer_count: usize,
-	raw_content: String,
-	/// The body rendered with the project's `[data]` (and namespace vars/allowlist);
-	/// `null` when rendering fails.
-	rendered_with_project_data: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	render_error: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	namespace: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	origin: Option<TemplateOrigin>,
+	root: &Path,
+) -> (Value, Option<String>) {
+	let (rendered_with_project_data, render_error) =
+		match render_provider_for_context(ctx, provider) {
+			Ok(rendered) => (Some(rendered), None),
+			Err(error) => (None, Some(render_failure_message(error))),
+		};
+
+	let value = JsonObj::with_capacity(11)
+		.str("name", qualified_name)
+		.string("file", relative_display_path(&provider.file, root))
+		.usize("line", provider.block.opening.start.line)
+		.usize("column", provider.block.opening.start.column)
+		.set("parameters", string_slice_value(&provider.block.arguments))
+		.usize("consumer_count", consumer_count)
+		.str("raw_content", &provider.content)
+		.null_or_string("rendered_with_project_data", rendered_with_project_data)
+		.opt_str("render_error", render_error.as_deref())
+		.opt_str("namespace", provider.namespace.as_deref())
+		.opt_str("origin", template_origin_label(provider.origin))
+		.build();
+
+	(value, render_error)
 }
 
-impl ProviderDetail {
-	fn new(
-		ctx: &ProjectContext,
-		qualified_name: &str,
-		provider: &ProviderEntry,
-		root: &Path,
-	) -> Self {
-		let (rendered_with_project_data, render_error) =
-			match render_provider_for_context(ctx, provider) {
-				Ok(rendered) => (Some(rendered), None),
-				Err(error) => (None, Some(render_failure_message(error))),
+/// Evaluate a single consumer's status and expected rendered content using a
+/// shared [`ConsumerEvaluator`] and per-file source cache, avoiding both a
+/// full-project check and per-consumer evaluator recreation.
+fn evaluate_consumer<'a>(
+	ctx: &ProjectContext,
+	evaluator: &mut ConsumerEvaluator<'_>,
+	sources: &mut HashMap<&'a Path, String>,
+	consumer: &'a ConsumerEntry,
+	root: &Path,
+) -> Result<(ConsumerStatus, Option<String>, Option<String>), ToolError> {
+	if consumer.block.r#type == BlockType::Consumer
+		&& !ctx.project.providers.contains_key(&consumer.block.name)
+	{
+		return Ok((ConsumerStatus::Orphan, None, None));
+	}
+
+	let source = match sources.entry(consumer.file.as_path()) {
+		Entry::Occupied(entry) => entry.into_mut(),
+		Entry::Vacant(entry) => entry.insert(read_source(&consumer.file, root)?),
+	};
+
+	match evaluator.expected_content(consumer, source) {
+		ExpectedContent::Rendered(expected) => {
+			let status = if content_matches(&consumer.content, &expected, &ctx.comparison) {
+				ConsumerStatus::Current
+			} else {
+				ConsumerStatus::Stale
 			};
-		Self {
-			name: qualified_name.to_string(),
-			file: relative_display_path(&provider.file, root),
-			line: provider.block.opening.start.line,
-			column: provider.block.opening.start.column,
-			parameters: provider.block.arguments.clone(),
-			consumer_count: ctx
-				.project
-				.consumers
-				.iter()
-				.filter(|consumer| {
-					consumer.block.r#type == BlockType::Consumer
-						&& consumer.block.name == qualified_name
-				})
-				.count(),
-			raw_content: provider.content.clone(),
-			rendered_with_project_data,
-			render_error,
-			namespace: provider.namespace.clone(),
-			origin: (provider.origin != TemplateOrigin::Local).then_some(provider.origin),
+			Ok((status, None, Some(expected)))
 		}
+		ExpectedContent::RenderFailed(message) => {
+			Ok((ConsumerStatus::RenderError, Some(message), None))
+		}
+		// `ExpectedContent::NoProvider` and future non-exhaustive variants.
+		_ => Ok((ConsumerStatus::Orphan, None, None)),
 	}
 }
 
-/// A block with its current content, for `mdt_get_block`.
-#[derive(Debug, Serialize)]
-struct BlockDetail {
-	#[serde(flatten)]
-	info: ConsumerInfo,
-	current_content: String,
-}
-
-/// A consumer next to what `mdt update` would write into it, for
-/// `mdt_preview`.
-#[derive(Debug, Serialize)]
-struct ConsumerPreview {
-	#[serde(flatten)]
-	info: ConsumerInfo,
-	current_content: String,
-	/// The content after data, arguments, transformers, and `[padding]`,
-	/// before any `[[formatters]]` run; `null` when rendering fails.
-	rendered_content: Option<String>,
-}
-
+#[inline(never)]
 pub(crate) fn get_block(root: &Path, block_name: &str) -> Result<CallToolResult, ToolError> {
 	let ctx = scan_project_with_config(root)?;
 	let provider = ctx.project.providers.get(block_name);
-	let mut blocks: Vec<_> = ctx
+	let blocks: Vec<_> = ctx
 		.project
 		.consumers
 		.iter()
@@ -615,38 +785,59 @@ pub(crate) fn get_block(root: &Path, block_name: &str) -> Result<CallToolResult,
 			BLOCK_NOT_FOUND,
 			format!("No block named `{block_name}` found in the project."),
 		)
-		.with_detail("block_name", block_name));
+		.with_detail("block_name", Value::String(block_name.to_string())));
 	}
 
-	let statuses = ConsumerStatuses::new(&check_project(&ctx)?);
-	sort_by_location(&mut blocks);
-	let provider = provider.map(|provider| ProviderDetail::new(&ctx, block_name, provider, root));
-	let consumers: Vec<_> = blocks
-		.into_iter()
-		.map(|consumer| {
-			BlockDetail {
-				info: ConsumerInfo::new(consumer, root, &statuses),
-				current_content: consumer.content.clone(),
-			}
-		})
-		.collect();
+	let blocks = sort_by_location(&blocks);
+	let consumer_count = blocks
+		.iter()
+		.filter(|consumer| consumer.block.r#type == BlockType::Consumer)
+		.count();
+	let (provider_value, provider_error) = match provider {
+		Some(provider) => {
+			let (value, error) =
+				build_provider_detail(&ctx, block_name, provider, consumer_count, root);
+			(value, error)
+		}
+		None => (Value::Null, None),
+	};
 
-	let infos: Vec<_> = consumers.iter().map(|consumer| &consumer.info).collect();
-	let provider_error = provider
-		.as_ref()
-		.and_then(|provider| provider.render_error.as_deref());
-	let (ok, summary) = block_summary(block_name, provider.is_some(), provider_error, &infos);
+	let mut evaluator = ConsumerEvaluator::new(&ctx);
+	let mut sources: HashMap<&Path, String> = HashMap::new();
+	let mut statuses = Vec::with_capacity(blocks.len());
+	let mut consumers = Vec::with_capacity(blocks.len());
 
-	Ok(json_result(json!({
-		"ok": ok,
-		"action": "get_block",
-		"summary": summary,
-		"block_name": block_name,
-		"provider": provider,
-		"consumers": consumers,
-	})))
+	for consumer in blocks {
+		let (status, render_error, _) =
+			evaluate_consumer(&ctx, &mut evaluator, &mut sources, consumer, root)?;
+		statuses.push(status);
+		consumers.push(
+			consumer_info_obj(consumer, root, status, render_error.as_deref())
+				.str("current_content", &consumer.content)
+				.build(),
+		);
+	}
+
+	let (ok, summary) = block_summary(
+		block_name,
+		provider.is_some(),
+		provider_error.as_deref(),
+		&statuses,
+	);
+
+	Ok(json_result(
+		JsonObj::with_capacity(6)
+			.bool("ok", ok)
+			.str("action", "get_block")
+			.string("summary", summary)
+			.str("block_name", block_name)
+			.set("provider", provider_value)
+			.values("consumers", consumers)
+			.build(),
+	))
 }
 
+#[inline(never)]
 pub(crate) fn preview(root: &Path, block_name: &str) -> Result<CallToolResult, ToolError> {
 	let ctx = scan_project_with_config(root)?;
 	let Some(provider) = ctx.project.providers.get(block_name) else {
@@ -654,11 +845,10 @@ pub(crate) fn preview(root: &Path, block_name: &str) -> Result<CallToolResult, T
 			PROVIDER_NOT_FOUND,
 			format!("No provider named `{block_name}` found."),
 		)
-		.with_detail("block_name", block_name));
+		.with_detail("block_name", Value::String(block_name.to_string())));
 	};
 
-	let statuses = ConsumerStatuses::new(&check_project(&ctx)?);
-	let mut consumers: Vec<_> = ctx
+	let consumers: Vec<_> = ctx
 		.project
 		.consumers
 		.iter()
@@ -666,41 +856,39 @@ pub(crate) fn preview(root: &Path, block_name: &str) -> Result<CallToolResult, T
 			consumer.block.r#type == BlockType::Consumer && consumer.block.name == block_name
 		})
 		.collect();
-	sort_by_location(&mut consumers);
+	let consumers = sort_by_location(&consumers);
 
+	let mut evaluator = ConsumerEvaluator::new(&ctx);
 	let mut sources: HashMap<&Path, String> = HashMap::new();
+	let mut statuses = Vec::with_capacity(consumers.len());
 	let mut previews = Vec::with_capacity(consumers.len());
 
 	for consumer in consumers {
-		let source = match sources.entry(consumer.file.as_path()) {
-			Entry::Occupied(entry) => entry.into_mut(),
-			Entry::Vacant(entry) => entry.insert(read_source(&consumer.file, root)?),
-		};
-
-		let rendered_content = match expected_consumer_content(&ctx, consumer, source) {
-			ExpectedContent::Rendered(content) => Some(content),
-			_ => None,
-		};
-
-		previews.push(ConsumerPreview {
-			info: ConsumerInfo::new(consumer, root, &statuses),
-			current_content: consumer.content.clone(),
-			rendered_content,
-		});
+		let (status, render_error, rendered_content) =
+			evaluate_consumer(&ctx, &mut evaluator, &mut sources, consumer, root)?;
+		statuses.push(status);
+		previews.push(
+			consumer_info_obj(consumer, root, status, render_error.as_deref())
+				.str("current_content", &consumer.content)
+				.null_or_string("rendered_content", rendered_content)
+				.build(),
+		);
 	}
 
-	let provider = ProviderDetail::new(&ctx, block_name, provider, root);
-	let infos: Vec<_> = previews.iter().map(|preview| &preview.info).collect();
-	let (ok, summary) = block_summary(block_name, true, provider.render_error.as_deref(), &infos);
+	let (provider_value, provider_error) =
+		build_provider_detail(&ctx, block_name, provider, previews.len(), root);
+	let (ok, summary) = block_summary(block_name, true, provider_error.as_deref(), &statuses);
 
-	Ok(json_result(json!({
-		"ok": ok,
-		"action": "preview",
-		"summary": summary,
-		"block_name": block_name,
-		"provider": provider,
-		"consumers": previews,
-	})))
+	Ok(json_result(
+		JsonObj::with_capacity(6)
+			.bool("ok", ok)
+			.str("action", "preview")
+			.string("summary", summary)
+			.str("block_name", block_name)
+			.set("provider", provider_value)
+			.values("consumers", previews)
+			.build(),
+	))
 }
 
 /// Whether a block renders cleanly for every consumer, and a summary
@@ -709,12 +897,12 @@ fn block_summary(
 	block_name: &str,
 	has_provider: bool,
 	provider_error: Option<&str>,
-	consumers: &[&ConsumerInfo],
+	statuses: &[ConsumerStatus],
 ) -> (bool, String) {
-	let count = |status: ConsumerStatus| {
-		consumers
+	let count = |target: ConsumerStatus| {
+		statuses
 			.iter()
-			.filter(|consumer| consumer.status == status)
+			.filter(|status| **status == target)
 			.count()
 	};
 	let render_errors = count(ConsumerStatus::RenderError);
@@ -723,7 +911,7 @@ fn block_summary(
 	let mut sentences = vec![if has_provider {
 		format!(
 			"Provider `{block_name}` has {} consumer(s), {} stale.",
-			consumers.len(),
+			statuses.len(),
 			count(ConsumerStatus::Stale)
 		)
 	} else {
@@ -761,51 +949,85 @@ fn read_source(file: &Path, root: &Path) -> Result<String, ToolError> {
 /// Initialize `root` with [`init_project`], the implementation behind
 /// `mdt init`. Paths in the payload are relative to `root`; `root` itself is
 /// shown relative to the server root `base`.
+#[inline(never)]
 pub(crate) fn init(base: &Path, root: &Path) -> Result<CallToolResult, ToolError> {
 	let report = init_project(root)?;
 	let rel = |path: &Path| relative_display_path(path, root);
 
 	let config = match &report.config {
-		ConfigOutcome::Created(file) => json!({ "status": "created", "file": rel(file) }),
-		ConfigOutcome::Exists(file) => json!({ "status": "exists", "file": rel(file) }),
+		ConfigOutcome::Created(file) => {
+			JsonObj::with_capacity(2)
+				.str("status", "created")
+				.string("file", rel(file))
+				.build()
+		}
+		ConfigOutcome::Exists(file) => {
+			JsonObj::with_capacity(2)
+				.str("status", "exists")
+				.string("file", rel(file))
+				.build()
+		}
 		// `ConfigOutcome` is non-exhaustive.
-		_ => json!({ "status": "unknown" }),
+		_ => JsonObj::with_capacity(1).str("status", "unknown").build(),
 	};
 
 	let sample = match &report.sample {
 		SampleOutcome::CreatedWithReadme { template, readme } => {
-			json!({
-				"status": "created_with_readme",
-				"template": rel(template),
-				"readme": rel(readme),
-			})
+			JsonObj::with_capacity(3)
+				.str("status", "created_with_readme")
+				.string("template", rel(template))
+				.string("readme", rel(readme))
+				.build()
 		}
 		SampleOutcome::CreatedWithoutConsumer { template, readme } => {
-			json!({
-				"status": "created_without_consumer",
-				"template": rel(template),
-				"readme": rel(readme),
-			})
+			JsonObj::with_capacity(3)
+				.str("status", "created_without_consumer")
+				.string("template", rel(template))
+				.string("readme", rel(readme))
+				.build()
 		}
 		SampleOutcome::TemplateExists { template } => {
-			json!({ "status": "template_exists", "template": rel(template) })
+			JsonObj::with_capacity(2)
+				.str("status", "template_exists")
+				.string("template", rel(template))
+				.build()
 		}
 		SampleOutcome::ProvidersExist { count } => {
-			json!({ "status": "providers_exist", "provider_count": count })
+			JsonObj::with_capacity(2)
+				.str("status", "providers_exist")
+				.usize("provider_count", *count)
+				.build()
 		}
 		// `SampleOutcome` is non-exhaustive.
-		_ => json!({ "status": "unknown" }),
+		_ => JsonObj::with_capacity(1).str("status", "unknown").build(),
 	};
 
 	let gitignore = match &report.gitignore {
-		GitignoreOutcome::Updated(file) => json!({ "status": "updated", "file": rel(file) }),
-		GitignoreOutcome::Created(file) => json!({ "status": "created", "file": rel(file) }),
-		GitignoreOutcome::AlreadyIgnored(file) => {
-			json!({ "status": "already_ignored", "file": rel(file) })
+		GitignoreOutcome::Updated(file) => {
+			JsonObj::with_capacity(2)
+				.str("status", "updated")
+				.string("file", rel(file))
+				.build()
 		}
-		GitignoreOutcome::NotApplicable => json!({ "status": "not_applicable" }),
+		GitignoreOutcome::Created(file) => {
+			JsonObj::with_capacity(2)
+				.str("status", "created")
+				.string("file", rel(file))
+				.build()
+		}
+		GitignoreOutcome::AlreadyIgnored(file) => {
+			JsonObj::with_capacity(2)
+				.str("status", "already_ignored")
+				.string("file", rel(file))
+				.build()
+		}
+		GitignoreOutcome::NotApplicable => {
+			JsonObj::with_capacity(1)
+				.str("status", "not_applicable")
+				.build()
+		}
 		// `GitignoreOutcome` is non-exhaustive.
-		_ => json!({ "status": "unknown" }),
+		_ => JsonObj::with_capacity(1).str("status", "unknown").build(),
 	};
 
 	let written_files: Vec<_> = report.written_files().into_iter().map(rel).collect();
@@ -823,18 +1045,20 @@ pub(crate) fn init(base: &Path, root: &Path) -> Result<CallToolResult, ToolError
 		)
 	};
 
-	Ok(json_result(json!({
-		"ok": true,
-		"action": "init",
-		"summary": summary,
-		"root": root_display,
-		"created_root": report.created_root,
-		"config": config,
-		"sample": sample,
-		"gitignore": gitignore,
-		"written_files": written_files,
-		"next_steps": init_next_steps(&report, root),
-	})))
+	Ok(json_result(
+		JsonObj::with_capacity(10)
+			.bool("ok", true)
+			.str("action", "init")
+			.string("summary", summary)
+			.string("root", root_display)
+			.bool("created_root", report.created_root)
+			.set("config", config)
+			.set("sample", sample)
+			.set("gitignore", gitignore)
+			.strings("written_files", written_files)
+			.strings("next_steps", init_next_steps(&report, root))
+			.build(),
+	))
 }
 
 fn init_next_steps(report: &InitReport, root: &Path) -> Vec<String> {
@@ -880,6 +1104,16 @@ fn init_next_steps(report: &InitReport, root: &Path) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
+fn template_origin_label(origin: TemplateOrigin) -> Option<&'static str> {
+	match origin {
+		TemplateOrigin::Local => None,
+		TemplateOrigin::External => Some("external"),
+		TemplateOrigin::Remote => Some("remote"),
+		// `TemplateOrigin` is non-exhaustive.
+		_ => Some("unknown"),
+	}
+}
+
 /// Consumer blocks (not inline blocks) grouped by the provider name they
 /// reference.
 fn consumers_by_provider_name(ctx: &ProjectContext) -> HashMap<&str, Vec<&ConsumerEntry>> {

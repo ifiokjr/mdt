@@ -456,7 +456,6 @@ dependencies = [
  "insta",
  "mdt_core",
  "rstest",
- "serde",
  "serde_json",
  "similar-asserts",
  "tempfile",
@@ -469,7 +468,6 @@ version = "0.9.10"
 dependencies = [
  "mdt_core",
  "miette",
- "serde",
  "serde_json",
  "tempfile",
  "tracing",

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import { Marked, type Tokens } from "marked";
 import { createHighlighter, type Highlighter } from "shiki";
+import { Rolldown } from "tsdown";
 
 const root = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -27,6 +28,8 @@ const outDir = path.resolve(root, process.argv[2] ?? "site");
 
 const repoUrl = "https://github.com/ifiokjr/mdt";
 const siteUrl = "https://ifiokjr.github.io/mdt";
+const fontsUrl =
+	"https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap";
 const languages = [
 	"markdown",
 	"rust",
@@ -40,6 +43,7 @@ const languages = [
 	"dart",
 	"html",
 ];
+const knownLanguages = new Set(languages);
 const languageAliases: Record<string, string> = {
 	sh: "shellscript",
 	bash: "shellscript",
@@ -99,6 +103,19 @@ function parseSummary(summary: string): DocPage[] {
 	return pages;
 }
 
+function groupSections(pages: DocPage[]): Array<[string, DocPage[]]> {
+	const sections = new Map<string, DocPage[]>();
+	for (const entry of pages) {
+		const list = sections.get(entry.section);
+		if (list) {
+			list.push(entry);
+		} else {
+			sections.set(entry.section, [entry]);
+		}
+	}
+	return [...sections];
+}
+
 function slugify(text: string): string {
 	return text
 		.toLowerCase()
@@ -115,6 +132,10 @@ function escapeHtml(text: string): string {
 		.replace(/"/g, "&quot;");
 }
 
+function escapeRegex(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** Strips markdown and HTML so a page can be indexed for search. */
 function plainText(markdown: string): string {
 	return markdown
@@ -125,6 +146,95 @@ function plainText(markdown: string): string {
 		.replace(/[#>*_`|-]+/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
+}
+
+/** Lightweight, string- and calc()-safe CSS minifier. */
+function minifyCss(css: string): string {
+	let out = "";
+	let i = 0;
+	let pendingSpace = false;
+
+	while (i < css.length) {
+		const ch = css[i];
+
+		// Strip /* ... */ comments.
+		if (ch === "/" && css[i + 1] === "*") {
+			const end = css.indexOf("*/", i + 2);
+			i = end < 0 ? css.length : end + 2;
+			continue;
+		}
+
+		// Preserve quoted strings verbatim (including data: URIs).
+		if (ch === '"' || ch === "'") {
+			if (
+				pendingSpace &&
+				out.length > 0 &&
+				!/[\s{}:;,>(]/.test(out[out.length - 1])
+			) {
+				out += " ";
+			}
+			pendingSpace = false;
+			let j = i + 1;
+			while (j < css.length) {
+				if (css[j] === "\\") {
+					j += 2;
+				} else if (css[j] === ch) {
+					j++;
+					break;
+				} else {
+					j++;
+				}
+			}
+			out += css.slice(i, j);
+			i = j;
+			continue;
+		}
+
+		if (/\s/.test(ch)) {
+			pendingSpace = true;
+			i++;
+			continue;
+		}
+
+		// Strip whitespace around punctuation where safe. Keep spaces before ':'
+		// (descendant combinator in `.prose :not(...)`) and around '+'/'-' (`calc()`).
+		if (ch === "{" || ch === "}" || ch === ";" || ch === "," || ch === ">") {
+			if (ch === "}" && out.endsWith(";")) {
+				out = out.slice(0, -1);
+			}
+			pendingSpace = false;
+			out += ch;
+			i++;
+			continue;
+		}
+
+		if (
+			pendingSpace &&
+			out.length > 0 &&
+			!/[\s{}:;,>(]/.test(out[out.length - 1])
+		) {
+			out += " ";
+		}
+		pendingSpace = false;
+		out += ch;
+		i++;
+	}
+
+	return out;
+}
+
+async function minifyJs(entryPath: string): Promise<string> {
+	const bundle = await Rolldown.rolldown({ input: entryPath });
+	try {
+		const { output } = await bundle.generate({ format: "iife", minify: true });
+		const chunk = output[0];
+		if (!chunk || !("code" in chunk)) {
+			throw new Error(`failed to minify ${entryPath}`);
+		}
+		return chunk.code;
+	} finally {
+		await bundle.close();
+	}
 }
 
 /** Resolves a relative markdown link from `fromSource` into a site-relative href. */
@@ -149,25 +259,22 @@ function rewriteHref(
 	return hash ? `${relative}#${hash}` : relative;
 }
 
-function renderMarkdown(
-	markdown: string,
-	page: DocPage,
-	highlighter: Highlighter,
-): { html: string; headings: Heading[] } {
-	const headings: Heading[] = [];
-	const seen = new Map<string, number>();
-	const marked = new Marked({ gfm: true });
+function createMarkdownRenderer(highlighter: Highlighter) {
+	let currentPage: DocPage;
+	let currentHeadings: Heading[] = [];
+	let currentSeen = new Map<string, number>();
 
+	const marked = new Marked({ gfm: true });
 	marked.use({
 		renderer: {
 			heading(token: Tokens.Heading) {
 				const inner = this.parser.parseInline(token.tokens);
 				const base = slugify(token.text) || "section";
-				const count = seen.get(base) ?? 0;
-				seen.set(base, count + 1);
+				const count = currentSeen.get(base) ?? 0;
+				currentSeen.set(base, count + 1);
 				const id = count === 0 ? base : `${base}-${count}`;
 				if (token.depth === 2 || token.depth === 3) {
-					headings.push({
+					currentHeadings.push({
 						depth: token.depth,
 						text: inner.replace(/<[^>]+>/g, ""),
 						id,
@@ -179,9 +286,8 @@ function renderMarkdown(
 			code(token: Tokens.Code) {
 				const requested = (token.lang ?? "").trim().split(/\s+/)[0];
 				const lang = languageAliases[requested] ?? requested;
-				const known = languages.includes(lang);
 				const highlighted = highlighter.codeToHtml(token.text, {
-					lang: known ? lang : "text",
+					lang: knownLanguages.has(lang) ? lang : "text",
 					themes: { light: "github-light", dark: "vitesse-dark" },
 					defaultColor: false,
 				});
@@ -191,7 +297,11 @@ function renderMarkdown(
 				return `<div class="code">${label}<button class="copy" type="button" aria-label="Copy code">Copy</button>${highlighted}</div>\n`;
 			},
 			link(token: Tokens.Link) {
-				const href = rewriteHref(token.href, page.source, page.output);
+				const href = rewriteHref(
+					token.href,
+					currentPage.source,
+					currentPage.output,
+				);
 				const inner = this.parser.parseInline(token.tokens);
 				const external = /^https?:/.test(href) ? ' rel="noopener"' : "";
 				const title = token.title ? ` title="${escapeHtml(token.title)}"` : "";
@@ -215,8 +325,16 @@ function renderMarkdown(
 		},
 	});
 
-	const html = marked.parse(markdown, { async: false });
-	return { html, headings };
+	return function renderMarkdown(
+		markdown: string,
+		page: DocPage,
+	): { html: string; headings: Heading[] } {
+		currentPage = page;
+		currentHeadings = [];
+		currentSeen = new Map<string, number>();
+		const html = marked.parse(markdown, { async: false });
+		return { html, headings: currentHeadings };
+	};
 }
 
 /** The shared top bar. `base` is the relative path back to the site root. */
@@ -275,36 +393,30 @@ function head(
 <link rel="icon" href="${base}assets/mdt-icon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="${base}assets/style.css">
+<link rel="stylesheet" href="${fontsUrl}" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="${fontsUrl}"></noscript>
 <script>try{const t=localStorage.getItem("mdt-theme");if(t)document.documentElement.dataset.theme=t}catch{}</script>
+<link rel="stylesheet" href="${base}assets/style.css">
 <script src="${base}assets/app.js" defer></script>`;
 }
 
 function renderDocPage(
 	page: DocPage,
+	index: number,
 	pages: DocPage[],
+	sections: Array<[string, DocPage[]]>,
 	body: string,
 	headings: Heading[],
 	description: string,
 ): string {
 	const depth = page.output.split("/").length - 1;
 	const base = "../".repeat(depth);
-	const index = pages.indexOf(page);
 	const previous = pages[index - 1];
 	const next = pages[index + 1];
-	const href = (target: DocPage) =>
-		path.posix.relative(path.posix.dirname(page.output), target.output);
+	const pageDir = path.posix.dirname(page.output);
+	const href = (target: DocPage) => path.posix.relative(pageDir, target.output);
 
-	const sections = new Map<string, DocPage[]>();
-	for (const entry of pages) {
-		sections.set(entry.section, [
-			...(sections.get(entry.section) ?? []),
-			entry,
-		]);
-	}
-
-	const sidebar = [...sections]
+	const sidebar = sections
 		.map(([section, entries]) => {
 			const links = entries
 				.map((entry) =>
@@ -348,7 +460,7 @@ function renderDocPage(
 <head>
 ${head(`${page.title} · mdt`, description, base, page.output)}
 </head>
-<body class="docs-body">
+<body>
 <a class="skip" href="#content">Skip to content</a>
 ${topBar(base, "docs")}
 <div class="docs">
@@ -387,35 +499,66 @@ async function write(file: string, contents: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
-	const highlighter = await createHighlighter({
-		themes: ["github-light", "vitesse-dark"],
-		langs: languages,
-	});
-	const pages = parseSummary(
-		await readFile(path.join(docsSource, "SUMMARY.md"), "utf8"),
-	);
-	const version = await readVersion();
+	const [
+		highlighter,
+		summary,
+		version,
+		landing,
+		notFound,
+		rawCss,
+		minifiedJs,
+	] = await Promise.all([
+		createHighlighter({
+			themes: ["github-light", "vitesse-dark"],
+			langs: languages,
+		}),
+		readFile(path.join(docsSource, "SUMMARY.md"), "utf8"),
+		readVersion(),
+		readFile(path.join(staticDir, "index.html"), "utf8"),
+		readFile(path.join(staticDir, "404.html"), "utf8"),
+		readFile(path.join(staticDir, "style.css"), "utf8"),
+		minifyJs(path.join(staticDir, "app.js")),
+		rm(outDir, { recursive: true, force: true }),
+	]);
+
+	const pages = parseSummary(summary);
+	const sections = groupSections(pages);
+	const renderMarkdown = createMarkdownRenderer(highlighter);
+
+	const [rawPages] = await Promise.all([
+		Promise.all(
+			pages.map((page) => readFile(path.join(docsSource, page.source), "utf8")),
+		),
+		mkdir(path.join(outDir, "assets"), { recursive: true }),
+	]);
+
 	const search: SearchEntry[] = [];
+	const writes: Array<Promise<void>> = [];
 
-	await rm(outDir, { recursive: true, force: true });
-	await mkdir(path.join(outDir, "assets"), { recursive: true });
-
-	for (const page of pages) {
-		const raw = await readFile(path.join(docsSource, page.source), "utf8");
+	for (let i = 0; i < pages.length; i++) {
+		const page = pages[i];
+		const raw = rawPages[i];
 		// The introduction opens with a centred logo for GitHub; the site has its own.
 		const markdown = raw.replace(/^<p align="center">.*<\/p>\s*/, "");
-		const { html, headings } = renderMarkdown(markdown, page, highlighter);
+		const { html, headings } = renderMarkdown(markdown, page);
 		const text = plainText(markdown);
-		const description = text.replace(new RegExp(`^${page.title}\\s*`), "")
-			.slice(0, 155).replace(/\s\S*$/, "…");
-
-		await write(
-			path.join(outDir, page.output),
-			renderDocPage(page, pages, html, headings, description),
+		const stripped = text.replace(
+			new RegExp(`^${escapeRegex(page.title)}\\s*`),
+			"",
 		);
-		await write(
-			path.join(outDir, page.output.replace(/^docs\//, "book/")),
-			redirectStub(`${siteUrl}/${page.output}`),
+		const description = stripped.length > 155
+			? stripped.slice(0, 155).replace(/\s\S*$/, "…")
+			: stripped;
+
+		writes.push(
+			write(
+				path.join(outDir, page.output),
+				renderDocPage(page, i, pages, sections, html, headings, description),
+			),
+			write(
+				path.join(outDir, page.output.replace(/^docs\//, "book/")),
+				redirectStub(`${siteUrl}/${page.output}`),
+			),
 		);
 		search.push({
 			title: page.title,
@@ -426,36 +569,31 @@ async function main(): Promise<void> {
 		});
 	}
 
-	const landing = await readFile(path.join(staticDir, "index.html"), "utf8");
-	await write(
-		path.join(outDir, "index.html"),
-		landing.replaceAll("{{version}}", version).replace(
-			"{{search}}",
-			searchDialog(""),
+	writes.push(
+		write(
+			path.join(outDir, "index.html"),
+			landing.replaceAll("{{version}}", version).replace(
+				"{{search}}",
+				searchDialog(""),
+			),
+		),
+		write(path.join(outDir, "404.html"), notFound),
+		write(path.join(outDir, "assets/search.json"), JSON.stringify(search)),
+		write(path.join(outDir, "assets/style.css"), minifyCss(rawCss)),
+		write(path.join(outDir, "assets/app.js"), minifiedJs),
+		cp(path.join(staticDir, "og.png"), path.join(outDir, "assets/og.png")),
+		cp(
+			path.join(root, "assets/mdt-mark.svg"),
+			path.join(outDir, "assets/mdt-mark.svg"),
+		),
+		cp(
+			path.join(root, "assets/mdt-icon.svg"),
+			path.join(outDir, "assets/mdt-icon.svg"),
 		),
 	);
-	await write(
-		path.join(outDir, "404.html"),
-		await readFile(path.join(staticDir, "404.html"), "utf8"),
-	);
-	await write(path.join(outDir, "assets/search.json"), JSON.stringify(search));
 
-	for (const asset of ["style.css", "app.js", "og.png"]) {
-		await cp(path.join(staticDir, asset), path.join(outDir, "assets", asset));
-	}
-	for (
-		const asset of [
-			"mdt-mark.svg",
-			"mdt-mark-reversed.svg",
-			"mdt-icon.svg",
-			"mdt-demo.gif",
-		]
-	) {
-		await cp(
-			path.join(root, "assets", asset),
-			path.join(outDir, "assets", asset),
-		);
-	}
+	await Promise.all(writes);
+	highlighter.dispose();
 
 	console.log(
 		`built ${pages.length} docs pages (mdt ${version}) into ${

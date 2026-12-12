@@ -25,8 +25,11 @@
 //! It communicates over stdin/stdout and uses the editor's workspace folder as the project root.
 //! <!-- {/mdtLspOverview} -->
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -38,9 +41,10 @@ use mdt_core::ComparisonMode;
 use mdt_core::ConsumerEvaluator;
 use mdt_core::ExpectedContent;
 use mdt_core::ParseDiagnostic;
+use mdt_core::config::FormatterConfig;
+use mdt_core::config::FormatterRuleSet;
 use mdt_core::config::ResolvedFormatRules;
 use mdt_core::content_matches;
-use mdt_core::formatter_applies;
 use mdt_core::parse_source_with_diagnostics;
 use mdt_core::parse_with_diagnostics;
 use mdt_core::project::ConsumerEntry;
@@ -50,14 +54,56 @@ use mdt_core::project::ProviderEntry;
 use mdt_core::project::TemplateOrigin;
 use mdt_core::project::extract_content_between_tags;
 use mdt_core::project::is_markdown_path;
+use mdt_core::project::is_template_file;
 use mdt_core::project::normalize_lexically;
 use mdt_core::project::normalize_line_endings;
 use mdt_core::project::resolve_namespace_for_file;
 use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
+use serde_json::Value;
 
 pub mod protocol;
 pub use protocol::*;
+
+/// Precompiled formatter glob matchers cached in [`WorkspaceState`] whenever a
+/// project scan completes, avoiding recompiling every formatter glob on each
+/// keystroke or code-action request.
+#[derive(Debug, Default)]
+struct FormatterPipeline {
+	entries: Vec<(FormatterRuleSet, FormatterRuleSet)>,
+}
+
+impl FormatterPipeline {
+	fn compile(formatters: &[FormatterConfig]) -> Self {
+		Self {
+			entries: formatters
+				.iter()
+				.map(|formatter| {
+					(
+						FormatterRuleSet::compile(&formatter.patterns),
+						FormatterRuleSet::compile(&formatter.ignore),
+					)
+				})
+				.collect(),
+		}
+	}
+
+	fn applies(&self, root: &Path, file: &Path) -> bool {
+		if self.entries.is_empty() {
+			return false;
+		}
+		let relative = file.strip_prefix(root).unwrap_or(file);
+		let raw = relative.to_string_lossy();
+		let key: Cow<'_, str> = if raw.contains('\\') {
+			Cow::Owned(raw.replace('\\', "/"))
+		} else {
+			raw
+		};
+		self.entries
+			.iter()
+			.any(|(patterns, ignore)| patterns.is_match(&key) && !ignore.is_match(&key))
+	}
+}
 
 /// State for a single open document.
 #[derive(Debug, Clone)]
@@ -82,6 +128,8 @@ struct WorkspaceState {
 	/// writes and what `mdt check` accepts. Saved documents update the
 	/// providers and consumers incrementally.
 	ctx: ProjectContext,
+	/// Precompiled formatter matchers built from `ctx.formatters` on each scan.
+	formatter_pipeline: FormatterPipeline,
 }
 
 impl Default for WorkspaceState {
@@ -90,6 +138,7 @@ impl Default for WorkspaceState {
 			root: None,
 			documents: HashMap::new(),
 			ctx: empty_project_context(),
+			formatter_pipeline: FormatterPipeline::default(),
 		}
 	}
 }
@@ -116,9 +165,16 @@ fn empty_project_context() -> ProjectContext {
 }
 
 impl WorkspaceState {
-	/// Store the result of a successful project scan.
+	/// Store the result of a successful project scan and compile its formatter
+	/// glob rules once.
 	fn apply_scan(&mut self, ctx: ProjectContext) {
+		self.formatter_pipeline = FormatterPipeline::compile(&ctx.formatters);
 		self.ctx = ctx;
+	}
+
+	/// Whether any configured `[[formatters]]` rule applies to `file`.
+	fn formatter_applies(&self, file: &Path) -> bool {
+		self.formatter_pipeline.applies(&self.ctx.root, file)
 	}
 
 	/// Resolve the configured template namespace and origin for `file_path`.
@@ -161,9 +217,7 @@ impl WorkspaceState {
 		}
 	}
 
-	/// Synchronous project scan used by tests. The server itself scans on
-	/// the blocking thread pool via
-	/// [`MdtLanguageServer::scan_project_offload`].
+	/// Synchronous project scan used by tests.
 	#[cfg(test)]
 	fn rescan_project(&mut self) {
 		let Some(root) = &self.root else {
@@ -184,14 +238,11 @@ impl WorkspaceState {
 			return;
 		};
 
-		let Some(file_path) = uri.to_file_path().map(std::borrow::Cow::into_owned) else {
+		let Some(file_path) = uri.to_file_path().map(Cow::into_owned) else {
 			return;
 		};
 
-		let is_template = file_path
-			.file_name()
-			.and_then(|name| name.to_str())
-			.is_some_and(|name| name.ends_with(".t.md"));
+		let is_template = is_template_file(&file_path);
 
 		let (namespace, origin) = self.resolve_provider_mount(&file_path);
 
@@ -241,20 +292,24 @@ impl WorkspaceState {
 		}
 	}
 
-	/// Parse a single document and update its cached state. Returns the
-	/// parsed blocks.
-	fn parse_document(&mut self, uri: &Uri, content: String) -> Vec<Block> {
+	/// Parse a single document and update its cached state.
+	fn parse_document(&mut self, uri: &Uri, content: String) {
 		let (blocks, parse_diagnostics) =
 			parse_document_content(uri, &content, &self.ctx.markdown_codeblocks);
-		self.documents.insert(
-			uri.clone(),
-			DocumentState {
-				content,
-				blocks: blocks.clone(),
-				parse_diagnostics,
-			},
-		);
-		blocks
+		if let Some(doc) = self.documents.get_mut(uri) {
+			doc.content = content;
+			doc.blocks = blocks;
+			doc.parse_diagnostics = parse_diagnostics;
+		} else {
+			self.documents.insert(
+				uri.clone(),
+				DocumentState {
+					content,
+					blocks,
+					parse_diagnostics,
+				},
+			);
+		}
 	}
 }
 
@@ -279,86 +334,145 @@ fn parse_document_content(
 	result.unwrap_or_default()
 }
 
-/// Count provider definitions for `qualified_name` in the current document and
-/// collect conflicting provider files from other documents and cached project
-/// state.
-fn provider_conflicts_for(
-	state: &WorkspaceState,
-	uri: &Uri,
-	qualified_name: &str,
-) -> (usize, Vec<PathBuf>) {
-	let mut current_count = 0;
-	let mut other_files: Vec<PathBuf> = Vec::new();
+/// Qualify `raw` with `namespace` if present, borrowing without allocation when
+/// unmounted.
+fn qualify_name<'a>(namespace: Option<&str>, raw: &'a str) -> Cow<'a, str> {
+	match namespace {
+		Some(ns) => Cow::Owned(format!("{ns}.{raw}")),
+		None => Cow::Borrowed(raw),
+	}
+}
 
-	// Track conflicts by URI as well as path: `Uri::to_file_path` strips the
-	// leading slash of host-less file URIs on Windows, so document-derived
-	// paths would never equal stored project paths there. URI comparison is
-	// stable across platforms.
-	let mut other_uris: Vec<Uri> = Vec::new();
+/// Precomputed provider conflict and usage index for a single template
+/// document, built once per [`compute_diagnostics`] call so diagnostics scale
+/// linearly (`O(P + D * B + C)`) instead of quadratically (`O(P * (D * B + C))`).
+#[derive(Default)]
+struct ProviderConflictEntry<'a> {
+	current_count: usize,
+	other_open: Vec<(&'a Uri, PathBuf)>,
+}
 
-	for (doc_uri, doc) in &state.documents {
-		if !doc_uri.path().as_str().ends_with(".t.md") {
-			continue;
+struct ProviderConflictIndex<'a> {
+	namespace: Option<String>,
+	origin: TemplateOrigin,
+	entries: HashMap<Cow<'a, str>, ProviderConflictEntry<'a>>,
+	consumed_names: HashSet<&'a str>,
+}
+
+impl<'a> ProviderConflictIndex<'a> {
+	fn build(
+		state: &'a WorkspaceState,
+		uri: &Uri,
+		doc: &'a DocumentState,
+		doc_path: &Path,
+	) -> Self {
+		let (namespace, origin) = state.resolve_provider_mount(doc_path);
+
+		let mut entries: HashMap<Cow<'a, str>, ProviderConflictEntry<'a>> = HashMap::new();
+		for block in &doc.blocks {
+			if block.r#type == BlockType::Provider {
+				entries
+					.entry(qualify_name(namespace.as_deref(), &block.name))
+					.or_default()
+					.current_count += 1;
+			}
 		}
 
-		let doc_ns = state.resolve_provider_mount(&document_path(doc_uri)).0;
-		let count = doc
-			.blocks
-			.iter()
-			.filter(|block| {
+		// Scan other open template documents once instead of once per provider.
+		for (doc_uri, other_doc) in &state.documents {
+			if doc_uri == uri {
+				continue;
+			}
+			let other_path = document_path(doc_uri);
+			if !is_template_file(&other_path) {
+				continue;
+			}
+			let other_ns = state.resolve_provider_mount(&other_path).0;
+			for block in &other_doc.blocks {
 				if block.r#type != BlockType::Provider {
-					return false;
+					continue;
 				}
-				match &doc_ns {
-					Some(ns) => {
-						qualified_name
-							.strip_prefix(ns.as_str())
-							.and_then(|rest| rest.strip_prefix('.'))
-							== Some(block.name.as_str())
+				let qname = qualify_name(other_ns.as_deref(), &block.name);
+				if let Some(entry) = entries.get_mut(qname.as_ref()) {
+					if !entry
+						.other_open
+						.iter()
+						.any(|(existing, _)| *existing == doc_uri)
+					{
+						entry
+							.other_open
+							.push((doc_uri, other_path.as_ref().to_path_buf()));
 					}
-					None => block.name == qualified_name,
 				}
-			})
-			.count();
-
-		if count == 0 {
-			continue;
-		}
-
-		if doc_uri == uri {
-			current_count += count;
-			continue;
-		}
-
-		if !other_uris.contains(doc_uri) {
-			other_uris.push(doc_uri.clone());
-			other_files.push(doc_uri.to_file_path().map_or_else(
-				|| PathBuf::from(doc_uri.path().as_str()),
-				std::borrow::Cow::into_owned,
-			));
-		}
-	}
-
-	if let Some(provider) = state.ctx.project.providers.get(qualified_name) {
-		if let Some(provider_uri) = path_to_uri(&provider.file) {
-			if provider_uri != *uri && !other_uris.contains(&provider_uri) {
-				other_uris.push(provider_uri);
-				other_files.push(provider.file.clone());
 			}
+		}
+
+		let consumed_names: HashSet<&'a str> = if origin == TemplateOrigin::Local {
+			state
+				.ctx
+				.project
+				.consumers
+				.iter()
+				.filter(|consumer| consumer.block.r#type == BlockType::Consumer)
+				.map(|consumer| consumer.block.name.as_str())
+				.collect()
 		} else {
-			let current_file = uri.to_file_path().map(std::borrow::Cow::into_owned);
+			HashSet::new()
+		};
 
-			if current_file
-				.as_ref()
-				.is_none_or(|file| *file != provider.file)
-				&& !other_files.contains(&provider.file)
-			{
-				other_files.push(provider.file.clone());
-			}
+		Self {
+			namespace,
+			origin,
+			entries,
+			consumed_names,
 		}
 	}
 
-	(current_count, other_files)
+	/// Count provider definitions for `qualified_name` in the current document
+	/// and collect conflicting provider files from other open documents and
+	/// cached project state.
+	fn conflicts_for(
+		&self,
+		state: &WorkspaceState,
+		uri: &Uri,
+		qualified_name: &str,
+	) -> (usize, Vec<PathBuf>) {
+		let mut current_count = 0;
+		let mut other_files: Vec<PathBuf> = Vec::new();
+		// Track conflicts by URI as well as path: `Uri::to_file_path` strips the
+		// leading slash of host-less file URIs on Windows, so document-derived
+		// paths would never equal stored project paths there. URI comparison is
+		// stable across platforms.
+		let mut other_uris: Vec<&Uri> = Vec::new();
+
+		if let Some(entry) = self.entries.get(qualified_name) {
+			current_count = entry.current_count;
+			for (doc_uri, path) in &entry.other_open {
+				other_uris.push(*doc_uri);
+				other_files.push(path.clone());
+			}
+		}
+
+		if let Some(provider) = state.ctx.project.providers.get(qualified_name) {
+			if let Some(provider_uri) = path_to_uri(&provider.file) {
+				if provider_uri != *uri && !other_uris.iter().any(|u| **u == provider_uri) {
+					other_files.push(provider.file.clone());
+				}
+			} else {
+				let current_file = uri.to_file_path();
+
+				if current_file
+					.as_deref()
+					.is_none_or(|file| file != provider.file.as_path())
+					&& !other_files.contains(&provider.file)
+				{
+					other_files.push(provider.file.clone());
+				}
+			}
+		}
+
+		(current_count, other_files)
+	}
 }
 
 /// Convert an mdt `Point` (1-indexed line, 1-indexed column) to an LSP
@@ -428,7 +542,6 @@ pub struct MdtLanguageServer {
 	state: RwLock<WorkspaceState>,
 }
 
-#[allow(clippy::needless_pass_by_value)]
 impl MdtLanguageServer {
 	pub fn new(client: Client) -> Self {
 		Self {
@@ -460,8 +573,7 @@ impl MdtLanguageServer {
 			.publish_diagnostics(uri.clone(), diagnostics, None);
 	}
 
-	/// Handle a document being opened or changed — parse it and publish
-	/// diagnostics.
+	/// Handle a document being opened — parse it and publish diagnostics.
 	fn on_document_change(&self, uri: &Uri, content: String) {
 		{
 			let mut state = self.write_state();
@@ -470,15 +582,13 @@ impl MdtLanguageServer {
 		self.publish_diagnostics_for(uri);
 	}
 
-	pub fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
-		// Determine workspace root from `workspace_folders`; the deprecated
-		// `root_uri` fallback was removed in the 1.0 cleanup — clients that
-		// only send `root_uri` get cwd-based root discovery instead.
-		let root = params
-			.workspace_folders
-			.as_ref()
-			.and_then(|folders| folders.first())
-			.and_then(|folder| folder.uri.to_file_path().map(std::borrow::Cow::into_owned));
+	pub fn initialize(&self, workspace_folders: &[WorkspaceFolder]) -> LspResult<Value> {
+		// Determine workspace root from `workspaceFolders`; the deprecated
+		// `rootUri` fallback was removed in the 1.0 cleanup — clients that
+		// only send `rootUri` get cwd-based root discovery instead.
+		let root = workspace_folders
+			.first()
+			.and_then(|folder| folder.uri.to_file_path().map(Cow::into_owned));
 
 		let scan = root.as_deref().map(scan_project_with_config);
 
@@ -493,41 +603,10 @@ impl MdtLanguageServer {
 			}
 		}
 
-		Ok(InitializeResult {
-			capabilities: ServerCapabilities {
-				text_document_sync: Some(TextDocumentSyncCapability::Kind(
-					TextDocumentSyncKind::INCREMENTAL,
-				)),
-				hover_provider: Some(HoverProviderCapability::Simple(true)),
-				completion_provider: Some(CompletionOptions {
-					trigger_characters: Some(vec![
-						"=".to_string(),
-						"@".to_string(),
-						"|".to_string(),
-						".".to_string(),
-					]),
-					..Default::default()
-				}),
-				definition_provider: Some(OneOf::Left(true)),
-				references_provider: Some(OneOf::Left(true)),
-				rename_provider: Some(OneOf::Right(RenameOptions {
-					prepare_provider: Some(true),
-					work_done_progress_options: WorkDoneProgressOptions {
-						work_done_progress: None,
-					},
-				})),
-				document_symbol_provider: Some(OneOf::Left(true)),
-				code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
-			},
-			server_info: Some(ServerInfo {
-				name: "mdt-lsp".to_string(),
-				version: Some(env!("CARGO_PKG_VERSION").to_string()),
-			}),
-			offset_encoding: None,
-		})
+		Ok(initialize_result_json())
 	}
 
-	pub fn initialized(&self, _: InitializedParams) {
+	pub fn initialized(&self) {
 		self.client
 			.log_message(MessageType::INFO, "mdt language server initialized");
 	}
@@ -536,65 +615,68 @@ impl MdtLanguageServer {
 		Ok(())
 	}
 
-	pub fn did_open(&self, params: DidOpenTextDocumentParams) {
-		let uri = params.text_document.uri;
-		let content = params.text_document.text;
-		self.on_document_change(&uri, content);
+	pub fn did_open(&self, uri: &Uri, content: String) {
+		self.on_document_change(uri, content);
 	}
 
-	pub fn did_change(&self, params: DidChangeTextDocumentParams) {
-		let uri = params.text_document.uri;
+	pub fn did_change(&self, uri: &Uri, content_changes: Vec<TextDocumentContentChangeEvent>) {
+		let changed = {
+			let mut guard = self.write_state();
+			let state = &mut *guard;
 
-		// Get the current document content to apply incremental changes to.
-		let current_content = {
-			let state = self.read_state();
-			state.documents.get(&uri).map(|doc| doc.content.clone())
-		};
+			if let Some(doc) = state.documents.get_mut(uri) {
+				// Apply each content change in order directly to the tracked
+				// document buffer without cloning its content on every keystroke.
+				// With INCREMENTAL sync, each change has a `range` indicating
+				// the region to replace. If `range` is `None`, treat it as a
+				// full content replacement (backward compat).
+				for change in content_changes {
+					if let Some(range) = change.range {
+						let start = lsp_position_to_offset(&doc.content, range.start);
+						let end = lsp_position_to_offset(&doc.content, range.end);
 
-		let Some(mut content) = current_content else {
-			// Document not tracked yet — use the last change as full content.
-			if let Some(change) = params.content_changes.into_iter().next_back() {
-				self.on_document_change(&uri, change.text);
-			}
-
-			return;
-		};
-
-		// Apply each content change in order. With INCREMENTAL sync, each
-		// change has a `range` indicating the region to replace. If `range`
-		// is `None`, treat it as a full content replacement (backward compat).
-		for change in params.content_changes {
-			if let Some(range) = change.range {
-				let start = lsp_position_to_offset(&content, range.start);
-				let end = lsp_position_to_offset(&content, range.end);
-
-				if let (Some(start), Some(end)) = (start, end) {
-					if start <= end {
-						content.replace_range(start..end, &change.text);
+						if let (Some(start), Some(end)) = (start, end) {
+							if start <= end {
+								doc.content.replace_range(start..end, &change.text);
+							} else {
+								tracing::warn!(
+									"dropping incremental change with inverted range for {}",
+									uri.path().as_str()
+								);
+							}
+						} else {
+							// Silently dropping the change would desync the server's
+							// document from the editor's.
+							tracing::warn!(
+								"dropping incremental change with unmappable range for {}",
+								uri.path().as_str()
+							);
+						}
 					} else {
-						tracing::warn!(
-							"dropping incremental change with inverted range for {}",
-							uri.path().as_str()
-						);
+						doc.content = change.text;
 					}
-				} else {
-					// Silently dropping the change would desync the server's
-					// document from the editor's.
-					tracing::warn!(
-						"dropping incremental change with unmappable range for {}",
-						uri.path().as_str()
-					);
 				}
-			} else {
-				content = change.text;
-			}
-		}
 
-		self.on_document_change(&uri, content);
+				let (blocks, parse_diagnostics) =
+					parse_document_content(uri, &doc.content, &state.ctx.markdown_codeblocks);
+				doc.blocks = blocks;
+				doc.parse_diagnostics = parse_diagnostics;
+				true
+			} else if let Some(change) = content_changes.into_iter().next_back() {
+				// Document not tracked yet — use the last change as full content.
+				state.parse_document(uri, change.text);
+				true
+			} else {
+				false
+			}
+		};
+
+		if changed {
+			self.publish_diagnostics_for(uri);
+		}
 	}
 
-	pub fn did_save(&self, params: DidSaveTextDocumentParams) {
-		let uri = &params.text_document.uri;
+	pub fn did_save(&self, uri: &Uri) {
 		let is_config = uri.path().as_str().ends_with("mdt.toml");
 
 		if is_config {
@@ -622,8 +704,7 @@ impl MdtLanguageServer {
 		self.publish_diagnostics_for(uri);
 	}
 
-	pub fn did_close(&self, params: DidCloseTextDocumentParams) {
-		let uri = params.text_document.uri;
+	pub fn did_close(&self, uri: Uri) {
 		{
 			let mut state = self.write_state();
 			state.documents.remove(&uri);
@@ -632,59 +713,47 @@ impl MdtLanguageServer {
 		self.client.publish_diagnostics(uri, Vec::new(), None);
 	}
 
-	pub fn hover(&self, params: HoverParams) -> LspResult<Option<Hover>> {
-		let uri = &params.text_document_position_params.text_document.uri;
-		let position = params.text_document_position_params.position;
-
+	pub fn hover(&self, uri: &Uri, position: Position) -> LspResult<Option<Hover>> {
 		let state = self.read_state();
 		Ok(compute_hover(&state, uri, position))
 	}
 
-	pub fn completion(&self, params: CompletionParams) -> LspResult<Option<CompletionResponse>> {
-		let uri = &params.text_document_position.text_document.uri;
-		let position = params.text_document_position.position;
-
+	pub fn completion(
+		&self,
+		uri: &Uri,
+		position: Position,
+	) -> LspResult<Option<Vec<CompletionItem>>> {
 		let state = self.read_state();
 		let items = compute_completions(&state, uri, position);
 
 		if items.is_empty() {
 			Ok(None)
 		} else {
-			Ok(Some(CompletionResponse::Array(items)))
+			Ok(Some(items))
 		}
 	}
 
 	pub fn goto_definition(
 		&self,
-		params: GotoDefinitionParams,
+		uri: &Uri,
+		position: Position,
 	) -> LspResult<Option<GotoDefinitionResponse>> {
-		let uri = &params.text_document_position_params.text_document.uri;
-		let position = params.text_document_position_params.position;
-
 		let state = self.read_state();
 		Ok(compute_goto_definition(&state, uri, position))
 	}
 
-	pub fn document_symbol(
-		&self,
-		params: DocumentSymbolParams,
-	) -> LspResult<Option<DocumentSymbolResponse>> {
-		let uri = &params.text_document.uri;
-
+	pub fn document_symbol(&self, uri: &Uri) -> LspResult<Option<Vec<DocumentSymbol>>> {
 		let state = self.read_state();
 		let symbols = compute_document_symbols(&state, uri);
 
 		if symbols.is_empty() {
 			Ok(None)
 		} else {
-			Ok(Some(DocumentSymbolResponse::Nested(symbols)))
+			Ok(Some(symbols))
 		}
 	}
 
-	pub fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
-		let uri = &params.text_document.uri;
-		let range = params.range;
-
+	pub fn code_action(&self, uri: &Uri, range: Range) -> LspResult<Option<Vec<CodeAction>>> {
 		let state = self.read_state();
 		let actions = compute_code_actions(&state, uri, range);
 
@@ -695,30 +764,22 @@ impl MdtLanguageServer {
 		}
 	}
 
-	pub fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
-		let uri = &params.text_document_position.text_document.uri;
-		let position = params.text_document_position.position;
-
+	pub fn references(&self, uri: &Uri, position: Position) -> LspResult<Option<Vec<Location>>> {
 		let state = self.read_state();
 		Ok(compute_references(&state, uri, position))
 	}
 
-	pub fn prepare_rename(
-		&self,
-		params: TextDocumentPositionParams,
-	) -> LspResult<Option<PrepareRenameResponse>> {
-		let uri = &params.text_document.uri;
-		let position = params.position;
-
+	pub fn prepare_rename(&self, uri: &Uri, position: Position) -> LspResult<Option<Range>> {
 		let state = self.read_state();
 		Ok(compute_prepare_rename(&state, uri, position))
 	}
 
-	pub fn rename(&self, params: RenameParams) -> LspResult<Option<WorkspaceEdit>> {
-		let uri = &params.text_document_position.text_document.uri;
-		let position = params.text_document_position.position;
-		let new_name = &params.new_name;
-
+	pub fn rename(
+		&self,
+		uri: &Uri,
+		position: Position,
+		new_name: &str,
+	) -> LspResult<Option<WorkspaceEdit>> {
 		let state = self.read_state();
 		Ok(compute_rename(&state, uri, position, new_name))
 	}
@@ -730,8 +791,8 @@ impl MdtLanguageServer {
 /// The content currently between a consumer or inline block's tags in the
 /// open document `doc`, and what `mdt update` would write there.
 ///
-/// The expected content comes from [`expected_consumer_content`], the same
-/// computation `mdt check` and `mdt update` use (data, transformers,
+/// The expected content comes from `ConsumerEvaluator::expected_content`, the
+/// same computation `mdt check` and `mdt update` use (data, transformers,
 /// `[padding]`, and the closing tag's comment prefix). The document's
 /// in-memory text stands in for the file on disk, so unsaved edits are
 /// checked as they are typed.
@@ -764,11 +825,9 @@ fn expected_block_content_with_evaluator(
 }
 
 /// The file path of a document, for path-based decisions.
-fn document_path(uri: &Uri) -> PathBuf {
-	uri.to_file_path().map_or_else(
-		|| PathBuf::from(uri.path().as_str()),
-		std::borrow::Cow::into_owned,
-	)
+fn document_path(uri: &Uri) -> Cow<'_, Path> {
+	uri.to_file_path()
+		.unwrap_or_else(|| Cow::Borrowed(Path::new(uri.path().as_str())))
 }
 
 /// The LSP position of a byte offset in `content`. LSP counts characters in
@@ -777,7 +836,7 @@ fn offset_to_lsp_position(content: &str, offset: usize) -> Position {
 	let before = &content[..offset.min(content.len())];
 	let line_start = before.rfind('\n').map_or(0, |index| index + 1);
 	Position {
-		line: before.matches('\n').count() as u32,
+		line: before.bytes().filter(|&b| b == b'\n').count() as u32,
 		character: utf16_len(&before[line_start..]),
 	}
 }
@@ -805,11 +864,13 @@ fn stale_diagnostic(block: &Block, expected: &str) -> Diagnostic {
 			block_label(block.r#type),
 			block.name
 		),
-		data: Some(serde_json::json!({
-			"kind": "stale",
-			"block_name": block.name,
-			"expected_content": expected,
-		})),
+		data: Some(
+			JsonObj::new()
+				.field("kind", Value::String("stale".to_string()))
+				.field("block_name", Value::String(block.name.clone()))
+				.field("expected_content", Value::String(expected.to_string()))
+				.build(),
+		),
 	}
 }
 
@@ -915,6 +976,7 @@ fn parse_diagnostic_to_lsp(diagnostic: &ParseDiagnostic) -> Option<Diagnostic> {
 /// - Blocks whose template fails to render
 /// - Consumers without a provider, with did-you-mean suggestions
 /// - Duplicate and unused providers, and providers outside `*.t.md` files
+#[inline(never)]
 fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 	let Some(doc) = state.documents.get(uri) else {
 		return Vec::new();
@@ -925,16 +987,18 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 		.iter()
 		.filter_map(parse_diagnostic_to_lsp)
 		.collect();
-	let is_template = uri.path().as_str().ends_with(".t.md");
 	let doc_path = document_path(uri);
-	let check_staleness = !formatter_applies(&state.ctx, &doc_path);
-	let mut evaluator = ConsumerEvaluator::new(&state.ctx);
+	let is_template = is_template_file(&doc_path);
+	let check_staleness = !state.formatter_applies(&doc_path);
+	let mut evaluator: Option<ConsumerEvaluator<'_>> = None;
+	let mut provider_index: Option<ProviderConflictIndex<'_>> = None;
 
 	for block in &doc.blocks {
 		match block.r#type {
 			BlockType::Consumer | BlockType::Inline => {
+				let eval = evaluator.get_or_insert_with(|| ConsumerEvaluator::new(&state.ctx));
 				let (current, expected) =
-					expected_block_content_with_evaluator(&mut evaluator, &doc_path, doc, block);
+					expected_block_content_with_evaluator(eval, &doc_path, doc, block);
 				match expected {
 					ExpectedContent::Rendered(expected) => {
 						if check_staleness
@@ -970,13 +1034,12 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 			}
 			BlockType::Provider => {
 				if is_template {
-					let (namespace, origin) = state.resolve_provider_mount(&doc_path);
-					let qualified_name = match &namespace {
-						Some(ns) => format!("{ns}.{}", block.name),
-						None => block.name.clone(),
-					};
+					let index = provider_index.get_or_insert_with(|| {
+						ProviderConflictIndex::build(state, uri, doc, &doc_path)
+					});
+					let qualified_name = qualify_name(index.namespace.as_deref(), &block.name);
 					let (current_count, other_files) =
-						provider_conflicts_for(state, uri, &qualified_name);
+						index.conflicts_for(state, uri, &qualified_name);
 
 					if current_count > 1 || !other_files.is_empty() {
 						let mut details = Vec::new();
@@ -1007,23 +1070,18 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 
 					// Unused providers do not fail `mdt check`; they are
 					// warnings. Only warn for local project templates.
-					if origin == TemplateOrigin::Local {
-						let has_consumers = state.ctx.project.consumers.iter().any(|consumer| {
-							consumer.block.r#type == BlockType::Consumer
-								&& consumer.block.name == qualified_name
+					if index.origin == TemplateOrigin::Local
+						&& !index.consumed_names.contains(qualified_name.as_ref())
+					{
+						diagnostics.push(Diagnostic {
+							range: to_lsp_range(&block.opening),
+							severity: Some(DiagnosticSeverity::WARNING),
+							source: Some("mdt".to_string()),
+							message: format!(
+								"Provider block `{qualified_name}` has no consumers"
+							),
+							..Default::default()
 						});
-
-						if !has_consumers {
-							diagnostics.push(Diagnostic {
-								range: to_lsp_range(&block.opening),
-								severity: Some(DiagnosticSeverity::WARNING),
-								source: Some("mdt".to_string()),
-								message: format!(
-									"Provider block `{qualified_name}` has no consumers"
-								),
-								..Default::default()
-							});
-						}
 					}
 				} else {
 					diagnostics.push(Diagnostic {
@@ -1101,93 +1159,67 @@ fn position_in_range(pos: Position, range: Range) -> bool {
 }
 
 /// Compute hover information at a position.
+#[inline(never)]
 fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Option<Hover> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
+	let mut out = String::new();
 
-	let contents = match block.r#type {
+	match block.r#type {
 		BlockType::Consumer => {
-			let mut parts = Vec::new();
-			parts.push(format!("**Consumer block:** `{}`", block.name));
+			let _ = write!(out, "**Consumer block:** `{}`", block.name);
 
 			if let Some(provider) = state.ctx.project.providers.get(&block.name) {
-				parts.push(format!(
-					"\n**Provider source:** `{}`",
-					provider.file.display()
-				));
+				let _ = write!(out, "\n**Provider source:** `{}`", provider.file.display());
 				if let Some(ns) = &provider.namespace {
-					parts.push(format!("\n**Namespace:** `{ns}`"));
+					let _ = write!(out, "\n**Namespace:** `{ns}`");
 				}
 				match provider.origin {
-					TemplateOrigin::External => {
-						parts.push("\n**Origin:** external".to_string());
-					}
-					TemplateOrigin::Remote => {
-						parts.push("\n**Origin:** remote (read-only)".to_string());
-					}
+					TemplateOrigin::External => out.push_str("\n**Origin:** external"),
+					TemplateOrigin::Remote => out.push_str("\n**Origin:** remote (read-only)"),
 					_ => {}
 				}
-				parts.extend(transformer_chain(block));
+				write_transformer_chain(&mut out, block);
 			}
 
 			match expected_block_content(&state.ctx, uri, doc, block).1 {
-				ExpectedContent::Rendered(expected) => parts.push(content_preview(&expected)),
-				ExpectedContent::NoProvider => {
-					parts.push("\n*No matching provider found*".to_string());
-				}
+				ExpectedContent::Rendered(expected) => write_content_preview(&mut out, &expected),
+				ExpectedContent::NoProvider => out.push_str("\n*No matching provider found*"),
 				ExpectedContent::RenderFailed(message) => {
-					parts.push(format!("\n*Failed to render provider:* {message}"));
+					let _ = write!(out, "\n*Failed to render provider:* {message}");
 				}
 				_ => {}
 			}
-
-			parts.join("")
 		}
 		BlockType::Inline => {
-			let mut parts = Vec::new();
-			parts.push(format!("**Inline block:** `{}`", block.name));
+			let _ = write!(out, "**Inline block:** `{}`", block.name);
 
 			if let Some(template) = block.arguments.first() {
-				parts.push(format!("\n**Template:** `{template}`"));
-				parts.extend(transformer_chain(block));
+				let _ = write!(out, "\n**Template:** `{template}`");
+				write_transformer_chain(&mut out, block);
 
 				match expected_block_content(&state.ctx, uri, doc, block).1 {
-					ExpectedContent::Rendered(expected) => parts.push(content_preview(&expected)),
+					ExpectedContent::Rendered(expected) => {
+						write_content_preview(&mut out, &expected);
+					}
 					ExpectedContent::RenderFailed(message) => {
-						parts.push(format!("\n*Failed to render inline template:* {message}"));
+						let _ = write!(out, "\n*Failed to render inline template:* {message}");
 					}
 					_ => {}
 				}
 			} else {
-				parts.push("\n*Missing inline template argument*".to_string());
+				out.push_str("\n*Missing inline template argument*");
 			}
-
-			parts.join("")
 		}
 		BlockType::Provider => {
 			let (namespace, _) = state.resolve_provider_mount(&document_path(uri));
-			let qualified_name = match &namespace {
-				Some(ns) => format!("{ns}.{}", block.name),
-				None => block.name.clone(),
-			};
-			let mut parts = Vec::new();
-			parts.push(format!("**Provider block:** `{qualified_name}`"));
+			let qualified_name = qualify_name(namespace.as_deref(), &block.name);
+			let _ = write!(out, "**Provider block:** `{qualified_name}`");
 			if let Some(ns) = &namespace {
-				parts.push(format!("\n**Namespace:** `{ns}`"));
+				let _ = write!(out, "\n**Namespace:** `{ns}`");
 			}
 
 			let content = extract_content_between_tags(&doc.content, block);
-			let consumer_count = state
-				.ctx
-				.project
-				.consumers
-				.iter()
-				.filter(|c| c.block.r#type == BlockType::Consumer && c.block.name == qualified_name)
-				.count();
-
-			parts.push(format!("\n**Referenced by:** {consumer_count} consumer(s)"));
-
-			// List consumer locations
 			let consumer_files: Vec<String> = state
 				.ctx
 				.project
@@ -1197,44 +1229,50 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 				.map(|c| format!("`{}`", c.file.display()))
 				.collect();
 
+			let _ = write!(
+				out,
+				"\n**Referenced by:** {} consumer(s)",
+				consumer_files.len()
+			);
+
 			if !consumer_files.is_empty() {
-				parts.push(format!("\n**Consumers in:** {}", consumer_files.join(", ")));
+				let _ = write!(out, "\n**Consumers in:** {}", consumer_files.join(", "));
 			}
 
-			parts.push(content_preview(&content));
-
-			parts.join("")
+			write_content_preview(&mut out, &content);
 		}
 		_ => return None,
-	};
+	}
 
 	Some(Hover {
-		contents: HoverContents::Markup(MarkupContent {
+		contents: MarkupContent {
 			kind: MarkupKind::Markdown,
-			value: contents,
-		}),
+			value: out,
+		},
 		range: Some(to_lsp_range(&block.opening)),
 	})
 }
 
-/// The `**Transformers:**` hover line for a block with a transformer chain.
-fn transformer_chain(block: &Block) -> Option<String> {
+/// Append the `**Transformers:**` hover line for a block with a transformer
+/// chain.
+fn write_transformer_chain(out: &mut String, block: &Block) {
 	if block.transformers.is_empty() {
-		return None;
+		return;
 	}
 
-	let names: Vec<String> = block
-		.transformers
-		.iter()
-		.map(|transformer| transformer.r#type.to_string())
-		.collect();
-	Some(format!("\n**Transformers:** {}", names.join(" | ")))
+	out.push_str("\n**Transformers:** ");
+	for (i, transformer) in block.transformers.iter().enumerate() {
+		if i > 0 {
+			out.push_str(" | ");
+		}
+		let _ = write!(out, "{}", transformer.r#type);
+	}
 }
 
-/// A hover section showing `text` in a code block, without surrounding
+/// Append a hover section showing `text` in a code block, without surrounding
 /// whitespace.
-fn content_preview(text: &str) -> String {
-	format!("\n---\n\n```\n{}\n```", text.trim())
+fn write_content_preview(out: &mut String, text: &str) {
+	let _ = write!(out, "\n---\n\n```\n{}\n```", text.trim());
 }
 
 // ---------------------------------------------------------------------------
@@ -1257,6 +1295,7 @@ fn typed_block_name_prefix(before_cursor: &str) -> Option<(u32, &str)> {
 }
 
 /// Compute completion items at a position.
+#[inline(never)]
 fn compute_completions(
 	state: &WorkspaceState,
 	uri: &Uri,
@@ -1304,8 +1343,9 @@ fn compute_completions(
 	}
 
 	if in_tag_context {
-		if let Some((start_col, prefix)) = typed_block_name_prefix(before_cursor) {
-			if prefix.contains('.') {
+		let prefix_edit = typed_block_name_prefix(before_cursor)
+			.filter(|(_, prefix)| prefix.contains('.'))
+			.map(|(start_col, prefix)| {
 				let replace_range = Range {
 					start: Position {
 						line: position.line,
@@ -1313,63 +1353,44 @@ fn compute_completions(
 					},
 					end: position,
 				};
-				return block_name_completions_with_prefix(state, prefix, replace_range);
-			}
-		}
-		return block_name_completions(state);
+				(prefix, replace_range)
+			});
+		return block_name_completions(state, prefix_edit);
 	}
 
 	Vec::new()
 }
 
-/// Generate completion items for all known block names.
-fn block_name_completions(state: &WorkspaceState) -> Vec<CompletionItem> {
-	state
-		.ctx
-		.project
-		.providers
-		.iter()
-		.map(|(name, entry)| {
-			CompletionItem {
-				label: name.clone(),
-				kind: Some(CompletionItemKind::REFERENCE),
-				detail: Some(format!("Provider from {}", entry.file.display())),
-				documentation: Some(Documentation::MarkupContent(MarkupContent {
-					kind: MarkupKind::Markdown,
-					value: format!("```\n{}\n```", entry.content.trim()),
-				})),
-				..Default::default()
-			}
-		})
-		.collect()
-}
-
-/// Generate completion items filtered to a dot-qualified namespace prefix
-/// (e.g. `cli.`), attaching a `TextEdit` covering the already-typed prefix so
-/// editors replace `cli.` cleanly instead of inserting `cli.cli.install`.
-fn block_name_completions_with_prefix(
+/// Generate completion items for known block names.
+///
+/// When `prefix` is `Some((typed, replace_range))` (for a dot-qualified
+/// namespace prefix such as `cli.`), results are filtered to names starting
+/// with `typed` and carry a [`TextEdit`] covering `replace_range` so editors
+/// replace `cli.` cleanly instead of inserting `cli.cli.install`.
+fn block_name_completions(
 	state: &WorkspaceState,
-	prefix: &str,
-	replace_range: Range,
+	prefix: Option<(&str, Range)>,
 ) -> Vec<CompletionItem> {
 	state
 		.ctx
 		.project
 		.providers
 		.iter()
-		.filter(|(name, _)| name.starts_with(prefix))
+		.filter(|(name, _)| prefix.is_none_or(|(typed, _)| name.starts_with(typed)))
 		.map(|(name, entry)| {
 			CompletionItem {
 				label: name.clone(),
 				kind: Some(CompletionItemKind::REFERENCE),
 				detail: Some(format!("Provider from {}", entry.file.display())),
-				documentation: Some(Documentation::MarkupContent(MarkupContent {
+				documentation: Some(MarkupContent {
 					kind: MarkupKind::Markdown,
 					value: format!("```\n{}\n```", entry.content.trim()),
-				})),
-				text_edit: Some(TextEdit {
-					range: replace_range,
-					new_text: name.clone(),
+				}),
+				text_edit: prefix.map(|(_, range)| {
+					TextEdit {
+						range,
+						new_text: name.clone(),
+					}
 				}),
 				..Default::default()
 			}
@@ -1438,7 +1459,6 @@ fn transformer_completions() -> Vec<CompletionItem> {
 // ---------------------------------------------------------------------------
 // Go to Definition
 // ---------------------------------------------------------------------------
-/// Compute go-to-definition: consumer → provider.
 /// Convert a workspace file path to a file URI.
 ///
 /// `Uri::from_file_path` requires an absolute path (with a drive letter on
@@ -1460,6 +1480,7 @@ fn path_to_uri(path: &Path) -> Option<Uri> {
 	None
 }
 
+#[inline(never)]
 fn compute_goto_definition(
 	state: &WorkspaceState,
 	uri: &Uri,
@@ -1517,6 +1538,7 @@ fn compute_goto_definition(
 // ---------------------------------------------------------------------------
 /// Compute document symbols for the outline view using `DocumentSymbol`
 /// (hierarchical, non-deprecated).
+#[inline(never)]
 fn compute_document_symbols(state: &WorkspaceState, uri: &Uri) -> Vec<DocumentSymbol> {
 	let Some(doc) = state.documents.get(uri) else {
 		return Vec::new();
@@ -1542,16 +1564,11 @@ fn compute_document_symbols(state: &WorkspaceState, uri: &Uri) -> Vec<DocumentSy
 			};
 			let selection_range = to_lsp_range(&block.opening);
 
-			#[allow(deprecated)]
 			DocumentSymbol {
 				name: format!("{prefix}{}", block.name),
-				detail: None,
 				kind,
-				tags: None,
-				deprecated: None,
 				range: full_range,
 				selection_range,
-				children: None,
 			}
 		})
 		.collect()
@@ -1564,17 +1581,14 @@ fn compute_document_symbols(state: &WorkspaceState, uri: &Uri) -> Vec<DocumentSy
 /// inline blocks whose content differs from what `mdt update` would write.
 /// Blocks that fail to render or have no provider get no fix: `mdt update`
 /// leaves them untouched too.
-fn compute_code_actions(
-	state: &WorkspaceState,
-	uri: &Uri,
-	range: Range,
-) -> Vec<CodeActionOrCommand> {
+#[inline(never)]
+fn compute_code_actions(state: &WorkspaceState, uri: &Uri, range: Range) -> Vec<CodeAction> {
 	let Some(doc) = state.documents.get(uri) else {
 		return Vec::new();
 	};
 
 	let doc_path = document_path(uri);
-	if formatter_applies(&state.ctx, &doc_path) {
+	if state.formatter_applies(&doc_path) {
 		return Vec::new();
 	}
 
@@ -1627,14 +1641,14 @@ fn compute_code_actions(
 		let mut changes = HashMap::new();
 		changes.insert(uri.clone(), vec![edit]);
 
-		actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+		actions.push(CodeAction {
 			title: format!("Update block `{}`", block.name),
 			kind: Some(CodeActionKind::QUICKFIX),
 			diagnostics: Some(vec![diagnostic]),
 			edit: Some(WorkspaceEdit {
 				changes: Some(changes),
 			}),
-		}));
+		});
 	}
 
 	actions
@@ -1653,9 +1667,8 @@ fn ranges_overlap(a: Range, b: Range) -> bool {
 // ---------------------------------------------------------------------------
 /// Compute references: return all locations that share the same block name.
 /// If on a consumer, return the provider + all other consumers.
-/// If on a provider, return all consumers (and the provider itself if
-/// `include_declaration` would apply — but we always include all for
-/// simplicity).
+/// If on a provider, return all consumers (and the provider itself).
+#[inline(never)]
 fn compute_references(
 	state: &WorkspaceState,
 	uri: &Uri,
@@ -1743,25 +1756,21 @@ fn find_name_range_in_tag(tag_text: &str, tag_start: Position, name: &str) -> Op
 	// the tag start. LSP positions count UTF-16 code units, so measure the
 	// prefix and name in code units rather than bytes.
 	let before_name = &tag_text[..name_byte_offset];
-	let lines_before: Vec<&str> = before_name.split('\n').collect();
-	let newline_count = lines_before.len() - 1;
+	let newline_count = before_name.bytes().filter(|&b| b == b'\n').count();
 
 	let start_line = tag_start.line + newline_count as u32;
-	let start_character = if newline_count > 0 {
-		lines_before.last().map_or(0, |line| utf16_len(line))
-	} else {
-		tag_start.character + utf16_len(before_name)
+	let start_character = match before_name.rsplit_once('\n') {
+		Some((_, last_line)) => utf16_len(last_line),
+		None => tag_start.character + utf16_len(before_name),
 	};
 
-	let name_end = &tag_text[name_byte_offset..name_byte_offset + name.len()];
-	let name_lines: Vec<&str> = name_end.split('\n').collect();
-	let name_newlines = name_lines.len() - 1;
+	let name_slice = &tag_text[name_byte_offset..name_byte_offset + name.len()];
+	let name_newlines = name_slice.bytes().filter(|&b| b == b'\n').count();
 
 	let end_line = start_line + name_newlines as u32;
-	let end_character = if name_newlines > 0 {
-		name_lines.last().map_or(0, |line| utf16_len(line))
-	} else {
-		start_character + utf16_len(name)
+	let end_character = match name_slice.rsplit_once('\n') {
+		Some((_, last_line)) => utf16_len(last_line),
+		None => start_character + utf16_len(name),
 	};
 
 	Some(Range {
@@ -1826,11 +1835,8 @@ fn rename_edits_for_block(
 /// Compute `prepare_rename`: validate the cursor is on a renameable block name
 /// and return its range. Refuses renaming providers owned by external or remote
 /// template namespaces.
-fn compute_prepare_rename(
-	state: &WorkspaceState,
-	uri: &Uri,
-	position: Position,
-) -> Option<PrepareRenameResponse> {
+#[inline(never)]
+fn compute_prepare_rename(state: &WorkspaceState, uri: &Uri, position: Position) -> Option<Range> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
 
@@ -1847,10 +1853,7 @@ fn compute_prepare_rename(
 	}
 
 	let tag_text = extract_tag_text(&doc.content, &block.opening);
-	let name_range =
-		find_name_range_in_tag(tag_text, to_lsp_position(&block.opening.start), &block.name)?;
-
-	Some(PrepareRenameResponse::Range(name_range))
+	find_name_range_in_tag(tag_text, to_lsp_position(&block.opening.start), &block.name)
 }
 
 /// Compute rename: rename a block name across all provider and consumer tags.
@@ -1858,6 +1861,7 @@ fn compute_prepare_rename(
 /// the leaf name in the `.t.md` provider tags is edited while consumer tags
 /// receive the updated qualified name. External and remote providers cannot be
 /// renamed.
+#[inline(never)]
 fn compute_rename(
 	state: &WorkspaceState,
 	uri: &Uri,

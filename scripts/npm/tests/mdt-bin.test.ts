@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -169,6 +169,200 @@ void test(
 			assert.equal(result.status, 0, String(result.stderr || ""));
 			assert.match(String(result.stdout || ""), /fallback-ok/);
 			assert.match(String(result.stdout || ""), /doctor/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
+
+void test(
+	"launcher streams bidirectional stdio directly without buffering",
+	{
+		skip: process.platform === "win32",
+	},
+	async () => {
+		const { root, nodeModulesDir, testLauncherPath } = setupNodePath("stream");
+		try {
+			const [pkgName] = currentCandidates();
+			assert.ok(pkgName, "expected a package mapping for the current platform");
+			createPackage(
+				nodeModulesDir,
+				pkgName,
+				'#!/bin/sh\necho ready\nIFS= read -r line\necho "echo:$line"\n',
+			);
+
+			await new Promise<void>((resolve, reject) => {
+				const child = spawn("node", [testLauncherPath, "mcp"], {
+					cwd: process.cwd(),
+					env: {
+						...process.env,
+						NODE_PATH: nodeModulesDir,
+					},
+					stdio: ["pipe", "pipe", "pipe"],
+				});
+
+				let stdout = "";
+				let stderr = "";
+				let sent = false;
+				const timeout = setTimeout(() => {
+					child.kill("SIGKILL");
+					reject(
+						new Error(
+							`launcher deadlocked instead of streaming stdio (stdout=${
+								JSON.stringify(stdout)
+							}, stderr=${JSON.stringify(stderr)})`,
+						),
+					);
+				}, 5000);
+
+				child.stdout.setEncoding("utf8");
+				child.stderr.setEncoding("utf8");
+				child.stderr.on("data", (chunk: string) => {
+					stderr += chunk;
+				});
+				child.stdout.on("data", (chunk: string) => {
+					stdout += chunk;
+					if (!sent && stdout.includes("ready\n")) {
+						sent = true;
+						child.stdin.write("ping\n");
+						child.stdin.end();
+					}
+				});
+				child.on("error", (err) => {
+					clearTimeout(timeout);
+					reject(err);
+				});
+				child.on("close", (code, signal) => {
+					clearTimeout(timeout);
+					try {
+						assert.equal(code, 0, stderr);
+						assert.equal(signal, null);
+						assert.equal(stdout, "ready\necho:ping\n");
+						resolve();
+					} catch (err) {
+						reject(err);
+					}
+				});
+			});
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
+
+void test(
+	"launcher propagates terminating signal instead of exiting with code 0",
+	{
+		skip: process.platform === "win32",
+	},
+	() => {
+		const { root, nodeModulesDir, testLauncherPath } = setupNodePath("signal");
+		try {
+			const [pkgName] = currentCandidates();
+			assert.ok(pkgName, "expected a package mapping for the current platform");
+			createPackage(nodeModulesDir, pkgName, "#!/bin/sh\nkill -TERM $$\n");
+
+			const result = runLauncher(testLauncherPath, nodeModulesDir, ["watch"]);
+			assert.equal(result.status, null);
+			assert.equal(result.signal, "SIGTERM");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
+
+void test(
+	"launcher preserves non-zero exit codes",
+	{
+		skip: process.platform === "win32",
+	},
+	() => {
+		const { root, nodeModulesDir, testLauncherPath } = setupNodePath("exit");
+		try {
+			const [pkgName] = currentCandidates();
+			assert.ok(pkgName, "expected a package mapping for the current platform");
+			createPackage(nodeModulesDir, pkgName, "#!/bin/sh\nexit 42\n");
+
+			const result = runLauncher(testLauncherPath, nodeModulesDir, ["check"]);
+			assert.equal(result.status, 42);
+			assert.equal(result.signal, null);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
+
+void test(
+	"launcher falls back cleanly on linux exit 127 linker error without leaking stderr",
+	{
+		skip: process.platform !== "linux" || currentCandidates().length < 2,
+	},
+	() => {
+		const { root, nodeModulesDir, testLauncherPath } = setupNodePath("linker");
+		try {
+			const [firstPackage, secondPackage] = currentCandidates();
+			createPackage(
+				nodeModulesDir,
+				firstPackage,
+				'#!/bin/sh\necho "mdt: error while loading shared libraries: libfoo.so: cannot open shared object file: No such file or directory" >&2\nexit 127\n',
+			);
+			createPackage(
+				nodeModulesDir,
+				secondPackage,
+				'#!/bin/sh\necho musl-fallback-ok "$@"\n',
+			);
+
+			const result = runLauncher(testLauncherPath, nodeModulesDir, ["check"]);
+			assert.equal(result.status, 0, String(result.stderr || ""));
+			assert.equal(String(result.stderr || ""), "");
+			assert.match(String(result.stdout || ""), /musl-fallback-ok check/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
+
+void test(
+	"launcher prefers musl candidate on linux when glibcVersionRuntime is absent",
+	{
+		skip: process.platform !== "linux" || currentCandidates().length < 2,
+	},
+	() => {
+		const { root, nodeModulesDir, testLauncherPath } = setupNodePath(
+			"musl-order",
+		);
+		try {
+			const [gnuPackage, muslPackage] = currentCandidates();
+			createPackage(
+				nodeModulesDir,
+				gnuPackage,
+				'#!/bin/sh\necho gnu-selected "$@"\n',
+			);
+			createPackage(
+				nodeModulesDir,
+				muslPackage,
+				'#!/bin/sh\necho musl-selected "$@"\n',
+			);
+
+			const result = spawnSync(
+				"node",
+				[
+					"-e",
+					`Object.defineProperty(process, "report", { value: { getReport: () => ({ header: {} }) }, configurable: true }); process.argv = ["node", ${
+						JSON.stringify(testLauncherPath)
+					}, "check"]; require(${JSON.stringify(testLauncherPath)});`,
+				],
+				{
+					cwd: process.cwd(),
+					encoding: "utf8",
+					env: {
+						...process.env,
+						NODE_PATH: nodeModulesDir,
+					},
+				},
+			);
+			assert.equal(result.status, 0, String(result.stderr || ""));
+			assert.match(String(result.stdout || ""), /musl-selected check/);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

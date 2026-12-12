@@ -91,6 +91,7 @@ fn make_test_state(provider_content: &str, consumer_content: &str) -> (Workspace
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	(state, consumer_uri)
@@ -112,10 +113,8 @@ fn test_uri(path: &Path) -> Uri {
 /// `update_document_in_project`, which stores `Uri::to_file_path`, so
 /// fixture expectations stay consistent with the server on every platform.
 fn uri_file_path(uri: &Uri) -> PathBuf {
-	uri.to_file_path().map_or_else(
-		|| PathBuf::from(uri.path().as_str()),
-		std::borrow::Cow::into_owned,
-	)
+	uri.to_file_path()
+		.map_or_else(|| PathBuf::from(uri.path().as_str()), Cow::into_owned)
 }
 
 fn make_inline_test_state(
@@ -158,6 +157,7 @@ fn make_inline_test_state(
 			root: Some(PathBuf::from("/tmp/test")),
 			documents,
 			ctx: project_context(HashMap::new(), consumers, data),
+			..Default::default()
 		},
 		consumer_uri,
 	)
@@ -225,6 +225,7 @@ fn diagnostics_missing_provider() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &consumer_uri);
@@ -258,6 +259,7 @@ fn diagnostics_provider_in_non_template_file() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -319,6 +321,7 @@ fn diagnostics_duplicate_provider_across_template_files() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics_a = compute_diagnostics(&state, &uri_a);
@@ -363,6 +366,7 @@ fn diagnostics_duplicate_provider_in_same_file() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -401,13 +405,10 @@ fn hover_on_consumer_shows_provider_content() {
 	assert!(hover.is_some());
 	let hover = hover.unwrap();
 
-	if let HoverContents::Markup(markup) = &hover.contents {
-		assert!(markup.value.contains("Consumer block"));
-		assert!(markup.value.contains("greeting"));
-		assert!(markup.value.contains("Hello world!"));
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.contents;
+	assert!(markup.value.contains("Consumer block"));
+	assert!(markup.value.contains("greeting"));
+	assert!(markup.value.contains("Hello world!"));
 }
 
 #[test]
@@ -462,18 +463,16 @@ fn hover_on_provider_shows_consumer_count() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
 	let hover = compute_hover(&state, &provider_uri, position);
 	assert!(hover.is_some());
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(markup.value.contains("Provider block"));
-		assert!(markup.value.contains("1 consumer(s)"));
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(markup.value.contains("Provider block"));
+	assert!(markup.value.contains("1 consumer(s)"));
 }
 
 #[test]
@@ -529,6 +528,7 @@ fn completion_inside_consumer_tag() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -585,6 +585,7 @@ fn completion_after_multibyte_text_does_not_panic() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Cursor directly after the multi-byte text (byte index 2 sits inside
@@ -635,6 +636,7 @@ fn completion_after_pipe_suggests_transformers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -672,6 +674,7 @@ fn completion_outside_tag_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -708,7 +711,6 @@ fn goto_definition_consumer_to_provider() {
 		GotoDefinitionResponse::Array(locs) => {
 			assert!(locs[0].uri.path().as_str().contains("template.t.md"));
 		}
-		GotoDefinitionResponse::Link(_) => panic!("unexpected Link goto definition response"),
 	}
 }
 
@@ -734,6 +736,7 @@ fn goto_definition_without_matching_provider_returns_none() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -769,6 +772,7 @@ fn document_symbols_lists_blocks() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let symbols = compute_document_symbols(&state, &uri);
@@ -801,6 +805,7 @@ fn document_symbols_empty_for_no_blocks() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let symbols = compute_document_symbols(&state, &uri);
@@ -826,9 +831,7 @@ fn code_action_for_stale_consumer() {
 	let actions = compute_code_actions(&state, &uri, range);
 	assert!(!actions.is_empty(), "expected at least one code action");
 
-	let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
-		panic!("expected CodeAction")
-	};
+	let action = &actions[0];
 
 	assert!(action.title.contains("Update block"));
 	assert!(action.title.contains("greeting"));
@@ -879,6 +882,7 @@ fn code_action_not_offered_when_up_to_date() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -1048,6 +1052,7 @@ fn diagnostics_unclosed_block() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -1107,6 +1112,7 @@ fn diagnostics_unknown_transformer() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -1161,6 +1167,7 @@ fn diagnostics_unused_provider() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -1214,6 +1221,7 @@ fn diagnostics_missing_provider_with_suggestion() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -1267,6 +1275,7 @@ fn diagnostics_missing_provider_no_suggestion_when_too_different() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -1366,6 +1375,7 @@ fn goto_definition_provider_to_single_consumer() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -1385,7 +1395,6 @@ fn goto_definition_provider_to_single_consumer() {
 			assert_eq!(locs.len(), 1);
 			assert!(locs[0].uri.path().as_str().contains("readme.md"));
 		}
-		GotoDefinitionResponse::Link(_) => panic!("unexpected Link goto definition response"),
 	}
 }
 
@@ -1467,6 +1476,7 @@ fn goto_definition_provider_to_multiple_consumers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -1494,7 +1504,9 @@ fn goto_definition_provider_to_multiple_consumers() {
 				"expected other.md in locations"
 			);
 		}
-		other => panic!("expected Array response for multiple consumers, got: {other:?}"),
+		other @ GotoDefinitionResponse::Scalar(_) => {
+			panic!("expected Array response for multiple consumers, got: {other:?}")
+		}
 	}
 }
 
@@ -1538,6 +1550,7 @@ fn goto_definition_provider_with_no_consumers_returns_none() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -1594,6 +1607,7 @@ fn code_action_consumer_without_matching_provider() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -1635,6 +1649,7 @@ fn completion_cursor_past_line_length_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Character is way past the line length.
@@ -1670,6 +1685,7 @@ fn completion_document_with_no_blocks() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -1701,6 +1717,7 @@ fn completion_cursor_on_nonexistent_line_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Line 5 doesn't exist in the document.
@@ -1721,6 +1738,7 @@ fn completion_for_unknown_document_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let uri = "file:///tmp/test/unknown.md"
@@ -1774,6 +1792,7 @@ fn diagnostics_invalid_transformer_args() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -1834,6 +1853,7 @@ fn update_document_in_project_removes_deleted_providers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	state.update_document_in_project(&provider_uri);
@@ -1871,6 +1891,7 @@ fn update_document_in_project_template_updates_provider() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Before update, no providers.
@@ -1914,6 +1935,7 @@ fn update_document_in_project_consumer_file_updates_consumers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	assert!(state.ctx.project.consumers.is_empty());
@@ -1983,6 +2005,7 @@ fn update_document_in_project_replaces_existing_consumers() {
 			vec![old_consumer, other_consumer],
 			HashMap::new(),
 		),
+		..Default::default()
 	};
 
 	assert_eq!(state.ctx.project.consumers.len(), 2);
@@ -2031,6 +2054,7 @@ fn update_document_in_project_unknown_document_is_noop() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Should not panic or crash.
@@ -2052,11 +2076,10 @@ fn workspace_parse_document_stores_state() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
-	let blocks = state.parse_document(&uri, content.to_string());
-	assert_eq!(blocks.len(), 1);
-	assert_eq!(blocks[0].name, "greeting");
+	state.parse_document(&uri, content.to_string());
 
 	// Verify the document is now stored.
 	let doc = state
@@ -2065,6 +2088,7 @@ fn workspace_parse_document_stores_state() {
 		.unwrap_or_else(|| panic!("document should be stored"));
 	assert_eq!(doc.content, content);
 	assert_eq!(doc.blocks.len(), 1);
+	assert_eq!(doc.blocks[0].name, "greeting");
 	assert!(doc.parse_diagnostics.is_empty());
 }
 
@@ -2079,18 +2103,19 @@ fn workspace_parse_document_with_diagnostics() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
-	let blocks = state.parse_document(&uri, content.to_string());
-	assert!(
-		blocks.is_empty(),
-		"unclosed block should not produce blocks"
-	);
+	state.parse_document(&uri, content.to_string());
 
 	let doc = state
 		.documents
 		.get(&uri)
 		.unwrap_or_else(|| panic!("document should be stored"));
+	assert!(
+		doc.blocks.is_empty(),
+		"unclosed block should not produce blocks"
+	);
 	assert_eq!(doc.parse_diagnostics.len(), 1);
 	assert!(matches!(
 		doc.parse_diagnostics[0],
@@ -2108,6 +2133,7 @@ fn workspace_parse_document_replaces_previous() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let content_v1 = "# Version 1\n";
@@ -2115,9 +2141,10 @@ fn workspace_parse_document_replaces_previous() {
 	assert_eq!(state.documents.get(&uri).unwrap().content, content_v1);
 
 	let content_v2 = "<!-- {=block} -->\n\nv2\n\n<!-- {/block} -->\n";
-	let blocks = state.parse_document(&uri, content_v2.to_string());
-	assert_eq!(blocks.len(), 1);
-	assert_eq!(state.documents.get(&uri).unwrap().content, content_v2);
+	state.parse_document(&uri, content_v2.to_string());
+	let doc = state.documents.get(&uri).unwrap();
+	assert_eq!(doc.blocks.len(), 1);
+	assert_eq!(doc.content, content_v2);
 }
 
 // ---- Hover: consumer without matching provider ----
@@ -2143,6 +2170,7 @@ fn hover_consumer_without_provider_shows_no_matching() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -2155,17 +2183,14 @@ fn hover_consumer_without_provider_shows_no_matching() {
 
 	assert!(hover.is_some(), "expected hover result");
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("No matching provider found"),
-			"expected 'No matching provider found' in hover, got: {}",
-			markup.value
-		);
-		assert!(markup.value.contains("Consumer block"));
-		assert!(markup.value.contains("orphan"));
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("No matching provider found"),
+		"expected 'No matching provider found' in hover, got: {}",
+		markup.value
+	);
+	assert!(markup.value.contains("Consumer block"));
+	assert!(markup.value.contains("orphan"));
 }
 
 // ---- Hover: consumer with transformers ----
@@ -2210,6 +2235,7 @@ fn hover_consumer_with_transformers_shows_transformer_list() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -2222,25 +2248,22 @@ fn hover_consumer_with_transformers_shows_transformer_list() {
 
 	assert!(hover.is_some(), "expected hover result");
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Transformers"),
-			"expected 'Transformers' section in hover, got: {}",
-			markup.value
-		);
-		assert!(
-			markup.value.contains("trim"),
-			"expected 'trim' in transformers list, got: {}",
-			markup.value
-		);
-		assert!(
-			markup.value.contains("indent"),
-			"expected 'indent' in transformers list, got: {}",
-			markup.value
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Transformers"),
+		"expected 'Transformers' section in hover, got: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("trim"),
+		"expected 'trim' in transformers list, got: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("indent"),
+		"expected 'indent' in transformers list, got: {}",
+		markup.value
+	);
 }
 
 // ---- TransformerType::Suffix and TransformerType::LineSuffix Display ----
@@ -2564,6 +2587,7 @@ fn diagnostics_unknown_document_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let uri = "file:///tmp/test/unknown.md"
@@ -2644,6 +2668,7 @@ fn hover_provider_lists_consumer_files() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -2651,27 +2676,24 @@ fn hover_provider_lists_consumer_files() {
 
 	assert!(hover.is_some());
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("2 consumer(s)"),
-			"expected '2 consumer(s)' in hover, got: {}",
-			markup.value
-		);
-		assert!(
-			markup.value.contains("Consumers in:"),
-			"expected 'Consumers in:' section"
-		);
-		assert!(
-			markup.value.contains("readme.md"),
-			"expected readme.md in consumer listing"
-		);
-		assert!(
-			markup.value.contains("docs.md"),
-			"expected docs.md in consumer listing"
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("2 consumer(s)"),
+		"expected '2 consumer(s)' in hover, got: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("Consumers in:"),
+		"expected 'Consumers in:' section"
+	);
+	assert!(
+		markup.value.contains("readme.md"),
+		"expected readme.md in consumer listing"
+	);
+	assert!(
+		markup.value.contains("docs.md"),
+		"expected docs.md in consumer listing"
+	);
 }
 
 // ---- Code Action: document not in state ----
@@ -2681,6 +2703,7 @@ fn code_actions_unknown_document_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let uri = "file:///tmp/test/unknown.md"
@@ -2712,6 +2735,7 @@ fn document_symbols_unknown_document_returns_empty() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let uri = "file:///tmp/test/unknown.md"
@@ -2732,6 +2756,7 @@ fn hover_unknown_document_returns_none() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let uri = "file:///tmp/test/unknown.md"
@@ -2756,6 +2781,7 @@ fn goto_definition_unknown_document_returns_none() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let uri = "file:///tmp/test/unknown.md"
@@ -2866,6 +2892,7 @@ fn rescan_project_without_root_is_noop() {
 		root: None,
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Should not panic; should be a no-op.
@@ -2928,6 +2955,7 @@ fn diagnostics_stale_consumer_with_template_data() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), data),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &consumer_uri);
@@ -3029,6 +3057,7 @@ Old farewell
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -3104,6 +3133,7 @@ fn completion_returns_all_provider_names() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -3205,9 +3235,10 @@ fn block_name_completions_have_reference_kind() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents: HashMap::new(),
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
-	let completions = block_name_completions(&state);
+	let completions = block_name_completions(&state, None);
 	assert_eq!(completions.len(), 1);
 	assert_eq!(completions[0].kind, Some(CompletionItemKind::REFERENCE));
 	assert!(
@@ -3243,6 +3274,7 @@ fn document_symbols_full_range_spans_opening_to_closing() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let symbols = compute_document_symbols(&state, &uri);
@@ -3282,9 +3314,7 @@ fn code_action_edit_targets_content_between_tags() {
 	let actions = compute_code_actions(&state, &uri, range);
 	assert!(!actions.is_empty());
 
-	let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
-		panic!("expected CodeAction")
-	};
+	let action = &actions[0];
 
 	assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
 
@@ -3400,6 +3430,7 @@ fn hover_provider_shows_content_in_code_block() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -3407,18 +3438,15 @@ fn hover_provider_shows_content_in_code_block() {
 
 	assert!(hover.is_some());
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Hello from provider!"),
-			"hover should show provider content"
-		);
-		assert!(
-			markup.value.contains("```"),
-			"hover should render content in a code block"
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Hello from provider!"),
+		"hover should show provider content"
+	);
+	assert!(
+		markup.value.contains("```"),
+		"hover should render content in a code block"
+	);
 }
 
 // ===========================================================================
@@ -3439,18 +3467,15 @@ fn hover_consumer_shows_provider_source_path() {
 
 	assert!(hover.is_some());
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Provider source:"),
-			"should show provider source label"
-		);
-		assert!(
-			markup.value.contains("template.t.md"),
-			"should show provider file path"
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Provider source:"),
+		"should show provider source label"
+	);
+	assert!(
+		markup.value.contains("template.t.md"),
+		"should show provider file path"
+	);
 }
 
 // Note: rescan_project_with_valid_project_populates_state is already tested
@@ -3496,6 +3521,7 @@ Bye
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Position on line 8 "Some text between blocks." — not in any block's opening.
@@ -3574,6 +3600,7 @@ Old farewell
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Use a range that spans the entire document.
@@ -3595,15 +3622,7 @@ Old farewell
 		"expected 2 code actions (one per stale block)"
 	);
 
-	let titles: Vec<String> = actions
-		.iter()
-		.map(|a| {
-			match a {
-				CodeActionOrCommand::CodeAction(ca) => ca.title.clone(),
-				CodeActionOrCommand::Command(cmd) => cmd.title.clone(),
-			}
-		})
-		.collect();
+	let titles: Vec<String> = actions.iter().map(|a| a.title.clone()).collect();
 	assert!(
 		titles.iter().any(|t| t.contains("greeting")),
 		"expected greeting code action"
@@ -3665,6 +3684,7 @@ fn completion_inside_provider_tag_context() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -3721,6 +3741,7 @@ fn completion_inside_close_tag_context() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -3761,6 +3782,7 @@ fn code_action_skips_provider_blocks() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = &blocks[0];
@@ -3800,6 +3822,7 @@ fn rescan_project_with_valid_project_populates_state() {
 		root: Some(root.to_path_buf()),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	state.rescan_project();
@@ -3837,6 +3860,7 @@ fn rescan_project_with_invalid_config_prints_error_but_does_not_panic() {
 		root: Some(root.to_path_buf()),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Should not panic — the error is printed to stderr.
@@ -3873,6 +3897,7 @@ fn rescan_project_with_data_from_config() {
 		root: Some(root.to_path_buf()),
 		documents: HashMap::new(),
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	state.rescan_project();
@@ -3911,6 +3936,7 @@ fn update_document_in_project_non_file_uri_is_noop() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	// Should not panic; should be a no-op because untitled: URI has no file path.
@@ -3982,6 +4008,7 @@ fn diagnostics_consumer_render_failure_is_an_error() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), data),
+		..Default::default()
 	};
 
 	// `mdt update` skips a consumer whose provider fails to render, so the
@@ -4049,6 +4076,7 @@ fn hover_consumer_with_render_template_failure_shows_the_error() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), data),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -4061,31 +4089,28 @@ fn hover_consumer_with_render_template_failure_shows_the_error() {
 
 	assert!(hover.is_some(), "expected hover result");
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Consumer block"),
-			"expected 'Consumer block' in hover, got: {}",
-			markup.value
-		);
-		assert!(
-			markup.value.contains("greeting"),
-			"expected 'greeting' in hover, got: {}",
-			markup.value
-		);
-		// The raw template is never shown as if it were the rendered output.
-		assert!(
-			markup.value.contains("*Failed to render provider:*"),
-			"expected the render error in hover, got: {}",
-			markup.value
-		);
-		assert!(
-			!markup.value.contains("{{ broken"),
-			"expected no raw template in hover, got: {}",
-			markup.value
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Consumer block"),
+		"expected 'Consumer block' in hover, got: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("greeting"),
+		"expected 'greeting' in hover, got: {}",
+		markup.value
+	);
+	// The raw template is never shown as if it were the rendered output.
+	assert!(
+		markup.value.contains("*Failed to render provider:*"),
+		"expected the render error in hover, got: {}",
+		markup.value
+	);
+	assert!(
+		!markup.value.contains("{{ broken"),
+		"expected no raw template in hover, got: {}",
+		markup.value
+	);
 }
 
 // ---- Code Actions: render_template failure path ----
@@ -4137,6 +4162,7 @@ fn code_action_not_offered_when_provider_fails_to_render() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), data),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -4203,6 +4229,7 @@ fn diagnostics_stale_consumer_with_transformers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &consumer_uri);
@@ -4254,6 +4281,7 @@ fn hover_provider_with_zero_consumers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -4261,28 +4289,25 @@ fn hover_provider_with_zero_consumers() {
 
 	assert!(hover.is_some());
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Provider block"),
-			"expected 'Provider block' in hover"
-		);
-		assert!(
-			markup.value.contains("0 consumer(s)"),
-			"expected '0 consumer(s)' in hover, got: {}",
-			markup.value
-		);
-		// When no consumers, should NOT contain "Consumers in:" section.
-		assert!(
-			!markup.value.contains("Consumers in:"),
-			"should not list consumers when there are none"
-		);
-		assert!(
-			markup.value.contains("Hello!"),
-			"expected provider content in hover"
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Provider block"),
+		"expected 'Provider block' in hover"
+	);
+	assert!(
+		markup.value.contains("0 consumer(s)"),
+		"expected '0 consumer(s)' in hover, got: {}",
+		markup.value
+	);
+	// When no consumers, should NOT contain "Consumers in:" section.
+	assert!(
+		!markup.value.contains("Consumers in:"),
+		"should not list consumers when there are none"
+	);
+	assert!(
+		markup.value.contains("Hello!"),
+		"expected provider content in hover"
+	);
 }
 
 // ---- Document Symbols: provider block uses CLASS kind ----
@@ -4308,6 +4333,7 @@ fn document_symbols_provider_block_has_class_kind() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let symbols = compute_document_symbols(&state, &uri);
@@ -4339,6 +4365,7 @@ fn document_symbols_consumer_block_has_variable_kind() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let symbols = compute_document_symbols(&state, &uri);
@@ -4403,6 +4430,7 @@ fn diagnostics_provider_with_consumers_no_unused_warning() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -4466,6 +4494,7 @@ fn diagnostics_stale_consumer_with_successful_template_rendering() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), data),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &consumer_uri);
@@ -4537,6 +4566,7 @@ fn hover_consumer_with_transformers_shows_transformed_content() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -4549,26 +4579,23 @@ fn hover_consumer_with_transformers_shows_transformed_content() {
 
 	assert!(hover.is_some(), "expected hover result");
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Transformers"),
-			"expected 'Transformers' section, got: {}",
-			markup.value
-		);
-		assert!(
-			markup.value.contains("trim"),
-			"expected 'trim' in transformers, got: {}",
-			markup.value
-		);
-		// The trimmed content should appear in the preview.
-		assert!(
-			markup.value.contains("Hello world!"),
-			"expected trimmed content in hover preview, got: {}",
-			markup.value
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Transformers"),
+		"expected 'Transformers' section, got: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("trim"),
+		"expected 'trim' in transformers, got: {}",
+		markup.value
+	);
+	// The trimmed content should appear in the preview.
+	assert!(
+		markup.value.contains("Hello world!"),
+		"expected trimmed content in hover preview, got: {}",
+		markup.value
+	);
 }
 
 // ---- Completion: multiple providers ----
@@ -4629,6 +4656,7 @@ fn completion_lists_all_providers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = Position {
@@ -4696,6 +4724,7 @@ fn code_action_with_successful_template_rendering() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), data),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -4714,9 +4743,7 @@ fn code_action_with_successful_template_rendering() {
 		"expected code action for stale consumer with rendered template"
 	);
 
-	let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
-		panic!("expected CodeAction")
-	};
+	let action = &actions[0];
 
 	assert!(action.title.contains("Update block"));
 	assert!(action.title.contains("version"));
@@ -4781,6 +4808,7 @@ fn hover_provider_shows_raw_content_with_template_syntax() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -4788,20 +4816,17 @@ fn hover_provider_shows_raw_content_with_template_syntax() {
 
 	assert!(hover.is_some());
 
-	if let HoverContents::Markup(markup) = &hover.unwrap().contents {
-		assert!(
-			markup.value.contains("Provider block"),
-			"expected 'Provider block' header"
-		);
-		// Provider hover shows raw content (not rendered).
-		assert!(
-			markup.value.contains("pkg.version"),
-			"expected raw template syntax in provider hover, got: {}",
-			markup.value
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.unwrap().contents;
+	assert!(
+		markup.value.contains("Provider block"),
+		"expected 'Provider block' header"
+	);
+	// Provider hover shows raw content (not rendered).
+	assert!(
+		markup.value.contains("pkg.version"),
+		"expected raw template syntax in provider hover, got: {}",
+		markup.value
+	);
 }
 
 // ---- Multiple blocks in same document ----
@@ -4848,6 +4873,7 @@ fn diagnostics_multiple_blocks_mixed_states() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let diagnostics = compute_diagnostics(&state, &uri);
@@ -4891,6 +4917,7 @@ fn update_document_in_project_provider_in_non_template_file_not_registered() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	state.update_document_in_project(&uri);
@@ -4926,6 +4953,7 @@ fn document_symbols_multiple_blocks_correct_ranges() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let symbols = compute_document_symbols(&state, &uri);
@@ -5010,6 +5038,7 @@ fn make_args_test_state(consumer_arg: &str, consumer_body: &str) -> (WorkspaceSt
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	(state, consumer_uri)
@@ -5064,32 +5093,29 @@ fn hover_on_consumer_with_block_arguments_shows_rendered_content() {
 	assert!(hover.is_some());
 	let hover = hover.unwrap();
 
-	if let HoverContents::Markup(markup) = &hover.contents {
-		assert!(
-			markup.value.contains("Consumer block"),
-			"expected 'Consumer block' in hover: {}",
-			markup.value
-		);
-		assert!(
-			markup.value.contains("badges"),
-			"expected block name 'badges' in hover: {}",
-			markup.value
-		);
-		// The hover should show rendered content with the consumer argument
-		// interpolated, not the raw template variable.
-		assert!(
-			markup.value.contains("mdt_core"),
-			"expected rendered argument 'mdt_core' in hover content: {}",
-			markup.value
-		);
-		assert!(
-			!markup.value.contains("{{ crate_name }}"),
-			"template variable should be interpolated in hover content: {}",
-			markup.value
-		);
-	} else {
-		panic!("expected Markup hover contents");
-	}
+	let markup = &hover.contents;
+	assert!(
+		markup.value.contains("Consumer block"),
+		"expected 'Consumer block' in hover: {}",
+		markup.value
+	);
+	assert!(
+		markup.value.contains("badges"),
+		"expected block name 'badges' in hover: {}",
+		markup.value
+	);
+	// The hover should show rendered content with the consumer argument
+	// interpolated, not the raw template variable.
+	assert!(
+		markup.value.contains("mdt_core"),
+		"expected rendered argument 'mdt_core' in hover content: {}",
+		markup.value
+	);
+	assert!(
+		!markup.value.contains("{{ crate_name }}"),
+		"template variable should be interpolated in hover content: {}",
+		markup.value
+	);
 }
 
 #[test]
@@ -5110,9 +5136,7 @@ fn code_action_for_stale_consumer_with_block_arguments() {
 	let actions = compute_code_actions(&state, &uri, range);
 	assert!(!actions.is_empty(), "expected at least one code action");
 
-	let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
-		panic!("expected CodeAction")
-	};
+	let action = &actions[0];
 
 	assert!(action.title.contains("Update block"));
 	assert!(action.title.contains("badges"));
@@ -5242,6 +5266,7 @@ fn references_from_provider_returns_provider_and_consumers() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let position = to_lsp_position(&provider_block.opening.start);
@@ -5311,6 +5336,7 @@ fn references_consumer_without_provider_returns_only_consumer() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -5349,6 +5375,7 @@ fn prepare_rename_on_consumer_returns_name_range() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -5360,17 +5387,13 @@ fn prepare_rename_on_consumer_returns_name_range() {
 
 	assert!(result.is_some(), "expected prepare rename result");
 
-	match result.unwrap() {
-		PrepareRenameResponse::Range(range) => {
-			// The name "greeting" in `<!-- {=greeting} -->` starts after
-			// `<!-- {=` (7 chars) and spans 8 chars.
-			assert_eq!(range.start.line, 0);
-			assert_eq!(range.start.character, 7);
-			assert_eq!(range.end.line, 0);
-			assert_eq!(range.end.character, 15);
-		}
-		other => panic!("expected Range response, got: {other:?}"),
-	}
+	let range = result.unwrap();
+	// The name "greeting" in `<!-- {=greeting} -->` starts after
+	// `<!-- {=` (7 chars) and spans 8 chars.
+	assert_eq!(range.start.line, 0);
+	assert_eq!(range.start.character, 7);
+	assert_eq!(range.end.line, 0);
+	assert_eq!(range.end.character, 15);
 }
 
 #[test]
@@ -5395,6 +5418,7 @@ fn prepare_rename_on_provider_returns_name_range() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(HashMap::new(), Vec::new(), HashMap::new()),
+		..Default::default()
 	};
 
 	let block = provider_blocks
@@ -5406,17 +5430,13 @@ fn prepare_rename_on_provider_returns_name_range() {
 
 	assert!(result.is_some(), "expected prepare rename result");
 
-	match result.unwrap() {
-		PrepareRenameResponse::Range(range) => {
-			// The name "myBlock" in `<!-- {@myBlock} -->` starts after
-			// `<!-- {@` (7 chars) and spans 7 chars.
-			assert_eq!(range.start.line, 0);
-			assert_eq!(range.start.character, 7);
-			assert_eq!(range.end.line, 0);
-			assert_eq!(range.end.character, 14);
-		}
-		other => panic!("expected Range response, got: {other:?}"),
-	}
+	let range = result.unwrap();
+	// The name "myBlock" in `<!-- {@myBlock} -->` starts after
+	// `<!-- {@` (7 chars) and spans 7 chars.
+	assert_eq!(range.start.line, 0);
+	assert_eq!(range.start.character, 7);
+	assert_eq!(range.end.line, 0);
+	assert_eq!(range.end.character, 14);
 }
 
 #[test]
@@ -5497,6 +5517,7 @@ fn rename_consumer_renames_both_tags_in_open_document() {
 		root: Some(PathBuf::from("/tmp/test")),
 		documents,
 		ctx: project_context(providers, consumers, HashMap::new()),
+		..Default::default()
 	};
 
 	let block = consumer_blocks
@@ -5992,21 +6013,13 @@ fn language_server_initialize_sets_workspace_root_and_capabilities() {
 
 	let result = service
 		.inner()
-		.initialize(InitializeParams {
-			workspace_folders: Some(vec![WorkspaceFolder {
-				uri: root_uri.clone(),
-				name: "tmp".to_string(),
-			}]),
-			..Default::default()
-		})
+		.initialize(&[WorkspaceFolder {
+			uri: root_uri.clone(),
+			name: "tmp".to_string(),
+		}])
 		.unwrap_or_else(|e| panic!("initialize: {e:?}"));
 
-	assert_eq!(
-		result.capabilities.text_document_sync,
-		Some(TextDocumentSyncCapability::Kind(
-			TextDocumentSyncKind::INCREMENTAL,
-		))
-	);
+	assert_eq!(result["capabilities"]["textDocumentSync"], 2);
 	assert_eq!(
 		service.inner().read_state().root,
 		Some(tmp.path().to_path_buf())
@@ -6020,14 +6033,7 @@ fn language_server_did_open_tracks_document_state() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	let content = "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string();
 
-	service.inner().did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "markdown".to_string(),
-			version: 1,
-			text: content.clone(),
-		},
-	});
+	service.inner().did_open(&uri, content.clone());
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -6044,24 +6050,19 @@ fn language_server_did_change_uses_last_change_for_untracked_documents() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service.inner().did_change(DidChangeTextDocumentParams {
-		text_document: VersionedTextDocumentIdentifier {
-			uri: uri.clone(),
-			version: 2,
-		},
-		content_changes: vec![
+	service.inner().did_change(
+		&uri,
+		vec![
 			TextDocumentContentChangeEvent {
 				range: None,
-				range_length: None,
 				text: "ignored".to_string(),
 			},
 			TextDocumentContentChangeEvent {
 				range: None,
-				range_length: None,
 				text: "<!-- {=greeting} -->\n\nupdated\n\n<!-- {/greeting} -->\n".to_string(),
 			},
 		],
-	});
+	);
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -6077,17 +6078,11 @@ fn language_server_did_close_removes_document_state() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service.inner().did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "markdown".to_string(),
-			version: 1,
-			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-		},
-	});
-	service.inner().did_close(DidCloseTextDocumentParams {
-		text_document: TextDocumentIdentifier { uri: uri.clone() },
-	});
+	service.inner().did_open(
+		&uri,
+		"<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+	);
+	service.inner().did_close(uri.clone());
 
 	assert!(!service.inner().read_state().documents.contains_key(&uri));
 }
@@ -6171,9 +6166,7 @@ fn hover_inline_block_shows_rendered_content() {
 		.unwrap_or_else(|| panic!("expected inline block"));
 	let hover = compute_hover(&state, &uri, to_lsp_position(&block.opening.start))
 		.unwrap_or_else(|| panic!("expected hover result"));
-	let HoverContents::Markup(markup) = hover.contents else {
-		panic!("expected markdown hover");
-	};
+	let markup = &hover.contents;
 
 	assert!(markup.value.contains("**Inline block:** `version`"));
 	assert!(markup.value.contains("**Template:** `{{ pkg.version }}`"));
@@ -6194,9 +6187,7 @@ fn hover_inline_block_reports_missing_template_argument() {
 		.unwrap_or_else(|| panic!("expected inline block"));
 	let hover = compute_hover(&state, &uri, to_lsp_position(&block.opening.start))
 		.unwrap_or_else(|| panic!("expected hover result"));
-	let HoverContents::Markup(markup) = hover.contents else {
-		panic!("expected markdown hover");
-	};
+	let markup = &hover.contents;
 
 	assert!(markup.value.contains("Missing inline template argument"));
 }
@@ -6226,12 +6217,11 @@ fn hover_inline_block_lists_transformers() {
 			}],
 			HashMap::from([("pkg".to_string(), serde_json::json!({"version": " 1.2.3 "}))]),
 		),
+		..Default::default()
 	};
 	let hover = compute_hover(&state, &uri, to_lsp_position(&block.opening.start))
 		.unwrap_or_else(|| panic!("expected hover result"));
-	let HoverContents::Markup(markup) = hover.contents else {
-		panic!("expected markdown hover");
-	};
+	let markup = &hover.contents;
 
 	assert!(markup.value.contains("**Transformers:** trim"));
 }
@@ -6254,9 +6244,7 @@ fn hover_inline_block_reports_render_errors() {
 		.unwrap_or_else(|| panic!("expected inline block"));
 	let hover = compute_hover(&state, &uri, to_lsp_position(&block.opening.start))
 		.unwrap_or_else(|| panic!("expected hover result"));
-	let HoverContents::Markup(markup) = hover.contents else {
-		panic!("expected markdown hover");
-	};
+	let markup = &hover.contents;
 
 	assert!(markup.value.contains("Failed to render inline template"));
 }
@@ -6284,9 +6272,7 @@ fn code_action_for_stale_inline_block_updates_rendered_content() {
 
 	let actions = compute_code_actions(&state, &uri, range);
 	assert_eq!(actions.len(), 1);
-	let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
-		panic!("expected inline code action");
-	};
+	let action = &actions[0];
 	let edit = action
 		.edit
 		.as_ref()
@@ -6346,6 +6332,7 @@ fn references_from_inline_returns_other_inline_blocks() {
 			],
 			HashMap::from([("pkg".to_string(), serde_json::json!({"version": "1.2.3"}))]),
 		),
+		..Default::default()
 	};
 
 	let locations = compute_references(&state, &uri_a, to_lsp_position(&inline_a.opening.start))
@@ -6412,6 +6399,7 @@ fn rename_reads_unopened_provider_and_consumer_files_from_disk() {
 			],
 			HashMap::new(),
 		),
+		..Default::default()
 	};
 
 	let edit = compute_rename(
@@ -6430,7 +6418,7 @@ fn rename_reads_unopened_provider_and_consumer_files_from_disk() {
 #[test]
 fn language_server_initialized_completes_without_error() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
-	service.inner().initialized(InitializedParams {});
+	service.inner().initialized();
 }
 
 #[test]
@@ -6439,20 +6427,13 @@ fn language_server_did_change_applies_incremental_edits() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service.inner().did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "markdown".to_string(),
-			version: 1,
-			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-		},
-	});
-	service.inner().did_change(DidChangeTextDocumentParams {
-		text_document: VersionedTextDocumentIdentifier {
-			uri: uri.clone(),
-			version: 2,
-		},
-		content_changes: vec![TextDocumentContentChangeEvent {
+	service.inner().did_open(
+		&uri,
+		"<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+	);
+	service.inner().did_change(
+		&uri,
+		vec![TextDocumentContentChangeEvent {
 			range: Some(Range {
 				start: Position {
 					line: 2,
@@ -6463,10 +6444,9 @@ fn language_server_did_change_applies_incremental_edits() {
 					character: 5,
 				},
 			}),
-			range_length: None,
 			text: "updated".to_string(),
 		}],
-	});
+	);
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -6483,25 +6463,17 @@ fn language_server_did_change_full_replaces_tracked_document() {
 	let uri = test_uri(&doc_path);
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 
-	service.inner().did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "markdown".to_string(),
-			version: 1,
-			text: "<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
-		},
-	});
-	service.inner().did_change(DidChangeTextDocumentParams {
-		text_document: VersionedTextDocumentIdentifier {
-			uri: uri.clone(),
-			version: 2,
-		},
-		content_changes: vec![TextDocumentContentChangeEvent {
+	service.inner().did_open(
+		&uri,
+		"<!-- {=greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string(),
+	);
+	service.inner().did_change(
+		&uri,
+		vec![TextDocumentContentChangeEvent {
 			range: None,
-			range_length: None,
 			text: "<!-- {=greeting} -->\n\nreplacement\n\n<!-- {/greeting} -->\n".to_string(),
 		}],
-	});
+	);
 
 	let state = service.inner().read_state();
 	let doc = state
@@ -6518,18 +6490,8 @@ fn language_server_did_save_updates_template_provider_state() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	let content = "<!-- {@greeting} -->\n\nhello\n\n<!-- {/greeting} -->\n".to_string();
 
-	service.inner().did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "markdown".to_string(),
-			version: 1,
-			text: content,
-		},
-	});
-	service.inner().did_save(DidSaveTextDocumentParams {
-		text_document: TextDocumentIdentifier { uri: uri.clone() },
-		text: None,
-	});
+	service.inner().did_open(&uri, content);
+	service.inner().did_save(&uri);
 
 	let state = service.inner().read_state();
 	assert!(state.ctx.project.providers.contains_key("greeting"));
@@ -6553,10 +6515,7 @@ fn language_server_did_save_rescans_when_config_changes() {
 	let (service, _) = LspService::new(MdtLanguageServer::new);
 	service.inner().write_state().root = Some(tmp.path().to_path_buf());
 
-	service.inner().did_save(DidSaveTextDocumentParams {
-		text_document: TextDocumentIdentifier { uri: config_uri },
-		text: None,
-	});
+	service.inner().did_save(&config_uri);
 
 	let state = service.inner().read_state();
 	assert!(state.ctx.project.providers.contains_key("greeting"));
@@ -6587,13 +6546,7 @@ fn language_server_request_wrappers_delegate_to_core_handlers() {
 	assert!(
 		service
 			.inner()
-			.hover(HoverParams {
-				text_document_position_params: TextDocumentPositionParams {
-					text_document: TextDocumentIdentifier { uri: uri.clone() },
-					position,
-				},
-				work_done_progress_params: WorkDoneProgressParams::default(),
-			})
+			.hover(&uri, position)
 			.unwrap_or_else(|e| panic!("hover: {e:?}"))
 			.is_some()
 	);
@@ -6614,71 +6567,44 @@ fn language_server_request_wrappers_delegate_to_core_handlers() {
 			Vec::new(),
 			HashMap::new(),
 		),
+		..Default::default()
 	};
 	*service.inner().write_state() = completion_state;
-	assert!(matches!(
+	assert!(
 		service
 			.inner()
-			.completion(CompletionParams {
-				text_document_position: TextDocumentPositionParams {
-					text_document: TextDocumentIdentifier {
-						uri: completion_uri.clone(),
-					},
-					position: Position {
-						line: 0,
-						character: 9,
-					},
+			.completion(
+				&completion_uri,
+				Position {
+					line: 0,
+					character: 9,
 				},
-				work_done_progress_params: WorkDoneProgressParams::default(),
-				partial_result_params: PartialResultParams::default(),
-				context: None,
-			})
-			.unwrap_or_else(|e| panic!("completion: {e:?}")),
-		Some(CompletionResponse::Array(_))
-	));
+			)
+			.unwrap_or_else(|e| panic!("completion: {e:?}"))
+			.is_some()
+	);
 	*service.inner().write_state() = make_test_state("Hello world!", "Old content").0;
 
 	assert!(
 		service
 			.inner()
-			.goto_definition(GotoDefinitionParams {
-				text_document_position_params: TextDocumentPositionParams {
-					text_document: TextDocumentIdentifier { uri: uri.clone() },
-					position,
-				},
-				work_done_progress_params: WorkDoneProgressParams::default(),
-				partial_result_params: PartialResultParams::default(),
-			})
+			.goto_definition(&uri, position)
 			.unwrap_or_else(|e| panic!("goto_definition: {e:?}"))
 			.is_some()
 	);
 
-	assert!(matches!(
+	assert!(
 		service
 			.inner()
-			.document_symbol(DocumentSymbolParams {
-				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				work_done_progress_params: WorkDoneProgressParams::default(),
-				partial_result_params: PartialResultParams::default(),
-			})
-			.unwrap_or_else(|e| panic!("document_symbol: {e:?}")),
-		Some(DocumentSymbolResponse::Nested(_))
-	));
+			.document_symbol(&uri)
+			.unwrap_or_else(|e| panic!("document_symbol: {e:?}"))
+			.is_some()
+	);
 
 	assert!(
 		service
 			.inner()
-			.code_action(CodeActionParams {
-				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				range,
-				context: CodeActionContext {
-					diagnostics: Vec::new(),
-					only: None,
-					trigger_kind: None,
-				},
-				work_done_progress_params: WorkDoneProgressParams::default(),
-				partial_result_params: PartialResultParams::default(),
-			})
+			.code_action(&uri, range)
 			.unwrap_or_else(|e| panic!("code_action: {e:?}"))
 			.is_some()
 	);
@@ -6686,17 +6612,7 @@ fn language_server_request_wrappers_delegate_to_core_handlers() {
 	assert!(
 		service
 			.inner()
-			.references(ReferenceParams {
-				text_document_position: TextDocumentPositionParams {
-					text_document: TextDocumentIdentifier { uri: uri.clone() },
-					position,
-				},
-				work_done_progress_params: WorkDoneProgressParams::default(),
-				partial_result_params: PartialResultParams::default(),
-				context: ReferenceContext {
-					include_declaration: true,
-				},
-			})
+			.references(&uri, position)
 			.unwrap_or_else(|e| panic!("references: {e:?}"))
 			.is_some()
 	);
@@ -6704,10 +6620,7 @@ fn language_server_request_wrappers_delegate_to_core_handlers() {
 	assert!(
 		service
 			.inner()
-			.prepare_rename(TextDocumentPositionParams {
-				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				position,
-			})
+			.prepare_rename(&uri, position)
 			.unwrap_or_else(|e| panic!("prepare_rename: {e:?}"))
 			.is_some()
 	);
@@ -6715,14 +6628,7 @@ fn language_server_request_wrappers_delegate_to_core_handlers() {
 	assert!(
 		service
 			.inner()
-			.rename(RenameParams {
-				text_document_position: TextDocumentPositionParams {
-					text_document: TextDocumentIdentifier { uri: uri.clone() },
-					position,
-				},
-				new_name: "salutation".to_string(),
-				work_done_progress_params: WorkDoneProgressParams::default(),
-			})
+			.rename(&uri, position, "salutation")
 			.unwrap_or_else(|e| panic!("rename: {e:?}"))
 			.is_some()
 	);
@@ -6793,8 +6699,8 @@ fn whole_document() -> Range {
 }
 
 /// The single edit of the single code action offered for `uri`.
-fn single_code_action_edit(actions: &[CodeActionOrCommand], uri: &Uri) -> TextEdit {
-	let [CodeActionOrCommand::CodeAction(action)] = actions else {
+fn single_code_action_edit(actions: &[CodeAction], uri: &Uri) -> TextEdit {
+	let [action] = actions else {
 		panic!("expected one code action, got: {actions:?}");
 	};
 	let edits = action
@@ -7050,7 +6956,7 @@ fn serve_io_handles_content_length_lsp_session() {
 		"jsonrpc": "2.0",
 		"id": 1,
 		"method": "initialize",
-		"params": { "workspaceFolders": [{ "uri": root_uri, "name": "tmp" }] }
+		"params": { "workspaceFolders": [{ "uri": root_uri.as_str(), "name": "tmp" }] }
 	})));
 	input.extend(frame(&serde_json::json!({
 		"jsonrpc": "2.0",
@@ -7062,7 +6968,7 @@ fn serve_io_handles_content_length_lsp_session() {
 		"method": "textDocument/didOpen",
 		"params": {
 			"textDocument": {
-				"uri": readme_uri,
+				"uri": readme_uri.as_str(),
 				"languageId": "markdown",
 				"version": 1,
 				"text": readme_text
@@ -7171,6 +7077,7 @@ fn namespace_mounted_provider_lsp_navigation_completions_and_rename() {
 		root: Some(root.to_path_buf()),
 		documents: HashMap::new(),
 		ctx: empty_project_context(),
+		..Default::default()
 	};
 	state.rescan_project();
 
@@ -7215,9 +7122,7 @@ fn namespace_mounted_provider_lsp_navigation_completions_and_rename() {
 		},
 	)
 	.unwrap_or_else(|| panic!("expected hover"));
-	let HoverContents::Markup(markup) = hover.contents else {
-		panic!("expected markup hover");
-	};
+	let markup = &hover.contents;
 	assert!(
 		markup.value.contains("Install mdt CLI"),
 		"hover: {}",
@@ -7310,3 +7215,383 @@ fn namespace_mounted_provider_lsp_navigation_completions_and_rename() {
 		"rename must refuse remote providers"
 	);
 }
+
+#[test]
+fn serve_io_exercises_all_lsp_requests_notifications_and_errors() {
+	use std::io::Cursor;
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
+	#[derive(Clone, Default)]
+	struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+	impl std::io::Write for SharedBuf {
+		fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+			self.0
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.extend_from_slice(buf);
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	fn frame(val: &JsonValue) -> Vec<u8> {
+		let body = serde_json::to_vec(val).unwrap_or_else(|e| panic!("encode: {e}"));
+		let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+		out.extend_from_slice(&body);
+		out
+	}
+
+	let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	let template_path = tmp.path().join("template.t.md");
+	let template_text = "<!-- {@greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n";
+	std::fs::write(&template_path, template_text).unwrap_or_else(|e| panic!("write template: {e}"));
+	let readme_path = tmp.path().join("readme.md");
+	let readme_text = "<!-- {=greeting} -->\n\nStale!\n\n<!-- {/greeting} -->\n";
+	std::fs::write(&readme_path, readme_text).unwrap_or_else(|e| panic!("write readme: {e}"));
+
+	let root_uri = test_uri(tmp.path());
+	let readme_uri = test_uri(&readme_path);
+
+	let mut input = Vec::new();
+	// 1. Initialize
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 1,
+		"method": "initialize",
+		"params": { "workspaceFolders": [{ "uri": root_uri.as_str(), "name": "tmp" }] }
+	})));
+	// 2. Open readme
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "textDocument/didOpen",
+		"params": {
+			"textDocument": {
+				"uri": readme_uri.as_str(),
+				"languageId": "markdown",
+				"version": 1,
+				"text": readme_text
+			}
+		}
+	})));
+	// 3. Hover
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 2,
+		"method": "textDocument/hover",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 0, "character": 8 }
+		}
+	})));
+	// 4. Definition
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 3,
+		"method": "textDocument/definition",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 0, "character": 8 }
+		}
+	})));
+	// 5. Document symbols
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 4,
+		"method": "textDocument/documentSymbol",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() }
+		}
+	})));
+	// 6. Code action
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 5,
+		"method": "textDocument/codeAction",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"range": {
+				"start": { "line": 0, "character": 0 },
+				"end": { "line": 4, "character": 20 }
+			},
+			"context": { "diagnostics": [] }
+		}
+	})));
+	// 7. References
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 6,
+		"method": "textDocument/references",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 0, "character": 8 },
+			"context": { "includeDeclaration": true }
+		}
+	})));
+	// 8. Prepare rename
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 7,
+		"method": "textDocument/prepareRename",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 0, "character": 8 }
+		}
+	})));
+	// 9. Rename
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 8,
+		"method": "textDocument/rename",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 0, "character": 8 },
+			"newName": "salutation"
+		}
+	})));
+	// 10. Incremental didChange to trigger completion after `{=`
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "textDocument/didChange",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str(), "version": 2 },
+			"contentChanges": [{
+				"range": {
+					"start": { "line": 2, "character": 0 },
+					"end": { "line": 2, "character": 6 }
+				},
+				"text": "<!-- {="
+			}]
+		}
+	})));
+	// 11. Completion
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 9,
+		"method": "textDocument/completion",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 2, "character": 7 }
+		}
+	})));
+	// 12. Invalid params -> -32602
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 10,
+		"method": "textDocument/hover",
+		"params": {}
+	})));
+	// 13. Unknown method -> -32601
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 11,
+		"method": "workspace/nonExistent",
+		"params": {}
+	})));
+	// 14. didSave & didClose
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "textDocument/didSave",
+		"params": { "textDocument": { "uri": readme_uri.as_str() } }
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "textDocument/didClose",
+		"params": { "textDocument": { "uri": readme_uri.as_str() } }
+	})));
+	// 15. Shutdown, post-shutdown request -> -32600, exit
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 12,
+		"method": "shutdown"
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"id": 13,
+		"method": "textDocument/hover",
+		"params": {
+			"textDocument": { "uri": readme_uri.as_str() },
+			"position": { "line": 0, "character": 8 }
+		}
+	})));
+	input.extend(frame(&serde_json::json!({
+		"jsonrpc": "2.0",
+		"method": "exit"
+	})));
+
+	let shared = SharedBuf::default();
+	serve_io(Cursor::new(input), shared.clone());
+
+	let bytes = shared
+		.0
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.clone();
+	let mut cursor = Cursor::new(bytes);
+	let mut frames: Vec<JsonValue> = Vec::new();
+	loop {
+		let mut line = String::new();
+		let mut content_len = None;
+		loop {
+			line.clear();
+			let n = std::io::BufRead::read_line(&mut cursor, &mut line)
+				.unwrap_or_else(|e| panic!("read header: {e}"));
+			if n == 0 {
+				break;
+			}
+			let t = line.trim();
+			if t.is_empty() {
+				break;
+			}
+			if let Some((_, v)) = t.split_once(':') {
+				content_len = v.trim().parse::<usize>().ok();
+			}
+		}
+		let Some(len) = content_len else {
+			break;
+		};
+		let mut body = vec![0u8; len];
+		std::io::Read::read_exact(&mut cursor, &mut body)
+			.unwrap_or_else(|e| panic!("read body: {e}"));
+		frames
+			.push(serde_json::from_slice(&body).unwrap_or_else(|e| panic!("parse response: {e}")));
+	}
+
+	let by_id = |id: u64| {
+		frames
+			.iter()
+			.find(|f| f.get("id") == Some(&serde_json::json!(id)))
+			.unwrap_or_else(|| panic!("missing response for id {id}: {frames:?}"))
+	};
+
+	// Hover returns markdown MarkupContent
+	assert_eq!(by_id(2)["result"]["contents"]["kind"], "markdown");
+	assert!(
+		by_id(2)["result"]["contents"]["value"]
+			.as_str()
+			.is_some_and(|v| v.contains("Hello!"))
+	);
+	// Definition returns Location pointing at template.t.md
+	assert!(
+		by_id(3)["result"]["uri"]
+			.as_str()
+			.is_some_and(|u| u.ends_with("template.t.md"))
+	);
+	// DocumentSymbol uses camelCase selectionRange
+	assert_eq!(by_id(4)["result"][0]["name"], "=greeting");
+	assert!(by_id(4)["result"][0]["selectionRange"].is_object());
+	// CodeAction returns quickfix with edit.changes
+	assert_eq!(by_id(5)["result"][0]["kind"], "quickfix");
+	assert!(by_id(5)["result"][0]["edit"]["changes"][readme_uri.as_str()][0]["newText"].is_string());
+	// References returns provider + consumer
+	assert_eq!(
+		by_id(6)["result"].as_array().map(Vec::len),
+		Some(2),
+		"refs: {:?}",
+		by_id(6)
+	);
+	// PrepareRename returns Range directly
+	assert_eq!(by_id(7)["result"]["start"]["character"], 7);
+	assert_eq!(by_id(7)["result"]["end"]["character"], 15);
+	// Rename returns WorkspaceEdit with changes for both files
+	assert!(by_id(8)["result"]["changes"][readme_uri.as_str()].is_array());
+	// Completion returns greeting with markdown documentation
+	assert_eq!(by_id(9)["result"][0]["label"], "greeting");
+	assert_eq!(by_id(9)["result"][0]["documentation"]["kind"], "markdown");
+	// Error codes
+	assert_eq!(by_id(10)["error"]["code"], -32602);
+	assert_eq!(by_id(11)["error"]["code"], -32601);
+	assert_eq!(by_id(12)["result"], JsonValue::Null);
+	assert_eq!(by_id(13)["error"]["code"], -32600);
+}
+
+#[test]
+fn read_lsp_frame_rejects_oversized_content_length() {
+	use std::io::Cursor;
+
+	let oversized = format!("Content-Length: {}\r\n\r\n{{}}", 65 * 1024 * 1024);
+	let mut cursor = Cursor::new(oversized.into_bytes());
+	let shared: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
+		std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	#[derive(Clone)]
+	struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+	impl std::io::Write for Buf {
+		fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+			self.0
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.extend_from_slice(buf);
+			Ok(buf.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	serve_io(&mut cursor, Buf(std::sync::Arc::clone(&shared)));
+	assert!(
+		shared
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.is_empty(),
+		"oversized frame must terminate session without allocating body"
+	);
+}
+
+#[test]
+fn cached_formatter_pipeline_honors_patterns_and_ignore() {
+	let dir = write_fixture_project(&[
+		(
+			"mdt.toml",
+			"[[formatters]]\ncommand = \"cat\"\npatterns = [\"**/*.md\"]\nignore = [\"unformatted.md\"]\n",
+		),
+		("template.t.md", INSTALL_TEMPLATE),
+		(
+			"readme.md",
+			"<!-- {=installCommand} -->\nold\n<!-- {/installCommand} -->\n",
+		),
+		(
+			"unformatted.md",
+			"<!-- {=installCommand} -->\nold\n<!-- {/installCommand} -->\n",
+		),
+	]);
+
+	let (state, readme_uri) = open_fixture_file(dir.path(), "readme.md");
+	assert!(compute_diagnostics(&state, &readme_uri).is_empty());
+
+	let (state2, unformatted_uri) = open_fixture_file(dir.path(), "unformatted.md");
+	let diags = compute_diagnostics(&state2, &unformatted_uri);
+	assert_eq!(diags.len(), 1);
+	assert!(diags[0].message.contains("out of date"));
+}
+
+#[test]
+fn find_name_range_in_multiline_tag_is_accurate() {
+	let tag = "<!--\n  {=greeting}\n-->";
+	let range = find_name_range_in_tag(
+		tag,
+		Position {
+			line: 10,
+			character: 4,
+		},
+		"greeting",
+	)
+	.unwrap_or_else(|| panic!("expected range"));
+	assert_eq!(
+		range,
+		Range {
+			start: Position {
+				line: 11,
+				character: 4,
+			},
+			end: Position {
+				line: 11,
+				character: 12,
+			},
+		}
+	);
+}
+
