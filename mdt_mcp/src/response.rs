@@ -6,6 +6,7 @@
 //! `error: { code, message, help? }`, so clients that hide JSON-RPC errors from
 //! the model still show it what went wrong.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -200,13 +201,9 @@ impl ToolError {
 
 impl From<MdtError> for ToolError {
 	fn from(error: MdtError) -> Self {
-		use miette::Diagnostic as _;
-
 		Self {
-			code: error
-				.code()
-				.map_or_else(|| "mdt::error".to_string(), |code| code.to_string()),
-			help: error.help().map(|help| help.to_string()),
+			code: error.code().to_string(),
+			help: error.help().map(Cow::into_owned),
 			message: error.to_string(),
 			details: Map::new(),
 		}

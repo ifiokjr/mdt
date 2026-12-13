@@ -4,7 +4,7 @@ version = { workspace = true }
 categories = { workspace = true }
 documentation = "https://docs.rs/mdt_cli"
 edition = { workspace = true }
-include = ["src/**/*.rs", "skill/*.md", "tests/**/*.rs", "Cargo.toml", "readme.md"]
+include = ["build.rs", "src/**/*.rs", "skill/*.md", "tests/**/*.rs", "Cargo.toml", "readme.md"]
 keywords = ["markdown", "templates", "cli"]
 license = { workspace = true }
 readme = "readme.md"
@@ -17,16 +17,10 @@ name = "mdt"
 path = "src/main.rs"
 
 [dependencies]
-clap = { workspace = true, features = ["derive"], default-features = true }
-clap_complete = { workspace = true, default-features = true }
 mdt_core = { workspace = true }
 mdt_lsp = { workspace = true }
 mdt_mcp = { workspace = true }
-miette = { workspace = true, default-features = false }
-notify = { workspace = true, features = ["macos_fsevent"], default-features = true }
-serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = { workspace = true, default-features = true }
-supports-color = { workspace = true, default-features = true }
 
 [dev-dependencies]
 assert_cmd = { workspace = true, default-features = true }

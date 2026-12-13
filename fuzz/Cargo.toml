@@ -13,10 +13,6 @@ libfuzzer-sys = "0.4"
 [dependencies.mdt_core]
 path = "../mdt_core"
 
-[dependencies.toml]
-default-features = false
-version = "^1"
-
 # Detached from the repository workspace so `cargo build --workspace` and the
 # release pipeline never compile the fuzz targets.
 [workspace]

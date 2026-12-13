@@ -1,8 +1,6 @@
-//! Lean diagnostic formatter replacing `miette/fancy` (`GraphicalReportHandler`).
-//!
-//! Renders diagnostics and `MdtError` values in the exact 80-column wrapped
-//! layout previously produced by `miette`, supporting both plain ASCII mode
-//! (when colors are disabled) and ANSI-colored Unicode mode.
+//! Lean 80-column diagnostic formatter for `ProjectDiagnostic` and `MdtError`
+//! values, supporting both plain ASCII mode (when colors are disabled) and
+//! ANSI-colored Unicode mode.
 
 use std::fmt::Write as _;
 
@@ -13,10 +11,9 @@ use mdt_core::project::ProjectDiagnostic;
 const WRAP_WIDTH: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Severity {
+enum Severity {
 	Error,
 	Warning,
-	Advice,
 }
 
 /// Format a `ProjectDiagnostic` for stderr output.
@@ -40,30 +37,17 @@ pub(crate) fn format_project_diagnostic(
 		Some(help.as_str())
 	};
 
-	format_report(
-		Some(diag.kind.code()),
-		severity,
-		&message,
-		help_opt,
-		use_color,
-	)
+	format_report(diag.kind.code(), severity, &message, help_opt, use_color)
 }
 
-/// Format an `MdtError` using its `miette::Diagnostic` metadata (`code`,
-/// `severity`, `help`).
+/// Format an `MdtError` using its error code and optional help text.
 pub(crate) fn format_mdt_error(err: &MdtError, use_color: bool) -> String {
-	let code = miette::Diagnostic::code(err).map(|c| c.to_string());
-	let severity = match miette::Diagnostic::severity(err) {
-		Some(miette::Severity::Warning) => Severity::Warning,
-		Some(miette::Severity::Advice) => Severity::Advice,
-		Some(miette::Severity::Error) | None => Severity::Error,
-	};
 	let message = err.to_string();
-	let help = miette::Diagnostic::help(err).map(|h| h.to_string());
+	let help = err.help();
 
 	format_report(
-		code.as_deref(),
-		severity,
+		err.code(),
+		Severity::Error,
 		&message,
 		help.as_deref(),
 		use_color,
@@ -71,7 +55,7 @@ pub(crate) fn format_mdt_error(err: &MdtError, use_color: bool) -> String {
 }
 
 fn format_report(
-	code: Option<&str>,
+	code: &str,
 	severity: Severity,
 	message: &str,
 	help: Option<&str>,
@@ -79,36 +63,29 @@ fn format_report(
 ) -> String {
 	let mut out = String::with_capacity(128);
 
-	if let Some(code) = code {
-		if use_color {
-			match severity {
-				Severity::Error => {
-					let _ = writeln!(out, "\x1b[31m{code}\x1b[39m");
-				}
-				Severity::Warning => {
-					let _ = writeln!(out, "\x1b[33m{code}\x1b[39m");
-				}
-				Severity::Advice => {
-					let _ = writeln!(out, "\x1b[36m{code}\x1b[39m");
-				}
+	if use_color {
+		match severity {
+			Severity::Error => {
+				let _ = writeln!(out, "\x1b[31m{code}\x1b[39m");
 			}
-		} else {
-			let _ = writeln!(out, "{code}");
+			Severity::Warning => {
+				let _ = writeln!(out, "\x1b[33m{code}\x1b[39m");
+			}
 		}
-		out.push('\n');
+	} else {
+		let _ = writeln!(out, "{code}");
 	}
+	out.push('\n');
 
 	let (first_prefix, first_prefix_width) = if use_color {
 		match severity {
 			Severity::Error => ("  \x1b[31m×\x1b[39m ", 4),
 			Severity::Warning => ("  \x1b[33m⚠\x1b[39m ", 4),
-			Severity::Advice => ("  \x1b[36m☞\x1b[39m ", 4),
 		}
 	} else {
 		match severity {
 			Severity::Error => ("  x ", 4),
 			Severity::Warning => ("  ! ", 4),
-			Severity::Advice => ("  * ", 4),
 		}
 	};
 

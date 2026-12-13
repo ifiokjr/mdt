@@ -1,60 +1,53 @@
-use tracing::debug;
-use tracing::instrument;
-
-use crate::MdtResult;
 use crate::config::CodeBlockFilter;
 use crate::lexer::TagParseOutcome;
-use crate::lexer::memstr;
+use crate::lexer::find_comment_open;
 use crate::lexer::parse_tag_comment;
-use crate::markdown_scanner::HtmlNode;
-use crate::markdown_scanner::scan_source_comments;
+use crate::markdown_scanner::scan_source_comments_from;
 use crate::parser::Block;
-use crate::parser::BlockBuilder;
 use crate::parser::DiagnosticBlockBuilder;
 use crate::parser::ParseDiagnostic;
-
-/// Parse source code content (non-markdown) for mdt blocks by extracting HTML
-/// comments directly from the raw text.
-#[allow(clippy::unnecessary_wraps)]
-#[instrument(skip(content), fields(content_len = content.len()))]
-pub fn parse_source(content: &str) -> MdtResult<Vec<Block>> {
-	debug!("parsing source file");
-	let mut builder = BlockBuilder::new();
-	scan_source_comments(content, |comment, position| {
-		if let TagParseOutcome::Recognized { tag, .. } = parse_tag_comment(comment, position, false)
-		{
-			builder.push_tag(tag);
-		}
-	});
-	Ok(builder.finish_lenient())
-}
 
 /// Parse source code content and return blocks together with diagnostics.
 /// When `filter` is enabled, HTML comments inside fenced code blocks
 /// (within doc comments) are excluded from scanning.
-#[allow(clippy::unnecessary_wraps)]
-#[instrument(skip(content), fields(content_len = content.len()))]
 pub fn parse_source_with_diagnostics(
 	content: &str,
 	filter: &CodeBlockFilter,
-) -> MdtResult<(Vec<Block>, Vec<ParseDiagnostic>)> {
-	debug!("parsing source file with diagnostics");
-	let bytes = content.as_bytes();
-	if memstr(bytes, b"<!--").is_none() {
-		return Ok((Vec::new(), Vec::new()));
-	}
+) -> (Vec<Block>, Vec<ParseDiagnostic>) {
+	let Some(first_open) = find_comment_open(content.as_bytes()) else {
+		crate::mdt_debug!(
+			"parsing source file with diagnostics content_len={}",
+			content.len()
+		);
+		return (Vec::new(), Vec::new());
+	};
+	parse_source_with_diagnostics_from(content, filter, first_open)
+}
 
-	let code_block_ranges = if filter.is_enabled() && memchr::memchr2(b'`', b'~', bytes).is_some() {
+/// Parse source code content starting from a known first `<!--` byte offset
+/// (e.g. when the caller already ran [`find_comment_open`] as a fast-path
+/// check), avoiding a redundant scan from byte 0.
+pub(crate) fn parse_source_with_diagnostics_from(
+	content: &str,
+	filter: &CodeBlockFilter,
+	first_open: usize,
+) -> (Vec<Block>, Vec<ParseDiagnostic>) {
+	crate::mdt_debug!(
+		"parsing source file with diagnostics content_len={}",
+		content.len()
+	);
+
+	let code_block_ranges = if filter.is_enabled() {
 		find_fenced_code_block_ranges(content, filter)
 	} else {
 		Vec::new()
 	};
 
 	let mut builder = DiagnosticBlockBuilder::new();
-	let is_quoted_at = |offset: usize| is_quoted(content, offset);
+	let mut unknown_buf = Vec::new();
 	let mut range_idx = 0usize;
 
-	scan_source_comments(content, |comment, position| {
+	scan_source_comments_from(content, first_open, |comment, position| {
 		if !code_block_ranges.is_empty() {
 			let offset = position.start.offset;
 			while range_idx < code_block_ranges.len() && code_block_ranges[range_idx].end <= offset
@@ -68,14 +61,11 @@ pub fn parse_source_with_diagnostics(
 			}
 		}
 
-		if let TagParseOutcome::Recognized {
-			tag,
-			unknown_transformers,
-		} = parse_tag_comment(comment, position, true)
+		if let TagParseOutcome::Recognized(tag) = parse_tag_comment(comment, Some(&mut unknown_buf))
 		{
-			for unknown_name in unknown_transformers {
+			for unknown_name in unknown_buf.drain(..) {
 				builder.push_diagnostic(ParseDiagnostic::UnknownTransformer {
-					name: unknown_name,
+					name: unknown_name.to_string(),
 					line: position.start.line,
 					column: position.start.column,
 				});
@@ -84,16 +74,16 @@ pub fn parse_source_with_diagnostics(
 			// backtick code span (`"<!-- {/x} -->"`, `'<!-- {/x} -->'`). That
 			// text is not a tag, so it must not fail the check as an unmatched
 			// closing tag.
-			builder.push_tag(tag, Some(&is_quoted_at));
+			builder.push_tag(tag, position, Some(content));
 		}
 	});
 
-	Ok(builder.finish())
+	builder.finish()
 }
 
 /// Whether `offset` sits inside a string literal or an inline code span on
 /// its line: an odd number of `'`, `"`, or backticks precede it.
-fn is_quoted(content: &str, offset: usize) -> bool {
+pub(crate) fn is_quoted(content: &str, offset: usize) -> bool {
 	if offset > content.len() || !content.is_char_boundary(offset) {
 		return false;
 	}
@@ -114,45 +104,46 @@ fn is_quoted(content: &str, offset: usize) -> bool {
 	single % 2 == 1 || double % 2 == 1 || tick % 2 == 1
 }
 
-/// Extract HTML comments (`<!-- ... -->`) from raw text content, returning
-/// [`HtmlNode`]s with exact byte positions.
-pub fn extract_html_comments(content: &str) -> Vec<HtmlNode> {
-	let mut nodes = Vec::new();
-	scan_source_comments(content, |slice, position| {
-		nodes.push(HtmlNode {
-			value: slice.to_string(),
-			position: Some(position),
-		});
-	});
-	nodes
-}
-
 /// A byte range representing the content region of a fenced code block.
 struct CodeBlockRange {
 	start: usize,
 	end: usize,
 }
 
-/// Common comment prefixes stripped when detecting fenced code blocks in source
-/// files. Order matters — longer prefixes are checked first to avoid partial
-/// matches.
-const COMMENT_PREFIXES: &[&str] = &[
-	"///!", "//!", "///", "//", "##", "#", "* ", "**", "*", ";", "--",
-];
+/// Match a single known comment marker at the start of `trimmed` (with leading
+/// whitespace already removed), including one optional trailing ASCII space.
+/// Longer markers are checked first per leading byte to avoid partial matches.
+#[inline]
+fn comment_prefix_len(trimmed: &str) -> Option<usize> {
+	let first = *trimmed.as_bytes().first()?;
+	let candidates: &[&str] = match first {
+		b'/' => &["///!", "//!", "///", "//"],
+		b'#' => &["##", "#"],
+		b'*' => &["* ", "**", "*"],
+		b';' => &[";"],
+		b'-' => &["--"],
+		_ => return None,
+	};
 
-/// Strip leading whitespace and a single comment prefix from a line,
-/// returning the remaining text after stripping.
-fn strip_comment_prefix(line: &str) -> &str {
-	let trimmed = line.trim_start();
-
-	for prefix in COMMENT_PREFIXES {
+	for prefix in candidates {
 		if let Some(rest) = trimmed.strip_prefix(prefix) {
-			// Strip one optional space after the prefix.
-			return rest.strip_prefix(' ').unwrap_or(rest);
+			let space_len = usize::from(rest.starts_with(' '));
+			return Some(prefix.len() + space_len);
 		}
 	}
 
-	trimmed
+	None
+}
+
+/// Strip leading whitespace and a single comment prefix from a line,
+/// returning the remaining text after stripping.
+#[inline]
+fn strip_comment_prefix(line: &str) -> &str {
+	let trimmed = line.trim_start();
+	match comment_prefix_len(trimmed) {
+		Some(prefix_len) => &trimmed[prefix_len..],
+		None => trimmed,
+	}
 }
 
 /// Extract the comment prefix (e.g., `/// `, `//! `, `# `) from the start of
@@ -165,21 +156,15 @@ fn strip_comment_prefix(line: &str) -> &str {
 /// line is not a comment line and yields `""`.
 pub(crate) fn extract_comment_prefix(line: &str) -> &str {
 	let trimmed = line.trim_start();
-	let leading_ws_len = line.len() - trimmed.len();
-
 	if trimmed.is_empty() {
 		return line;
 	}
 
-	for prefix in COMMENT_PREFIXES {
-		if let Some(rest) = trimmed.strip_prefix(prefix) {
-			// Include one optional space after the prefix.
-			let space_len = usize::from(rest.starts_with(' '));
-
-			return &line[..leading_ws_len + prefix.len() + space_len];
-		}
+	let leading_ws_len = line.len() - trimmed.len();
+	match comment_prefix_len(trimmed) {
+		Some(prefix_len) => &line[..leading_ws_len + prefix_len],
+		None => "",
 	}
-	""
 }
 
 /// Extract the comment prefix (e.g., `/// `, `//! `, `# `) from the line
@@ -195,23 +180,36 @@ pub(crate) fn extract_line_comment_prefix(source: &str, offset: usize) -> &str {
 /// This detects fenced code blocks that appear inside doc comments (for
 /// example, triple-backtick fences prefixed with `///`) and returns the byte
 /// ranges of their content so that HTML comments within can be filtered out.
+/// Uses SIMD `memchr` jumps to skip lines without fence delimiters.
 fn find_fenced_code_block_ranges(content: &str, filter: &CodeBlockFilter) -> Vec<CodeBlockRange> {
+	let bytes = content.as_bytes();
+	let len = bytes.len();
 	let mut ranges = Vec::new();
 	let mut in_code_block = false;
-	let mut block_start = 0;
+	let mut block_start = 0usize;
 	let mut should_skip_current = false;
 	let mut fence_byte = b'`';
-	let mut fence_len = 0;
+	let mut fence_len = 0usize;
+	let mut pos = 0usize;
 
-	let mut offset = 0;
-
-	for line in content.split('\n') {
-		let line_end = offset + line.len();
+	while pos < len {
+		let rel = if in_code_block {
+			memchr::memchr(fence_byte, &bytes[pos..])
+		} else {
+			memchr::memchr2(b'`', b'~', &bytes[pos..])
+		};
+		let Some(rel) = rel else {
+			break;
+		};
+		let hit = pos + rel;
+		let line_start = memchr::memrchr(b'\n', &bytes[pos..hit]).map_or(pos, |nl| pos + nl + 1);
+		let line_end = memchr::memchr(b'\n', &bytes[hit..]).map_or(len, |nl| hit + nl);
+		let line = &content[line_start..line_end];
 		let stripped = strip_comment_prefix(line);
 		let sbytes = stripped.as_bytes();
 
 		if in_code_block {
-			let mut closing_fence_len = 0;
+			let mut closing_fence_len = 0usize;
 			while closing_fence_len < sbytes.len() && sbytes[closing_fence_len] == fence_byte {
 				closing_fence_len += 1;
 			}
@@ -224,27 +222,29 @@ fn find_fenced_code_block_ranges(content: &str, filter: &CodeBlockFilter) -> Vec
 						end: line_end,
 					});
 				}
-
 				in_code_block = false;
 			}
 		} else if let Some(&first) = sbytes.first() {
 			if first == b'`' || first == b'~' {
-				let mut fl = 1;
+				let mut fl = 1usize;
 				while fl < sbytes.len() && sbytes[fl] == first {
 					fl += 1;
 				}
-				if fl >= 3 {
+				// CommonMark §4.5: backtick fence info strings cannot contain
+				// backticks, preventing JS template literals and inline code
+				// spans from falsely opening a fence.
+				if fl >= 3 && (first != b'`' || memchr::memchr(b'`', &sbytes[fl..]).is_none()) {
 					let info_string = stripped[fl..].trim();
 					fence_byte = first;
 					fence_len = fl;
 					in_code_block = true;
-					block_start = offset;
+					block_start = line_start;
 					should_skip_current = filter.should_skip(info_string);
 				}
 			}
 		}
 
-		offset = line_end + 1; // +1 for the \n
+		pos = if line_end < len { line_end + 1 } else { len };
 	}
 
 	ranges

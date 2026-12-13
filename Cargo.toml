@@ -16,25 +16,15 @@ rust-version = "1.86.0"
 
 [workspace.dependencies]
 assert_cmd = { default-features = false, version = "^2" }
-clap = { default-features = false, version = "^4" }
-clap_complete = { default-features = false, version = "^4" }
 insta = { default-features = false, version = "^1" }
 insta-cmd = { default-features = false, version = "0.7.0" }
 memchr = { default-features = false, version = "^2" }
-miette = { default-features = false, version = "^7" }
 minijinja = { default-features = false, version = "^3" }
-notify = { default-features = false, version = "^8" }
 predicates = { default-features = false, version = "^3" }
 rstest = { default-features = false, version = "^0.28" }
-serde = { default-features = false, version = "^1" }
 serde_json = { default-features = false, version = "^1" }
 similar-asserts = { default-features = false, version = "2.0.0" }
-supports-color = { default-features = false, version = "^3" }
 tempfile = { default-features = false, version = "^3" }
-thiserror = { default-features = false, version = "^2" }
-toml = { default-features = false, version = "^1" }
-tracing = { default-features = false, version = "^0.1", features = ["attributes"] }
-tracing-test = { default-features = false, version = "^0.2" }
 unicode-width = { default-features = false, version = "^0.2" }
 
 # Internal crates
