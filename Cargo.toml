@@ -23,9 +23,9 @@ insta-cmd = { default-features = false, version = "0.7.0" }
 memchr = { default-features = false, version = "^2" }
 miette = { default-features = false, version = "^7" }
 minijinja = { default-features = false, version = "^3" }
-notify = { default-features = false, version = "^8" }
+notify = { default-features = false, version = "^9" }
 predicates = { default-features = false, version = "^3" }
-rstest = { default-features = false, version = "^0.28" }
+rstest = { default-features = false, version = "^0.29" }
 serde = { default-features = false, version = "^1" }
 serde_json = { default-features = false, version = "^1" }
 similar-asserts = { default-features = false, version = "2.0.0" }
