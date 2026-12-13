@@ -1,11 +1,7 @@
 use std::fmt::Debug;
-use std::fmt::Display;
-
-use serde::Deserialize;
-use serde::Serialize;
 
 /// One place in a source file.
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Point {
 	/// 1-indexed integer representing a line in a source file.
 	pub line: usize,
@@ -26,20 +22,14 @@ impl Point {
 	}
 
 	pub fn advance_str(&mut self, text: &str) {
-		for byte in text.bytes() {
-			if byte == b'\n' {
-				self.line += 1;
-				self.column = 0;
-				self.offset += 1;
-			} else {
-				self.column += 1;
-				self.offset += 1;
-			}
+		let bytes = text.as_bytes();
+		self.offset += bytes.len();
+		if let Some(last_nl) = memchr::memrchr(b'\n', bytes) {
+			self.line += 1 + memchr::memchr_iter(b'\n', &bytes[..last_nl]).count();
+			self.column = bytes.len() - last_nl;
+		} else {
+			self.column += bytes.len();
 		}
-	}
-
-	pub fn advance(&mut self, text: impl Display) {
-		self.advance_str(&text.to_string());
 	}
 }
 
@@ -50,7 +40,7 @@ impl Debug for Point {
 }
 
 /// Location of a node in a source file.
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Position {
 	/// Represents the place of the first character of the parsed source region.
 	pub start: Point,
@@ -75,27 +65,9 @@ impl Position {
 		}
 	}
 
-	pub fn from_point(point: Point) -> Self {
-		Self {
-			start: point,
-			end: point,
-		}
-	}
-
+	#[must_use]
 	pub fn from_points(start: Point, end: Point) -> Self {
 		Self { start, end }
-	}
-
-	pub fn advance_start_str(&mut self, text: &str) {
-		self.start.advance_str(text);
-	}
-
-	pub fn advance_start(&mut self, text: impl Display) {
-		self.start.advance(text);
-	}
-
-	pub fn advance_end(&mut self, text: impl Display) {
-		self.end.advance(text);
 	}
 }
 

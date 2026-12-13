@@ -8,25 +8,27 @@ mod __tests;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use clap::CommandFactory as _;
-use clap::Parser;
-use mdt_cli::AssistOutputFormat;
 use mdt_cli::Assistant;
 use mdt_cli::Commands;
-use mdt_cli::DoctorOutputFormat;
-use mdt_cli::FetchOutputFormat;
 use mdt_cli::HookCommand;
-use mdt_cli::InfoOutputFormat;
-use mdt_cli::ListOutputFormat;
 use mdt_cli::MdtCli;
 use mdt_cli::OutputFormat;
-use mdt_cli::UpdateOutputFormat;
+use mdt_cli::OutputMode;
+use mdt_cli::Shell;
+use mdt_cli::generate_completions;
 use mdt_core::BlockType;
 use mdt_core::MdtConfig;
 use mdt_core::MdtError;
@@ -35,6 +37,7 @@ use mdt_core::TemplateWarning;
 use mdt_core::UpdateScope;
 use mdt_core::block_matches_pattern;
 use mdt_core::check_project;
+use mdt_core::compute_and_write_updates;
 use mdt_core::compute_updates;
 use mdt_core::doctor::DoctorStatus;
 use mdt_core::doctor::display_path;
@@ -48,12 +51,13 @@ use mdt_core::project::ValidationOptions;
 use mdt_core::project::normalize_lexically;
 use mdt_core::project::relative_display_path;
 use mdt_core::project::resolve_root as resolve_root_path;
+use mdt_core::project::scan_project_for_list;
 use mdt_core::project::scan_project_with_config_and_remote_options;
 use mdt_core::project::suggest_similar_provider_names;
-use mdt_core::write_updates;
 
-static USE_STDOUT_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static USE_STDERR_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NO_COLOR_FLAG: AtomicBool = AtomicBool::new(false);
+static STDOUT_COLOR: OnceLock<bool> = OnceLock::new();
+static STDERR_COLOR: OnceLock<bool> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 enum ColorStream {
@@ -62,119 +66,151 @@ enum ColorStream {
 }
 
 fn color_enabled(stream: ColorStream) -> bool {
+	if NO_COLOR_FLAG.load(Ordering::Relaxed) {
+		return false;
+	}
 	match stream {
-		ColorStream::Stdout => USE_STDOUT_COLOR.load(std::sync::atomic::Ordering::Relaxed),
-		ColorStream::Stderr => USE_STDERR_COLOR.load(std::sync::atomic::Ordering::Relaxed),
+		ColorStream::Stdout => *STDOUT_COLOR.get_or_init(|| detect_color(ColorStream::Stdout)),
+		ColorStream::Stderr => *STDERR_COLOR.get_or_init(|| detect_color(ColorStream::Stderr)),
 	}
 }
 
-fn detect_color(stream: supports_color::Stream) -> bool {
+fn detect_color(stream: ColorStream) -> bool {
+	use std::io::IsTerminal as _;
+
 	if let Some(force) = std::env::var_os("CLICOLOR_FORCE") {
 		return force != "0";
 	}
-
 	if std::env::var_os("NO_COLOR").is_some() {
 		return false;
 	}
-
-	if std::env::var_os("CLICOLOR").as_deref() == Some(std::ffi::OsStr::new("0")) {
+	if std::env::var_os("CLICOLOR").as_deref() == Some(OsStr::new("0")) {
 		return false;
 	}
+	if std::env::var_os("TERM").as_deref() == Some(OsStr::new("dumb")) {
+		return false;
+	}
+	match stream {
+		ColorStream::Stdout => std::io::stdout().is_terminal(),
+		ColorStream::Stderr => std::io::stderr().is_terminal(),
+	}
+}
 
-	supports_color::on(stream).is_some()
+/// Zero-allocation ANSI style wrapper written directly through `Display`.
+struct Styled<T> {
+	prefix: &'static str,
+	suffix: &'static str,
+	value: T,
+	enabled: bool,
+}
+
+impl<T: fmt::Display> fmt::Display for Styled<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.enabled {
+			f.write_str(self.prefix)?;
+			self.value.fmt(f)?;
+			f.write_str(self.suffix)
+		} else {
+			self.value.fmt(f)
+		}
+	}
+}
+
+/// Zero-allocation wrapper that formats a string inside backticks.
+struct Backtick<'a>(&'a str);
+
+impl fmt::Display for Backtick<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "`{}`", self.0)
+	}
 }
 
 /// Apply ANSI styles only when the target stream supports color.
 macro_rules! styled {
 	(stdout, $text:expr,bold) => {
-		if color_enabled(ColorStream::Stdout) {
-			format!("\x1b[1m{}\x1b[0m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[1m",
+			suffix: "\x1b[0m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stdout),
 		}
 	};
 	(stdout, $text:expr,red_bold) => {
-		if color_enabled(ColorStream::Stdout) {
-			format!("\x1b[1;31m{}\x1b[0m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[1;31m",
+			suffix: "\x1b[0m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stdout),
 		}
 	};
 	(stdout, $text:expr,green_bold) => {
-		if color_enabled(ColorStream::Stdout) {
-			format!("\x1b[1;32m{}\x1b[0m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[1;32m",
+			suffix: "\x1b[0m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stdout),
 		}
 	};
 	(stdout, $text:expr,yellow_bold) => {
-		if color_enabled(ColorStream::Stdout) {
-			format!("\x1b[1;33m{}\x1b[0m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[1;33m",
+			suffix: "\x1b[0m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stdout),
 		}
 	};
 	(stderr, $text:expr,red) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[31m{}\x1b[39m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[31m",
+			suffix: "\x1b[39m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stderr),
 		}
 	};
 	(stderr, $text:expr,yellow) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[33m{}\x1b[39m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[33m",
+			suffix: "\x1b[39m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stderr),
 		}
 	};
 	(stderr, $text:expr,cyan) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[36m{}\x1b[39m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[36m",
+			suffix: "\x1b[39m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stderr),
 		}
 	};
 	(stderr, $text:expr,red_bold) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[1;31m{}\x1b[0m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[1;31m",
+			suffix: "\x1b[0m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stderr),
 		}
 	};
 	(stderr, $text:expr,yellow_bold) => {
-		if color_enabled(ColorStream::Stderr) {
-			format!("\x1b[1;33m{}\x1b[0m", $text)
-		} else {
-			format!("{}", $text)
+		Styled {
+			prefix: "\x1b[1;33m",
+			suffix: "\x1b[0m",
+			value: $text,
+			enabled: color_enabled(ColorStream::Stderr),
 		}
 	};
 }
 
 fn main() {
-	// Fast-path `mdt --version` / `mdt -V` before building the clap command
-	// tree across all 12 subcommands.
-	{
-		let mut raw_args = std::env::args_os();
-		let _bin = raw_args.next();
-		if let Some(first) = raw_args.next() {
-			if raw_args.next().is_none() && (first == "--version" || first == "-V") {
-				println!(concat!("mdt ", env!("CARGO_PKG_VERSION")));
-				return;
-			}
-		}
-	}
-
 	let args = MdtCli::parse();
 
-	let stdout_color = !args.no_color && detect_color(supports_color::Stream::Stdout);
-	let stderr_color = !args.no_color && detect_color(supports_color::Stream::Stderr);
-	USE_STDOUT_COLOR.store(stdout_color, std::sync::atomic::Ordering::Relaxed);
-	USE_STDERR_COLOR.store(stderr_color, std::sync::atomic::Ordering::Relaxed);
+	if args.no_color {
+		NO_COLOR_FLAG.store(true, Ordering::Relaxed);
+	}
 
 	mdt_core::logging::init_env_logging("MDT_LOG", None);
 
-	let root = match args.command {
+	let root_info = match args.command {
 		Commands::Init
 		| Commands::Check { .. }
 		| Commands::Update { .. }
@@ -199,14 +235,21 @@ fn main() {
 			| Commands::Info { .. }
 			| Commands::Doctor { .. }
 	) {
-		if let Some(root) = &root {
-			note_discovered_root(&args, root);
+		if let Some((root, true)) = &root_info {
+			eprintln!(
+				"{} using the mdt project at {}",
+				styled!(stderr, "note:", cyan),
+				display_path(root)
+			);
 		}
 	}
+
 	let result = validate_project_root(&args).and_then(|()| {
 		let root_ref = || {
-			root.as_deref()
-				.unwrap_or_else(|| panic!("project root missing for command"))
+			root_info.as_ref().map_or_else(
+				|| panic!("project root missing for command"),
+				|(root, _)| root.as_path(),
+			)
 		};
 		match args.command {
 			Commands::Init => run_init(&args, root_ref()),
@@ -260,7 +303,10 @@ fn main() {
 		// Render MdtError with diagnostic code, severity, and help text.
 		match e.downcast::<MdtError>() {
 			Ok(mdt_err) => {
-				eprintln!("{}", diagnostic::format_mdt_error(&mdt_err, stderr_color));
+				eprintln!(
+					"{}",
+					diagnostic::format_mdt_error(&mdt_err, color_enabled(ColorStream::Stderr))
+				);
 			}
 			Err(e) => {
 				eprintln!("{} {e}", styled!(stderr, "error:", red_bold));
@@ -276,44 +322,31 @@ fn print_section(title: &str) {
 	println!("{}", styled!(stdout, title, bold));
 }
 
-/// The project root: `--path` when given; otherwise the nearest directory,
-/// from the current one up to the root of the enclosing git repository,
-/// that has an mdt config file, so running from a subdirectory behaves like
-/// running from the project root. The search never leaves the repository —
-/// a stray config in a parent directory such as `$HOME` must not take over —
-/// and outside a git repository, like `mdt init`, it uses the current
-/// directory.
-fn resolve_root(args: &MdtCli) -> PathBuf {
+/// The project root and whether it was discovered from an enclosing directory:
+/// `--path` when given; otherwise the nearest directory, from the current one
+/// up to the root of the enclosing git repository, that has an mdt config file,
+/// so running from a subdirectory behaves like running from the project root.
+/// The search never leaves the repository — a stray config in a parent
+/// directory such as `$HOME` must not take over — and outside a git repository,
+/// like `mdt init`, it uses the current directory.
+fn resolve_root(args: &MdtCli) -> (PathBuf, bool) {
 	let root = resolve_root_path(args.path.as_deref());
 
 	if args.path.is_some() || matches!(args.command, Commands::Init) {
-		return root;
+		return (root, false);
 	}
 
 	let Some(repository) = root.ancestors().find(|dir| dir.join(".git").exists()) else {
-		return root;
+		return (root, false);
 	};
-	root.ancestors()
+
+	match root
+		.ancestors()
 		.take_while(|dir| dir.starts_with(repository))
 		.find(|dir| MdtConfig::resolve_path(dir).is_some())
-		.map_or(root.clone(), Path::to_path_buf)
-}
-
-/// Say which project a command runs on when it is not the current directory,
-/// so a surprising root is visible.
-fn note_discovered_root(args: &MdtCli, root: &Path) {
-	if args.path.is_some() || matches!(args.command, Commands::Init) {
-		return;
-	}
-
-	let cwd = resolve_root_path(None);
-
-	if root != cwd {
-		eprintln!(
-			"{} using the mdt project at {}",
-			styled!(stderr, "note:", cyan),
-			display_path(root)
-		);
+	{
+		Some(found) if found != root => (found.to_path_buf(), true),
+		_ => (root, false),
 	}
 }
 
@@ -338,7 +371,7 @@ fn validate_project_root(args: &MdtCli) -> Result<(), Box<dyn std::error::Error>
 	Err(format!("project path `{}` {problem}", display_path(path)).into())
 }
 
-fn print_field(label: &str, value: impl std::fmt::Display) {
+fn print_field(label: &str, value: impl fmt::Display) {
 	println!("{label:<28} {value}");
 }
 
@@ -478,7 +511,17 @@ fn scan_with_refresh(
 ) -> Result<ProjectContext, Box<dyn std::error::Error>> {
 	let ctx =
 		scan_project_with_config_and_remote_options(root, remote_options_from_args(args, refresh))?;
+	print_verbose_scan(args, root, &ctx);
+	Ok(ctx)
+}
 
+fn scan_for_list(args: &MdtCli, root: &Path) -> Result<ProjectContext, Box<dyn std::error::Error>> {
+	let ctx = scan_project_for_list(root, remote_options_from_args(args, false))?;
+	print_verbose_scan(args, root, &ctx);
+	Ok(ctx)
+}
+
+fn print_verbose_scan(args: &MdtCli, root: &Path, ctx: &ProjectContext) {
 	if args.verbose {
 		println!(
 			"Scanned project: {} provider(s), {} consumer(s)",
@@ -497,20 +540,39 @@ fn scan_with_refresh(
 			}
 		}
 	}
-
-	Ok(ctx)
 }
 
-/// Diagnostics in file and line order, so output is stable.
-fn sorted_diagnostics<'a>(ctx: &'a ProjectContext, root: &Path) -> Vec<&'a ProjectDiagnostic> {
-	let mut diagnostics: Vec<_> = ctx.project.diagnostics.iter().collect();
-	diagnostics.sort_by(|a, b| {
-		relative_display_path(&a.file, root)
-			.cmp(&relative_display_path(&b.file, root))
+/// Diagnostics paired with their display-relative path, sorted in file and
+/// line order so output is stable.
+fn sorted_diagnostics<'a>(
+	ctx: &'a ProjectContext,
+	root: &Path,
+) -> Vec<(String, &'a ProjectDiagnostic)> {
+	let mut diagnostics: Vec<_> = ctx
+		.project
+		.diagnostics
+		.iter()
+		.map(|diag| (relative_display_path(&diag.file, root), diag))
+		.collect();
+	diagnostics.sort_unstable_by(|(rel_a, a), (rel_b, b)| {
+		rel_a
+			.cmp(rel_b)
 			.then_with(|| a.line.cmp(&b.line))
 			.then_with(|| a.column.cmp(&b.column))
 	});
 	diagnostics
+}
+
+/// Sorted diagnostics visible under `options` (errors plus non-ignored warnings).
+fn visible_sorted_diagnostics<'a>(
+	ctx: &'a ProjectContext,
+	root: &Path,
+	options: &ValidationOptions,
+) -> Vec<(String, &'a ProjectDiagnostic)> {
+	sorted_diagnostics(ctx, root)
+		.into_iter()
+		.filter(|(_, diag)| diag.is_error(options) || !diag.is_ignored(options))
+		.collect()
 }
 
 /// Print scan diagnostics for text output: errors always, warnings unless an
@@ -520,8 +582,7 @@ fn report_diagnostics(args: &MdtCli, ctx: &ProjectContext, root: &Path) -> bool 
 	let options = validation_options(args);
 	let mut has_errors = false;
 
-	for diag in sorted_diagnostics(ctx, root) {
-		let rel = relative_display_path(&diag.file, root);
+	for (rel, diag) in sorted_diagnostics(ctx, root) {
 		let is_error = diag.is_error(&options);
 		has_errors |= is_error;
 
@@ -539,14 +600,6 @@ fn report_diagnostics(args: &MdtCli, ctx: &ProjectContext, root: &Path) -> bool 
 	}
 
 	has_errors
-}
-
-fn has_error_diagnostics(args: &MdtCli, ctx: &ProjectContext) -> bool {
-	let options = validation_options(args);
-	ctx.project
-		.diagnostics
-		.iter()
-		.any(|diag| diag.is_error(&options))
 }
 
 /// Error returned once validation errors have been reported, so the process
@@ -620,7 +673,7 @@ fn run_check(
 	format: OutputFormat,
 	watch: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let root = resolve_root(args);
+	let (root, _) = resolve_root(args);
 	run_check_with_root(args, &root, show_diff, format, watch)
 }
 
@@ -677,53 +730,130 @@ fn watch_loop(
 	}
 }
 
-/// Build a recursive file watcher for `root` that signals the sender on
-/// content changes.
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+type FileSnapshot = HashMap<PathBuf, (u64, SystemTime)>;
+
+/// Guard for the background polling file watcher. Dropping it signals the
+/// polling thread to stop.
+struct PollingWatcher {
+	stop: Arc<AtomicBool>,
+}
+
+impl Drop for PollingWatcher {
+	fn drop(&mut self) {
+		self.stop.store(true, Ordering::Relaxed);
+	}
+}
+
+fn is_watcher_ignored_dir(name: &OsStr) -> bool {
+	name.to_str().is_some_and(|s| {
+		matches!(s, ".mdt" | ".git" | "target" | "node_modules")
+			|| (s.starts_with('.') && !matches!(s, ".templates" | ".config" | ".github"))
+	})
+}
+
+fn snapshot_tree(root: &Path, out: &mut FileSnapshot) {
+	out.clear();
+	let mut stack = vec![root.to_path_buf()];
+
+	while let Some(dir) = stack.pop() {
+		let Ok(entries) = std::fs::read_dir(&dir) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			let Ok(file_type) = entry.file_type() else {
+				continue;
+			};
+			let path = entry.path();
+			if file_type.is_dir() {
+				if !is_watcher_ignored_dir(&entry.file_name()) {
+					stack.push(path);
+				}
+			} else if file_type.is_file() {
+				if let Ok(meta) = entry.metadata() {
+					let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+					out.insert(path, (meta.len(), mtime));
+				}
+			}
+		}
+	}
+}
+
+/// Build a cross-platform polling file watcher for `root` that signals `tx`
+/// on file creations, modifications, and deletions.
 ///
-/// Events inside `<root>/.mdt/` are ignored: every scan rewrites the index
-/// cache artifact there, so watching it would make each run trigger the
-/// next — an endless check/update loop in watch mode.
-fn spawn_watcher(
-	root: &Path,
-	tx: mpsc::Sender<()>,
-) -> Result<notify::RecommendedWatcher, Box<dyn std::error::Error>> {
-	use notify::Watcher as _;
+/// Directories such as `<root>/.mdt/`, `.git/`, `target/`, and `node_modules/`
+/// are ignored: every scan rewrites the index cache artifact inside `.mdt/`, so
+/// watching it would cause an endless check/update loop in watch mode.
+fn spawn_watcher(root: &Path, tx: mpsc::Sender<()>) -> std::io::Result<PollingWatcher> {
+	let stop = Arc::new(AtomicBool::new(false));
+	let stop_flag = Arc::clone(&stop);
+	let root = root.to_path_buf();
 
-	let cache_dir = root.join(".mdt");
-	let mut watcher =
-		notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-			if let Ok(event) = res {
-				if matches!(
-					event.kind,
-					notify::EventKind::Modify(_) | notify::EventKind::Create(_)
-				) {
-					let outside_cache = event
-						.paths
-						.iter()
-						.any(|path| path.strip_prefix(&cache_dir).is_err());
+	let mut prev = FileSnapshot::new();
+	snapshot_tree(&root, &mut prev);
 
-					if outside_cache {
-						let _ = tx.send(());
+	std::thread::Builder::new()
+		.name("mdt-watch".to_string())
+		.spawn(move || {
+			let mut next = FileSnapshot::with_capacity(prev.len());
+			while !stop_flag.load(Ordering::Relaxed) {
+				std::thread::sleep(WATCH_POLL_INTERVAL);
+				if stop_flag.load(Ordering::Relaxed) {
+					break;
+				}
+				snapshot_tree(&root, &mut next);
+				if next != prev {
+					std::mem::swap(&mut prev, &mut next);
+					if tx.send(()).is_err() {
+						break;
 					}
 				}
 			}
 		})?;
-	watcher.watch(root, notify::RecursiveMode::Recursive)?;
-	Ok(watcher)
+
+	Ok(PollingWatcher { stop })
 }
 
 fn diagnostic_json(
 	diag: &ProjectDiagnostic,
-	root: &Path,
+	rel: &str,
 	options: &ValidationOptions,
 ) -> serde_json::Value {
 	serde_json::json!({
 		"severity": if diag.is_error(options) { "error" } else { "warning" },
 		"code": diag.kind.code(),
-		"file": relative_display_path(&diag.file, root),
+		"file": rel,
 		"line": diag.line,
 		"column": diag.column,
 		"message": diag.message(),
+	})
+}
+
+fn render_error_json(err: &mdt_core::RenderError, rel: &str) -> serde_json::Value {
+	serde_json::json!({
+		"file": rel,
+		"block": err.block_name,
+		"line": err.line,
+		"column": err.column,
+		"message": err.message,
+	})
+}
+
+fn template_warning_json(
+	warning: &TemplateWarning,
+	location: Option<Location<'_>>,
+	root: &Path,
+) -> serde_json::Value {
+	let rel = relative_display_path(&warning.provider_file, root);
+	serde_json::json!({
+		"severity": "warning",
+		"code": "mdt::undefined_variables",
+		"file": rel,
+		"line": location.map(|(_, line, _)| line),
+		"column": location.map(|(_, _, column)| column),
+		"message": template_warning_message_with_rel(warning, &rel),
 	})
 }
 
@@ -760,52 +890,59 @@ fn run_check_once(
 			return Ok(CheckStatus::Invalid);
 		}
 		(Err(error), OutputFormat::Github) => {
-			println!("{}", github_annotation("error", None, &error.to_string()));
+			println!(
+				"{}",
+				github_unlocated_annotation("error", &error.to_string())
+			);
 			return Ok(CheckStatus::Invalid);
 		}
 	};
 
 	let options = validation_options(args);
 
-	let has_errors = match format {
-		OutputFormat::Text => report_diagnostics(args, &ctx, root),
-		OutputFormat::Json | OutputFormat::Github => has_error_diagnostics(args, &ctx),
-	};
-
-	let visible_diagnostics: Vec<&ProjectDiagnostic> = sorted_diagnostics(&ctx, root)
-		.into_iter()
-		.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-		.collect();
-
-	if has_errors {
-		match format {
-			OutputFormat::Text => return Err(validation_failed()),
-			OutputFormat::Json => {
-				let diagnostics: Vec<_> = visible_diagnostics
-					.iter()
-					.map(|diag| diagnostic_json(diag, root, &options))
-					.collect();
-				let output = serde_json::json!({
-					"ok": false,
-					"stale": [],
-					"stale_files": [],
-					"orphans": [],
-					"errors": [],
-					"diagnostics": diagnostics,
-				});
-				println!("{output}");
+	let visible_diagnostics = match format {
+		OutputFormat::Text => {
+			if report_diagnostics(args, &ctx, root) {
+				return Err(validation_failed());
 			}
-			OutputFormat::Github => {
-				for diag in &visible_diagnostics {
-					print_github_diagnostic(diag, &options);
+			Vec::new()
+		}
+		OutputFormat::Json | OutputFormat::Github => {
+			let visible = visible_sorted_diagnostics(&ctx, root, &options);
+			let has_errors = visible.iter().any(|(_, diag)| diag.is_error(&options));
+			if has_errors {
+				match format {
+					OutputFormat::Json => {
+						let diagnostics: Vec<_> = visible
+							.iter()
+							.map(|(rel, diag)| diagnostic_json(diag, rel, &options))
+							.collect();
+						let output = serde_json::json!({
+							"ok": false,
+							"stale": [],
+							"stale_files": [],
+							"orphans": [],
+							"errors": [],
+							"diagnostics": diagnostics,
+						});
+						println!("{output}");
+					}
+					OutputFormat::Github => {
+						let anchor = GithubAnchor::new(root);
+						for (_, diag) in &visible {
+							print_github_diagnostic(diag, &options, &anchor);
+						}
+
+						eprintln!("Check aborted by validation errors.");
+					}
+					OutputFormat::Text => {}
 				}
 
-				eprintln!("Check aborted by validation errors.");
+				return Ok(CheckStatus::Invalid);
 			}
+			visible
 		}
-
-		return Ok(CheckStatus::Invalid);
-	}
+	};
 
 	let result = check_project(&ctx)?;
 
@@ -816,23 +953,23 @@ fn run_check_once(
 
 	match format {
 		OutputFormat::Json => {
-			let stale_entries: Vec<serde_json::Value> = sorted_stale_entries(&result, root)
-				.into_iter()
-				.map(|entry| {
-					serde_json::json!({
-						"file": relative_display_path(&entry.file, root),
-						"block": entry.block_name,
-						"line": entry.line,
-						"column": entry.column,
+			let stale_entries: Vec<serde_json::Value> =
+				sorted_stale_entries_with_rel(&result, root)
+					.into_iter()
+					.map(|(rel, entry)| {
+						serde_json::json!({
+							"file": rel,
+							"block": entry.block_name,
+							"line": entry.line,
+							"column": entry.column,
+						})
 					})
-				})
-				.collect();
-			let stale_file_entries: Vec<serde_json::Value> = sorted_stale_files(&result, root)
-				.into_iter()
-				.map(
-					|entry| serde_json::json!({ "file": relative_display_path(&entry.file, root) }),
-				)
-				.collect();
+					.collect();
+			let stale_file_entries: Vec<serde_json::Value> =
+				sorted_stale_files_with_rel(&result, root)
+					.into_iter()
+					.map(|(rel, _)| serde_json::json!({ "file": rel }))
+					.collect();
 			let orphan_entries: Vec<serde_json::Value> = result
 				.orphans
 				.iter()
@@ -849,31 +986,17 @@ fn run_check_once(
 			let error_entries: Vec<serde_json::Value> = sorted_render_errors(&result, root)
 				.into_iter()
 				.map(|err| {
-					serde_json::json!({
-						"file": relative_display_path(&err.file, root),
-						"block": err.block_name,
-						"line": err.line,
-						"column": err.column,
-						"message": err.message,
-					})
+					let rel = relative_display_path(&err.file, root);
+					render_error_json(err, &rel)
 				})
 				.collect();
 			let diagnostics: Vec<_> = visible_diagnostics
 				.iter()
-				.map(|diag| diagnostic_json(diag, root, &options))
+				.map(|(rel, diag)| diagnostic_json(diag, rel, &options))
 				.chain(
 					template_warning_locations(&result.warnings, &ctx)
 						.into_iter()
-						.map(|(warning, location)| {
-							serde_json::json!({
-								"severity": "warning",
-								"code": "mdt::undefined_variables",
-								"file": relative_display_path(&warning.provider_file, root),
-								"line": location.map(|(_, line, _)| line),
-								"column": location.map(|(_, _, column)| column),
-								"message": template_warning_message(warning, root),
-							})
-						}),
+						.map(|(warning, location)| template_warning_json(warning, location, root)),
 				)
 				.collect();
 			let output = serde_json::json!({
@@ -887,12 +1010,14 @@ fn run_check_once(
 			println!("{output}");
 		}
 		OutputFormat::Github => {
-			for diag in &visible_diagnostics {
-				print_github_diagnostic(diag, &options);
+			let anchor = GithubAnchor::new(root);
+			for (_, diag) in &visible_diagnostics {
+				print_github_diagnostic(diag, &options, &anchor);
 			}
 			for (warning, location) in template_warning_locations(&result.warnings, &ctx) {
-				let message = template_warning_message(warning, root);
-				println!("{}", github_annotation("warning", location, &message));
+				let rel = relative_display_path(&warning.provider_file, root);
+				let message = template_warning_message_with_rel(warning, &rel);
+				println!("{}", anchor.annotation("warning", location, &message));
 			}
 			for err in sorted_render_errors(&result, root) {
 				let message = format!(
@@ -901,7 +1026,7 @@ fn run_check_once(
 				);
 				println!(
 					"{}",
-					github_annotation("error", Some((&err.file, err.line, err.column)), &message)
+					anchor.annotation("error", Some((&err.file, err.line, err.column)), &message)
 				);
 			}
 			for orphan in &result.orphans {
@@ -915,31 +1040,31 @@ fn run_check_once(
 					orphan_description(&orphan.block_name, &location, &orphan.suggestions);
 				println!(
 					"{}",
-					github_annotation(
+					anchor.annotation(
 						"error",
 						Some((&orphan.file, orphan.line, orphan.column)),
 						&message
 					)
 				);
 			}
-			for entry in sorted_stale_entries(&result, root) {
+			for (_, entry) in sorted_stale_entries_with_rel(&result, root) {
 				let message = format!(
 					"Consumer block `{}` is out of date; run `mdt update`",
 					entry.block_name
 				);
 				println!(
 					"{}",
-					github_annotation(
+					anchor.annotation(
 						"error",
 						Some((&entry.file, entry.line, entry.column)),
 						&message
 					)
 				);
 			}
-			for entry in sorted_stale_files(&result, root) {
+			for (_, entry) in sorted_stale_files_with_rel(&result, root) {
 				println!(
 					"{}",
-					github_annotation(
+					anchor.annotation(
 						"error",
 						Some((&entry.file, 1, 1)),
 						"Formatter-normalized file output is out of date; run `mdt update`"
@@ -975,7 +1100,11 @@ fn run_check_once(
 	})
 }
 
-fn print_github_diagnostic(diag: &ProjectDiagnostic, options: &ValidationOptions) {
+fn print_github_diagnostic(
+	diag: &ProjectDiagnostic,
+	options: &ValidationOptions,
+	anchor: &GithubAnchor,
+) {
 	let level = if diag.is_error(options) {
 		"error"
 	} else {
@@ -984,7 +1113,7 @@ fn print_github_diagnostic(diag: &ProjectDiagnostic, options: &ValidationOptions
 
 	println!(
 		"{}",
-		github_annotation(
+		anchor.annotation(
 			level,
 			Some((&diag.file, diag.line, diag.column)),
 			&diag.message()
@@ -995,65 +1124,97 @@ fn print_github_diagnostic(diag: &ProjectDiagnostic, options: &ValidationOptions
 /// A source location: file, 1-indexed line, and 1-indexed column.
 type Location<'a> = (&'a Path, usize, usize);
 
-/// A GitHub Actions workflow command. File paths are relative to the
-/// repository checkout — the nearest enclosing git work tree, or the working
-/// directory when no git repository encloses the file — so annotations land
-/// on the right file for `--path sub` runs and for steps with a
-/// `working-directory:`. Messages are escaped so multi-line errors stay one
-/// command.
-fn github_annotation(level: &str, location: Option<Location<'_>>, message: &str) -> String {
-	let message = message
+fn escape_github_message(message: &str) -> String {
+	message
 		.replace('%', "%25")
 		.replace('\r', "%0D")
-		.replace('\n', "%0A");
-	let Some((file, line, column)) = location else {
-		return format!("::{level}::{message}");
-	};
-	format!(
-		"::{level} file={},line={line},col={column}::{message}",
-		github_annotation_path(file)
-	)
+		.replace('\n', "%0A")
 }
 
-/// Path of `file` the way GitHub reads annotation paths: relative to the
-/// repository checkout. The nearest enclosing git work tree covers both
-/// `--path sub` runs from the checkout root and runs from inside a
-/// sub-project (`working-directory:` steps); outside a git repository the
-/// working directory is the best available anchor.
-fn github_annotation_path(file: &Path) -> String {
-	// Compare canonical paths: the working directory is physical, while a
-	// `--path` may go through a symlink (macOS `/var` is `/private/var`).
-	let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-	let file = canonical(file);
-	if let Some(root) = git_work_tree_root(&file) {
-		return display_path(file.strip_prefix(&root).unwrap_or(&file));
+fn github_unlocated_annotation(level: &str, message: &str) -> String {
+	format!("::{level}::{}", escape_github_message(message))
+}
+
+/// Cached checkout root for `--format github` annotation paths so `canonicalize()`
+/// and `.git` ancestor walks happen once per run instead of once per annotation.
+struct GithubAnchor {
+	raw_root: PathBuf,
+	canonical_root: PathBuf,
+	anchor: PathBuf,
+	cwd: PathBuf,
+	root_rel_to_anchor: Option<PathBuf>,
+}
+
+impl GithubAnchor {
+	fn new(root: &Path) -> Self {
+		let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+		let canonical_root = canonical(root);
+		let git_root = canonical_root
+			.ancestors()
+			.find(|dir| dir.join(".git").exists())
+			.map(Path::to_path_buf);
+		let cwd = canonical(&std::env::current_dir().unwrap_or_default());
+		let anchor = git_root.unwrap_or_else(|| cwd.clone());
+		let root_rel_to_anchor = canonical_root
+			.strip_prefix(&anchor)
+			.ok()
+			.map(Path::to_path_buf);
+
+		Self {
+			raw_root: root.to_path_buf(),
+			canonical_root,
+			anchor,
+			cwd,
+			root_rel_to_anchor,
+		}
 	}
-	let cwd = canonical(&std::env::current_dir().unwrap_or_default());
-	file.strip_prefix(&cwd)
-		.map_or_else(|_| display_path(&file), display_path)
-}
 
-/// Nearest ancestor directory of `file` that holds a `.git` entry (a
-/// directory for normal repositories, a file for linked work trees and
-/// submodules).
-fn git_work_tree_root(file: &Path) -> Option<PathBuf> {
-	let mut dir = file.parent()?.to_path_buf();
-	loop {
-		if dir.join(".git").exists() {
-			return Some(dir);
+	/// Format `file` relative to the enclosing git work tree (or working
+	/// directory outside git) so GitHub Actions annotations match PR diffs.
+	fn format_path(&self, file: &Path) -> String {
+		if let Some(root_rel) = &self.root_rel_to_anchor {
+			if let Ok(rel) = file
+				.strip_prefix(&self.raw_root)
+				.or_else(|_| file.strip_prefix(&self.canonical_root))
+			{
+				return if root_rel.as_os_str().is_empty() {
+					display_path(rel)
+				} else {
+					display_path(root_rel.join(rel))
+				};
+			}
 		}
-		if !dir.pop() {
-			return None;
+
+		let canonical_file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+		if let Ok(rel) = canonical_file.strip_prefix(&self.anchor) {
+			return display_path(rel);
 		}
+		if let Ok(rel) = canonical_file.strip_prefix(&self.cwd) {
+			return display_path(rel);
+		}
+		display_path(&canonical_file)
+	}
+
+	/// Build a GitHub Actions workflow command, escaping newlines so multi-line
+	/// errors remain on a single command line.
+	fn annotation(&self, level: &str, location: Option<Location<'_>>, message: &str) -> String {
+		let message = escape_github_message(message);
+		let Some((file, line, column)) = location else {
+			return format!("::{level}::{message}");
+		};
+		format!(
+			"::{level} file={},line={line},col={column}::{message}",
+			self.format_path(file)
+		)
 	}
 }
 
 /// The diagnostic code of an error, when it is one of mdt's.
 fn error_code(error: &(dyn std::error::Error + 'static)) -> String {
-	error
-		.downcast_ref::<MdtError>()
-		.and_then(|error| miette::Diagnostic::code(error).map(|code| code.to_string()))
-		.unwrap_or_else(|| "mdt::error".to_string())
+	error.downcast_ref::<MdtError>().map_or_else(
+		|| "mdt::error".to_string(),
+		|error| error.code().to_string(),
+	)
 }
 
 /// Each template warning with the location of its provider's opening tag.
@@ -1100,7 +1261,7 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 				err,
 				"  {} {}",
 				styled!(stderr, label, yellow_bold),
-				styled!(stderr, count.to_string(), yellow)
+				styled!(stderr, count, yellow)
 			);
 		}
 	}
@@ -1116,8 +1277,8 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 			let _ = writeln!(
 				err,
 				"  block {} at {}:{}:{}: {}",
-				styled!(stderr, format!("`{}`", item.block_name), yellow),
-				styled!(stderr, rel, cyan),
+				styled!(stderr, Backtick(&item.block_name), yellow),
+				styled!(stderr, &rel, cyan),
 				item.line,
 				item.column,
 				styled!(stderr, &item.message, red)
@@ -1272,16 +1433,6 @@ fn sorted_stale_entries_with_rel<'a>(
 	stale_entries
 }
 
-fn sorted_stale_entries<'a>(
-	result: &'a mdt_core::CheckResult,
-	root: &Path,
-) -> Vec<&'a mdt_core::StaleEntry> {
-	sorted_stale_entries_with_rel(result, root)
-		.into_iter()
-		.map(|(_, entry)| entry)
-		.collect()
-}
-
 fn sorted_stale_files_with_rel<'a>(
 	result: &'a mdt_core::CheckResult,
 	root: &Path,
@@ -1293,16 +1444,6 @@ fn sorted_stale_files_with_rel<'a>(
 		.collect();
 	stale_files.sort_unstable_by(|(rel_a, _), (rel_b, _)| rel_a.cmp(rel_b));
 	stale_files
-}
-
-fn sorted_stale_files<'a>(
-	result: &'a mdt_core::CheckResult,
-	root: &Path,
-) -> Vec<&'a mdt_core::StaleFileEntry> {
-	sorted_stale_files_with_rel(result, root)
-		.into_iter()
-		.map(|(_, entry)| entry)
-		.collect()
 }
 
 /// How a single `mdt update` run ended.
@@ -1324,9 +1465,9 @@ fn run_update(
 	watch: bool,
 	blocks: &[String],
 	files: &[PathBuf],
-	format: UpdateOutputFormat,
+	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	let root = resolve_root(args);
+	let (root, _) = resolve_root(args);
 	run_update_with_root(args, &root, dry_run, watch, blocks, files, false, format)
 }
 
@@ -1339,7 +1480,7 @@ fn run_update_with_root(
 	blocks: &[String],
 	files: &[PathBuf],
 	refresh: bool,
-	format: UpdateOutputFormat,
+	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let status = run_update_once(args, root, dry_run, blocks, files, refresh, format)?;
 
@@ -1454,40 +1595,6 @@ fn describe_update_scope(root: &Path, blocks: &[String], files: &[PathBuf]) -> O
 	(!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// Render errors as JSON entries, in file and position order.
-fn render_error_json_entries<'a>(
-	errors: impl IntoIterator<Item = &'a mdt_core::RenderError>,
-	root: &Path,
-) -> Vec<serde_json::Value> {
-	let mut entries: Vec<_> = errors
-		.into_iter()
-		.map(|err| {
-			serde_json::json!({
-				"file": relative_display_path(&err.file, root),
-				"block": err.block_name,
-				"line": err.line,
-				"column": err.column,
-				"message": err.message,
-			})
-		})
-		.collect();
-	entries.sort_by(|a, b| {
-		a["file"]
-			.as_str()
-			.unwrap_or_default()
-			.cmp(b["file"].as_str().unwrap_or_default())
-			.then_with(|| a["line"].as_u64().cmp(&b["line"].as_u64()))
-			.then_with(|| a["column"].as_u64().cmp(&b["column"].as_u64()))
-			.then_with(|| {
-				a["block"]
-					.as_str()
-					.unwrap_or_default()
-					.cmp(b["block"].as_str().unwrap_or_default())
-			})
-	});
-	entries
-}
-
 /// Orphan consumer blocks (consumers whose name matches no provider) with
 /// did-you-mean suggestions, as JSON entries.
 fn orphan_json_entries(ctx: &ProjectContext, root: &Path) -> Vec<serde_json::Value> {
@@ -1522,15 +1629,15 @@ fn run_update_once(
 	blocks: &[String],
 	files: &[PathBuf],
 	refresh: bool,
-	format: UpdateOutputFormat,
+	format: OutputMode,
 ) -> Result<UpdateStatus, Box<dyn std::error::Error>> {
 	let ctx = match (scan_with_refresh(args, root, refresh), format) {
 		(Ok(ctx), _) => ctx,
-		(Err(error), UpdateOutputFormat::Text) => return Err(error),
+		(Err(error), OutputMode::Text) => return Err(error),
 		// Machine output reports scan failures (bad config, duplicate
 		// providers, unreadable files) in its own shape instead of leaving
 		// stdout empty.
-		(Err(error), UpdateOutputFormat::Json) => {
+		(Err(error), OutputMode::Json) => {
 			let output = serde_json::json!({
 				"ok": false,
 				"dry_run": dry_run,
@@ -1554,64 +1661,79 @@ fn run_update_once(
 	};
 	let options = validation_options(args);
 
-	let has_errors = match format {
-		UpdateOutputFormat::Text => report_diagnostics(args, &ctx, root),
-		UpdateOutputFormat::Json => has_error_diagnostics(args, &ctx),
-	};
-
-	if has_errors {
-		if matches!(format, UpdateOutputFormat::Json) {
-			let diagnostics: Vec<_> = sorted_diagnostics(&ctx, root)
-				.into_iter()
-				.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-				.map(|diag| diagnostic_json(diag, root, &options))
-				.collect();
-			let output = serde_json::json!({
-				"ok": false,
-				"dry_run": dry_run,
-				"updated_blocks": 0,
-				"updated_files": [],
-				"errors": [],
-				"orphans": orphan_json_entries(&ctx, root),
-				"warnings": [],
-				"diagnostics": diagnostics,
-			});
-			println!("{output}");
-		} else {
-			return Err(validation_failed());
+	let visible_diagnostics = match format {
+		OutputMode::Text => {
+			if report_diagnostics(args, &ctx, root) {
+				return Err(validation_failed());
+			}
+			Vec::new()
 		}
-
-		return Ok(UpdateStatus::Invalid);
-	}
+		OutputMode::Json => {
+			let visible = visible_sorted_diagnostics(&ctx, root, &options);
+			if visible.iter().any(|(_, diag)| diag.is_error(&options)) {
+				let diagnostics: Vec<_> = visible
+					.iter()
+					.map(|(rel, diag)| diagnostic_json(diag, rel, &options))
+					.collect();
+				let output = serde_json::json!({
+					"ok": false,
+					"dry_run": dry_run,
+					"updated_blocks": 0,
+					"updated_files": [],
+					"errors": [],
+					"orphans": orphan_json_entries(&ctx, root),
+					"warnings": [],
+					"diagnostics": diagnostics,
+				});
+				println!("{output}");
+				return Ok(UpdateStatus::Invalid);
+			}
+			visible
+		}
+	};
 
 	let scope = resolve_update_scope(&ctx, root, blocks, files)?;
 	let scoped = !blocks.is_empty() || !files.is_empty();
 
-	if matches!(format, UpdateOutputFormat::Text) {
+	let orphan_count = if matches!(format, OutputMode::Text) {
 		if let Some(description) = describe_update_scope(root, blocks, files) {
 			println!("scoped to {description}");
 		}
 
-		warn_orphans(&ctx, root);
-	}
-	let orphan_count = orphan_consumers(&ctx).len();
-	let updates = compute_updates(&ctx, &scope)?;
+		warn_orphans(&ctx, root)
+	} else {
+		0
+	};
+	let summary = if dry_run {
+		compute_updates(&ctx, &scope)?.into()
+	} else {
+		compute_and_write_updates(&ctx, &scope)?
+	};
 
 	// Print template variable warnings (they don't prevent updates).
-	if matches!(format, UpdateOutputFormat::Text) && !updates.warnings.is_empty() {
-		print_template_warnings(&updates.warnings, root);
+	if matches!(format, OutputMode::Text) && !summary.warnings.is_empty() {
+		print_template_warnings(&summary.warnings, root);
 	}
 
-	let mut render_errors: Vec<_> = updates.render_errors.iter().collect();
-	render_errors.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+	let mut render_errors: Vec<_> = summary
+		.render_errors
+		.iter()
+		.map(|err| (relative_display_path(&err.file, root), err))
+		.collect();
+	render_errors.sort_unstable_by(|(rel_a, a), (rel_b, b)| {
+		rel_a
+			.cmp(rel_b)
+			.then_with(|| a.line.cmp(&b.line))
+			.then_with(|| a.column.cmp(&b.column))
+			.then_with(|| a.block_name.cmp(&b.block_name))
+	});
 
-	if matches!(format, UpdateOutputFormat::Text) {
-		for err in &render_errors {
+	if matches!(format, OutputMode::Text) {
+		for (rel, err) in &render_errors {
 			eprintln!(
-				"{} block `{}` at {}:{}:{} was not updated: {}",
+				"{} block `{}` at {rel}:{}:{} was not updated: {}",
 				styled!(stderr, "error:", red_bold),
 				err.block_name,
-				relative_display_path(&err.file, root),
 				err.line,
 				err.column,
 				err.message
@@ -1619,7 +1741,7 @@ fn run_update_once(
 		}
 	}
 
-	if matches!(format, UpdateOutputFormat::Text) && updates.updated_files.is_empty() {
+	if matches!(format, OutputMode::Text) && summary.updated_paths.is_empty() {
 		if render_errors.is_empty() {
 			let linked = if orphan_count > 0 { "linked " } else { "" };
 			let in_scope = if scoped { "in-scope " } else { "" };
@@ -1634,21 +1756,21 @@ fn run_update_once(
 	}
 
 	if dry_run {
-		if matches!(format, UpdateOutputFormat::Text) {
-			if updates.updated_count == 0 {
+		if matches!(format, OutputMode::Text) {
+			if summary.updated_count == 0 {
 				println!(
 					"Dry run: would normalize {} file(s) via formatter integration:",
-					updates.updated_files.len()
+					summary.updated_paths.len()
 				);
 			} else {
 				println!(
 					"Dry run: would update {} block(s) in {} file(s):",
-					updates.updated_count,
-					updates.updated_files.len()
+					summary.updated_count,
+					summary.updated_paths.len()
 				);
 			}
 
-			let mut paths: Vec<_> = updates.updated_files.keys().collect();
+			let mut paths: Vec<_> = summary.updated_paths.iter().collect();
 			paths.sort();
 
 			for path in paths {
@@ -1656,69 +1778,59 @@ fn run_update_once(
 				println!("  {rel}");
 			}
 		}
-	} else {
-		write_updates(&updates)?;
+	} else if matches!(format, OutputMode::Text) {
+		if summary.updated_count == 0 {
+			println!(
+				"Normalized {} file(s) via formatter integration.",
+				summary.updated_paths.len()
+			);
+		} else {
+			println!(
+				"Updated {} block(s) in {} file(s).",
+				summary.updated_count,
+				summary.updated_paths.len()
+			);
+		}
 
-		if matches!(format, UpdateOutputFormat::Text) {
-			if updates.updated_count == 0 {
-				println!(
-					"Normalized {} file(s) via formatter integration.",
-					updates.updated_files.len()
-				);
-			} else {
-				println!(
-					"Updated {} block(s) in {} file(s).",
-					updates.updated_count,
-					updates.updated_files.len()
-				);
-			}
+		if args.verbose {
+			let mut paths: Vec<_> = summary.updated_paths.iter().collect();
+			paths.sort();
 
-			if args.verbose {
-				let mut paths: Vec<_> = updates.updated_files.keys().collect();
-				paths.sort();
-
-				for path in paths {
-					let rel = relative_display_path(path, root);
-					println!("  {rel}");
-				}
+			for path in paths {
+				let rel = relative_display_path(path, root);
+				println!("  {rel}");
 			}
 		}
 	}
 
-	if matches!(format, UpdateOutputFormat::Json) {
+	if matches!(format, OutputMode::Json) {
 		let updated_files: Vec<String> = {
-			let mut paths: Vec<_> = updates
-				.updated_files
-				.keys()
+			let mut paths: Vec<_> = summary
+				.updated_paths
+				.iter()
 				.map(|path| relative_display_path(path, root))
 				.collect();
 			paths.sort();
 			paths
 		};
-		let warnings: Vec<_> = template_warning_locations(&updates.warnings, &ctx)
+		let warnings: Vec<_> = template_warning_locations(&summary.warnings, &ctx)
 			.into_iter()
-			.map(|(warning, location)| {
-				serde_json::json!({
-					"severity": "warning",
-					"code": "mdt::undefined_variables",
-					"file": relative_display_path(&warning.provider_file, root),
-					"line": location.map(|(_, line, _)| line),
-					"column": location.map(|(_, _, column)| column),
-					"message": template_warning_message(warning, root),
-				})
-			})
+			.map(|(warning, location)| template_warning_json(warning, location, root))
 			.collect();
-		let diagnostics: Vec<_> = sorted_diagnostics(&ctx, root)
-			.into_iter()
-			.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-			.map(|diag| diagnostic_json(diag, root, &options))
+		let diagnostics: Vec<_> = visible_diagnostics
+			.iter()
+			.map(|(rel, diag)| diagnostic_json(diag, rel, &options))
+			.collect();
+		let error_entries: Vec<_> = render_errors
+			.iter()
+			.map(|(rel, err)| render_error_json(err, rel))
 			.collect();
 		let output = serde_json::json!({
 			"ok": render_errors.is_empty(),
 			"dry_run": dry_run,
-			"updated_blocks": updates.updated_count,
+			"updated_blocks": summary.updated_count,
 			"updated_files": updated_files,
-			"errors": render_error_json_entries(render_errors.iter().copied(), root),
+			"errors": error_entries,
 			"orphans": orphan_json_entries(&ctx, root),
 			"warnings": warnings,
 			"diagnostics": diagnostics,
@@ -1737,7 +1849,7 @@ fn run_fetch(
 	args: &MdtCli,
 	root: &Path,
 	frozen: bool,
-	format: FetchOutputFormat,
+	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = RemoteFetchOptions {
 		offline: args.offline,
@@ -1747,10 +1859,10 @@ fn run_fetch(
 	let report = fetch_remote_namespaces(root, options)?;
 
 	match format {
-		FetchOutputFormat::Json => {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+		OutputMode::Json => {
+			println!("{}", report.to_json_pretty());
 		}
-		FetchOutputFormat::Text => {
+		OutputMode::Text => {
 			if report.namespaces.is_empty() {
 				println!("No remote template namespaces configured.");
 				return Ok(());
@@ -1792,6 +1904,16 @@ fn run_fetch(
 	Ok(())
 }
 
+fn count_consumers_by_name(ctx: &ProjectContext) -> HashMap<&str, usize> {
+	let mut counts: HashMap<&str, usize> = HashMap::new();
+	for consumer in &ctx.project.consumers {
+		if consumer.block.r#type == BlockType::Consumer {
+			*counts.entry(consumer.block.name.as_str()).or_default() += 1;
+		}
+	}
+	counts
+}
+
 /// List every block. Validation errors are reported but never hide the
 /// listing — it is the tool for diagnosing them — and still exit with
 /// status 2 afterwards.
@@ -1799,15 +1921,11 @@ fn run_list(
 	args: &MdtCli,
 	root: &Path,
 	namespace_filter: Option<&str>,
-	format: ListOutputFormat,
+	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	use std::io::Write as _;
 
-	let ctx = scan(args, root)?;
-	let has_errors = match format {
-		ListOutputFormat::Text => report_diagnostics(args, &ctx, root),
-		ListOutputFormat::Json => has_error_diagnostics(args, &ctx),
-	};
+	let ctx = scan_for_list(args, root)?;
 
 	let filter_pattern = namespace_filter.map(|ns| format!("{ns}.*"));
 	let matches_ns = |name: &str| {
@@ -1816,32 +1934,23 @@ fn run_list(
 			.is_none_or(|pattern| block_matches_pattern(name, pattern))
 	};
 
-	if matches!(format, ListOutputFormat::Json) {
+	let mut provider_names: Vec<_> = ctx
+		.project
+		.providers
+		.keys()
+		.filter(|name| matches_ns(name))
+		.collect();
+	provider_names.sort();
+
+	if matches!(format, OutputMode::Json) {
 		let options = validation_options(args);
-		let diagnostics: Vec<_> = sorted_diagnostics(&ctx, root)
-			.into_iter()
-			.filter(|diag| diag.is_error(&options) || !diag.is_ignored(&options))
-			.map(|diag| diagnostic_json(diag, root, &options))
+		let visible = visible_sorted_diagnostics(&ctx, root, &options);
+		let has_errors = visible.iter().any(|(_, diag)| diag.is_error(&options));
+		let diagnostics: Vec<_> = visible
+			.iter()
+			.map(|(rel, diag)| diagnostic_json(diag, rel, &options))
 			.collect();
-
-		// One pass over consumers instead of a scan per provider.
-		let mut consumer_counts: HashMap<&str, usize> = HashMap::new();
-
-		for consumer in &ctx.project.consumers {
-			if consumer.block.r#type == BlockType::Consumer {
-				*consumer_counts
-					.entry(consumer.block.name.as_str())
-					.or_default() += 1;
-			}
-		}
-
-		let mut provider_names: Vec<_> = ctx
-			.project
-			.providers
-			.keys()
-			.filter(|name| matches_ns(name))
-			.collect();
-		provider_names.sort();
+		let consumer_counts = count_consumers_by_name(&ctx);
 
 		let providers: Vec<_> = provider_names
 			.into_iter()
@@ -1859,7 +1968,10 @@ fn run_list(
 						map.insert("namespace".to_string(), serde_json::json!(ns));
 					}
 					if entry.origin != mdt_core::TemplateOrigin::Local {
-						map.insert("origin".to_string(), serde_json::json!(entry.origin));
+						map.insert(
+							"origin".to_string(),
+							serde_json::json!(entry.origin.as_str()),
+						);
 					}
 				}
 				obj
@@ -1886,7 +1998,7 @@ fn run_list(
 					.block
 					.transformers
 					.iter()
-					.map(describe_transformer)
+					.map(|transformer| TransformerDisplay(transformer).to_string())
 					.collect();
 				serde_json::json!({
 					"name": consumer.block.name,
@@ -1918,16 +2030,9 @@ fn run_list(
 		return Ok(());
 	}
 
+	let has_errors = report_diagnostics(args, &ctx, root);
 	let stdout = std::io::stdout();
 	let mut out = std::io::BufWriter::new(stdout.lock());
-
-	let mut provider_names: Vec<_> = ctx
-		.project
-		.providers
-		.keys()
-		.filter(|name| matches_ns(name))
-		.collect();
-	provider_names.sort();
 
 	let filtered_consumers: Vec<_> = ctx
 		.project
@@ -1950,16 +2055,7 @@ fn run_list(
 	// Providers
 	if !provider_names.is_empty() {
 		writeln!(out, "{}", styled!(stdout, "Providers:", bold))?;
-		// One pass over consumers instead of a scan per provider.
-		let mut consumer_counts: HashMap<&str, usize> = HashMap::new();
-
-		for consumer in &ctx.project.consumers {
-			if consumer.block.r#type == BlockType::Consumer {
-				*consumer_counts
-					.entry(consumer.block.name.as_str())
-					.or_default() += 1;
-			}
-		}
+		let consumer_counts = count_consumers_by_name(&ctx);
 
 		for name in &provider_names {
 			let entry = &ctx.project.providers[*name];
@@ -2014,7 +2110,7 @@ fn run_list(
 				} else {
 					out.write_all(b"|")?;
 				}
-				write_transformer(&mut out, transformer)?;
+				write!(out, "{}", TransformerDisplay(transformer))?;
 			}
 			writeln!(out, " [{status}]")?;
 		}
@@ -2036,42 +2132,28 @@ fn run_list(
 	Ok(())
 }
 
-/// Write a transformer as written in a tag, e.g. `linePrefix:"/// ":true`.
-fn write_transformer(
-	out: &mut impl std::io::Write,
-	transformer: &mdt_core::Transformer,
-) -> std::io::Result<()> {
-	write!(out, "{}", transformer.r#type)?;
-	for argument in &transformer.args {
-		match argument {
-			mdt_core::Argument::String(value) => write!(out, ":{value:?}")?,
-			mdt_core::Argument::Number(value) => write!(out, ":{value}")?,
-			mdt_core::Argument::Boolean(value) => write!(out, ":{value}")?,
-			_ => write!(out, ":?")?,
-		}
-	}
-	Ok(())
-}
+/// Format a transformer as written in a tag, e.g. `linePrefix:"/// ":true`.
+struct TransformerDisplay<'a>(&'a mdt_core::Transformer);
 
-/// A transformer as written in a tag, e.g. `linePrefix:"/// ":true`.
-fn describe_transformer(transformer: &mdt_core::Transformer) -> String {
-	let arguments = transformer.args.iter().map(|argument| {
-		match argument {
-			mdt_core::Argument::String(value) => format!(":{value:?}"),
-			mdt_core::Argument::Number(value) => format!(":{value}"),
-			mdt_core::Argument::Boolean(value) => format!(":{value}"),
-			_ => ":?".to_string(),
+impl fmt::Display for TransformerDisplay<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}", self.0.r#type)?;
+		for argument in &self.0.args {
+			match argument {
+				mdt_core::Argument::String(value) => write!(f, ":{value:?}")?,
+				mdt_core::Argument::Number(value) => write!(f, ":{value}")?,
+				mdt_core::Argument::Boolean(value) => write!(f, ":{value}")?,
+				_ => f.write_str(":?")?,
+			}
 		}
-	});
-	std::iter::once(transformer.r#type.to_string())
-		.chain(arguments)
-		.collect()
+		Ok(())
+	}
 }
 
 fn run_info(
 	args: &MdtCli,
 	root: &Path,
-	format: InfoOutputFormat,
+	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
 	let report = mdt_core::info::info_report_with_remote_options(
@@ -2087,10 +2169,10 @@ fn run_info(
 	};
 
 	match format {
-		InfoOutputFormat::Json => {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+		OutputMode::Json => {
+			println!("{}", report.to_json_pretty());
 		}
-		InfoOutputFormat::Text => {
+		OutputMode::Text => {
 			println!("{}", styled!(stdout, "mdt info", bold));
 
 			print_section("Project");
@@ -2255,7 +2337,7 @@ fn run_info(
 fn run_doctor(
 	args: &MdtCli,
 	root: &Path,
-	format: DoctorOutputFormat,
+	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
 	let options = validation_options(args);
 	let report = mdt_core::doctor::doctor_report_with_remote_options(
@@ -2265,17 +2347,24 @@ fn run_doctor(
 	);
 
 	match format {
-		DoctorOutputFormat::Json => {
-			println!("{}", serde_json::to_string_pretty(&report)?);
+		OutputMode::Json => {
+			println!("{}", report.to_json_pretty());
 		}
-		DoctorOutputFormat::Text => {
+		OutputMode::Text => {
 			println!("{}", styled!(stdout, "mdt doctor", bold));
 			for check in &report.checks {
 				let tag = match check.status {
 					DoctorStatus::Pass => styled!(stdout, check.status.tag(), green_bold),
 					DoctorStatus::Warn => styled!(stdout, check.status.tag(), yellow_bold),
 					DoctorStatus::Fail => styled!(stdout, check.status.tag(), red_bold),
-					DoctorStatus::Skip => check.status.tag().to_string(),
+					DoctorStatus::Skip => {
+						Styled {
+							prefix: "",
+							suffix: "",
+							value: check.status.tag(),
+							enabled: false,
+						}
+					}
 				};
 				println!("[{tag}] {:<22} {}", check.title, check.message);
 
@@ -2303,190 +2392,195 @@ fn run_mcp(root: &Path) {
 	mdt_mcp::run_server_in(root.to_path_buf());
 }
 
-fn assistant_id(assistant: Assistant) -> &'static str {
-	match assistant {
-		Assistant::Generic => "generic",
-		Assistant::Claude => "claude",
-		Assistant::Cursor => "cursor",
-		Assistant::Copilot => "copilot",
-		Assistant::Pi => "pi",
+const ASSISTANT_GUIDANCE: &[&str] = &[
+	"Before editing mdt templates or synced docs, run `mdt skill` to load the mdt agent skill \
+	 (tag syntax, transformers, configuration, and workflow for the installed version).",
+	"Edit providers in `.templates/*.t.md`, never the synced copies, and prefer reusing an \
+	 existing provider (`mdt list` or `mdt_find_reuse`) over creating a new one.",
+	"After documentation edits, run `mdt check`; run `mdt update` when consumers are stale.",
+];
+
+#[derive(Clone, Copy)]
+enum McpConfigKind {
+	McpServersPlain,
+	McpServersStdio,
+	VsCodeServersStdio,
+}
+
+impl McpConfigKind {
+	const fn pretty_json(self) -> &'static str {
+		match self {
+			Self::McpServersPlain => {
+				"{\n  \"mcpServers\": {\n    \"mdt\": {\n      \"args\": [\n        \"mcp\"\n      \
+				 ],\n      \"command\": \"mdt\"\n    }\n  }\n}"
+			}
+			Self::McpServersStdio => {
+				"{\n  \"mcpServers\": {\n    \"mdt\": {\n      \"args\": [\n        \"mcp\"\n      \
+				 ],\n      \"command\": \"mdt\",\n      \"type\": \"stdio\"\n    }\n  }\n}"
+			}
+			Self::VsCodeServersStdio => {
+				"{\n  \"servers\": {\n    \"mdt\": {\n      \"args\": [\n        \"mcp\"\n      \
+				 ],\n      \"command\": \"mdt\",\n      \"type\": \"stdio\"\n    }\n  }\n}"
+			}
+		}
+	}
+
+	fn to_json_value(self) -> serde_json::Value {
+		match self {
+			Self::McpServersPlain => {
+				serde_json::json!({
+					"mcpServers": { "mdt": { "command": "mdt", "args": ["mcp"] } }
+				})
+			}
+			Self::McpServersStdio => {
+				serde_json::json!({
+					"mcpServers": { "mdt": { "type": "stdio", "command": "mdt", "args": ["mcp"] } }
+				})
+			}
+			Self::VsCodeServersStdio => {
+				serde_json::json!({
+					"servers": { "mdt": { "type": "stdio", "command": "mdt", "args": ["mcp"] } }
+				})
+			}
+		}
 	}
 }
 
-fn assistant_display_name(assistant: Assistant) -> &'static str {
-	match assistant {
-		Assistant::Generic => "Generic MCP client",
-		Assistant::Claude => "Claude Code",
-		Assistant::Cursor => "Cursor",
-		Assistant::Copilot => "GitHub Copilot (VS Code)",
-		Assistant::Pi => "Pi",
-	}
+struct AssistantProfile {
+	id: &'static str,
+	display_name: &'static str,
+	skills_dir: Option<&'static str>,
+	mcp_config_file: Option<&'static str>,
+	mcp_install_command: Option<&'static str>,
+	mcp_config: Option<McpConfigKind>,
+	notes: &'static [&'static str],
 }
 
-/// Where an assistant reads its MCP configuration, and the snippet to put
-/// there. `None` for assistants without a built-in MCP client.
-fn assistant_mcp_setup(assistant: Assistant) -> Option<(&'static str, serde_json::Value)> {
-	let server = serde_json::json!({ "command": "mdt", "args": ["mcp"] });
-	let stdio_server = serde_json::json!({ "type": "stdio", "command": "mdt", "args": ["mcp"] });
-
+fn assistant_profile(assistant: Assistant) -> AssistantProfile {
 	match assistant {
 		Assistant::Generic => {
-			Some((
-				"your client's MCP settings (stdio server)",
-				serde_json::json!({ "mcpServers": { "mdt": server } }),
-			))
+			AssistantProfile {
+				id: "generic",
+				display_name: "Generic MCP client",
+				skills_dir: Some(".agents/skills"),
+				mcp_config_file: Some("your client's MCP settings (stdio server)"),
+				mcp_install_command: None,
+				mcp_config: Some(McpConfigKind::McpServersPlain),
+				notes: &[
+					"Add the MCP snippet to any client that supports stdio MCP servers. The \
+					 server's project root is the directory it starts in; add `--path <repo>` to \
+					 `args` for a user-level config.",
+					"`.agents/skills` is a shared project skills directory; check which directory \
+					 your agent loads skills from. Agents without skill support can still learn \
+					 mdt from `mdt skill` when the guidance above is in AGENTS.md.",
+				],
+			}
 		}
 		Assistant::Claude => {
-			Some((
-				".mcp.json",
-				serde_json::json!({ "mcpServers": { "mdt": stdio_server } }),
-			))
+			AssistantProfile {
+				id: "claude",
+				display_name: "Claude Code",
+				skills_dir: Some(".claude/skills"),
+				mcp_config_file: Some(".mcp.json"),
+				mcp_install_command: Some(
+					"claude mcp add --transport stdio --scope project mdt -- mdt mcp",
+				),
+				mcp_config: Some(McpConfigKind::McpServersStdio),
+				notes: &[
+					"`claude mcp add ... --scope project` writes `.mcp.json` at the repository \
+					 root; commit it to share the server with your team.",
+					"`mdt skill --install .claude/skills` adds the skill for this project; use \
+					 `~/.claude/skills` to install it for every project.",
+				],
+			}
 		}
 		Assistant::Cursor => {
-			Some((
-				".cursor/mcp.json",
-				serde_json::json!({ "mcpServers": { "mdt": server } }),
-			))
-		}
-		// VS Code keys servers by `servers`, not `mcpServers`.
-		Assistant::Copilot => {
-			Some((
-				".vscode/mcp.json",
-				serde_json::json!({ "servers": { "mdt": stdio_server } }),
-			))
-		}
-		Assistant::Pi => None,
-	}
-}
-
-/// The directory the assistant loads project skills from, if it has one.
-fn assistant_skills_dir(assistant: Assistant) -> Option<&'static str> {
-	match assistant {
-		Assistant::Claude => Some(".claude/skills"),
-		Assistant::Copilot => Some(".github/skills"),
-		Assistant::Pi => Some(".pi/skills"),
-		// The shared project skills directory (Pi reads it too).
-		Assistant::Generic => Some(".agents/skills"),
-		Assistant::Cursor => None,
-	}
-}
-
-fn assistant_setup_payload(assistant: Assistant) -> serde_json::Value {
-	let mcp_setup = assistant_mcp_setup(assistant);
-
-	let install_command = match assistant {
-		Assistant::Claude => {
-			Some("claude mcp add --transport stdio --scope project mdt -- mdt mcp")
-		}
-		_ => None,
-	};
-
-	let skill_install =
-		assistant_skills_dir(assistant).map(|dir| format!("mdt skill --install {dir}"));
-	let guidance = vec![
-		"Before editing mdt templates or synced docs, run `mdt skill` to load the mdt agent skill \
-		 (tag syntax, transformers, configuration, and workflow for the installed version)."
-			.to_string(),
-		"Edit providers in `.templates/*.t.md`, never the synced copies, and prefer reusing an \
-		 existing provider (`mdt list` or `mdt_find_reuse`) over creating a new one."
-			.to_string(),
-		"After documentation edits, run `mdt check`; run `mdt update` when consumers are stale."
-			.to_string(),
-	];
-
-	let notes = match assistant {
-		Assistant::Generic => {
-			vec![
-				"Add the MCP snippet to any client that supports stdio MCP servers. The server's \
-				 project root is the directory it starts in; add `--path <repo>` to `args` for a \
-				 user-level config."
-					.to_string(),
-				"`.agents/skills` is a shared project skills directory; check which directory \
-				 your agent loads skills from. Agents without skill support can still learn mdt \
-				 from `mdt skill` when the guidance above is in AGENTS.md."
-					.to_string(),
-			]
-		}
-		Assistant::Claude => {
-			vec![
-				"`claude mcp add ... --scope project` writes `.mcp.json` at the repository root; \
-				 commit it to share the server with your team."
-					.to_string(),
-				"`mdt skill --install .claude/skills` adds the skill for this project; use \
-				 `~/.claude/skills` to install it for every project."
-					.to_string(),
-			]
-		}
-		Assistant::Cursor => {
-			vec![
-				"Use `.cursor/mcp.json` for this project or `~/.cursor/mcp.json` for every \
-				 project."
-					.to_string(),
-				"Add the guidance above to `.cursor/rules` or AGENTS.md so agents load the skill \
-				 with `mdt skill` before editing docs."
-					.to_string(),
-			]
+			AssistantProfile {
+				id: "cursor",
+				display_name: "Cursor",
+				skills_dir: None,
+				mcp_config_file: Some(".cursor/mcp.json"),
+				mcp_install_command: None,
+				mcp_config: Some(McpConfigKind::McpServersPlain),
+				notes: &[
+					"Use `.cursor/mcp.json` for this project or `~/.cursor/mcp.json` for every \
+					 project.",
+					"Add the guidance above to `.cursor/rules` or AGENTS.md so agents load the \
+					 skill with `mdt skill` before editing docs.",
+				],
+			}
 		}
 		Assistant::Copilot => {
-			vec![
-				"VS Code reads `.vscode/mcp.json`, which keys servers by `servers` (not \
-				 `mcpServers`)."
-					.to_string(),
-				"`mdt skill --install .github/skills` adds the skill for Copilot agents in this \
-				 repository."
-					.to_string(),
-			]
+			AssistantProfile {
+				id: "copilot",
+				display_name: "GitHub Copilot (VS Code)",
+				skills_dir: Some(".github/skills"),
+				mcp_config_file: Some(".vscode/mcp.json"),
+				mcp_install_command: None,
+				mcp_config: Some(McpConfigKind::VsCodeServersStdio),
+				notes: &[
+					"VS Code reads `.vscode/mcp.json`, which keys servers by `servers` (not \
+					 `mcpServers`).",
+					"`mdt skill --install .github/skills` adds the skill for Copilot agents in \
+					 this repository.",
+				],
+			}
 		}
 		Assistant::Pi => {
-			vec![
-				"Pi has no built-in MCP client, so it works with mdt through the CLI and the \
-				 skill."
-					.to_string(),
-				"Install the skill with `mdt skill --install .pi/skills`, or from npm with `pi \
-				 install npm:@m-d-t/skills`."
-					.to_string(),
-			]
+			AssistantProfile {
+				id: "pi",
+				display_name: "Pi",
+				skills_dir: Some(".pi/skills"),
+				mcp_config_file: None,
+				mcp_install_command: None,
+				mcp_config: None,
+				notes: &[
+					"Pi has no built-in MCP client, so it works with mdt through the CLI and the \
+					 skill.",
+					"Install the skill with `mdt skill --install .pi/skills`, or from npm with \
+					 `pi install npm:@m-d-t/skills`.",
+				],
+			}
 		}
-	};
-
-	serde_json::json!({
-		"id": assistant_id(assistant),
-		"assistant": assistant_display_name(assistant),
-		"strategy": {
-			"type": "official-profile",
-			"scope": "config-snippets-and-guidance",
-			"summary": "mdt ships assistant setup presets and repo-local guidance, not a plugin marketplace."
-		},
-		"skill": {
-			"print_command": "mdt skill",
-			"install_command": skill_install,
-		},
-		"mcp_config_file": mcp_setup.as_ref().map(|(file, _)| *file),
-		"mcp_install_command": install_command,
-		"mcp_config": mcp_setup.map(|(_, config)| config),
-		"repo_guidance": guidance,
-		"notes": notes,
-	})
+	}
 }
 
-fn run_assist(
-	assistant: Assistant,
-	format: AssistOutputFormat,
-) -> Result<(), Box<dyn std::error::Error>> {
-	let payload = assistant_setup_payload(assistant);
+fn run_assist(assistant: Assistant, format: OutputMode) -> Result<(), Box<dyn std::error::Error>> {
+	let profile = assistant_profile(assistant);
 
 	match format {
-		AssistOutputFormat::Json => {
+		OutputMode::Json => {
+			let skill_install = profile
+				.skills_dir
+				.map(|dir| format!("mdt skill --install {dir}"));
+			let payload = serde_json::json!({
+				"id": profile.id,
+				"assistant": profile.display_name,
+				"strategy": {
+					"type": "official-profile",
+					"scope": "config-snippets-and-guidance",
+					"summary": "mdt ships assistant setup presets and repo-local guidance, not a plugin marketplace."
+				},
+				"skill": {
+					"print_command": "mdt skill",
+					"install_command": skill_install,
+				},
+				"mcp_config_file": profile.mcp_config_file,
+				"mcp_install_command": profile.mcp_install_command,
+				"mcp_config": profile.mcp_config.map(McpConfigKind::to_json_value),
+				"repo_guidance": ASSISTANT_GUIDANCE,
+				"notes": profile.notes,
+			});
 			println!("{}", serde_json::to_string_pretty(&payload)?);
 		}
-		AssistOutputFormat::Text => {
+		OutputMode::Text => {
 			println!("{}", styled!(stdout, "mdt assist", bold));
 			println!();
-			println!("Assistant: {}", assistant_display_name(assistant));
+			println!("Assistant: {}", profile.display_name);
 			println!();
 			println!("Load the mdt skill:");
-			if let Some(command) = payload["skill"]["install_command"].as_str() {
-				println!("  {command}");
+			if let Some(dir) = profile.skills_dir {
+				println!("  mdt skill --install {dir}");
 				println!("  (or run `mdt skill` to print it into the conversation)");
 			} else {
 				println!("  mdt skill");
@@ -2494,33 +2588,29 @@ fn run_assist(
 
 			println!();
 			println!("MCP server:");
-			if let Some(file) = payload["mcp_config_file"].as_str() {
-				if let Some(command) = payload["mcp_install_command"].as_str() {
+			if let (Some(file), Some(config)) = (profile.mcp_config_file, profile.mcp_config) {
+				if let Some(command) = profile.mcp_install_command {
 					println!("  {command}");
 					println!("  or add to {file}:");
 				} else {
 					println!("  add to {file}:");
 				}
 
-				println!("{}", serde_json::to_string_pretty(&payload["mcp_config"])?);
+				println!("{}", config.pretty_json());
 			} else {
-				println!("  not supported by {}", assistant_display_name(assistant));
+				println!("  not supported by {}", profile.display_name);
 			}
 
 			println!();
 			println!("Suggested repo-local guidance:");
-			for item in payload["repo_guidance"].as_array().into_iter().flatten() {
-				if let Some(text) = item.as_str() {
-					println!("- {text}");
-				}
+			for text in ASSISTANT_GUIDANCE {
+				println!("- {text}");
 			}
 
 			println!();
-			println!("Notes for {}:", assistant_display_name(assistant));
-			for item in payload["notes"].as_array().into_iter().flatten() {
-				if let Some(text) = item.as_str() {
-					println!("- {text}");
-				}
+			println!("Notes for {}:", profile.display_name);
+			for text in profile.notes {
+				println!("- {text}");
 			}
 		}
 	}
@@ -2530,14 +2620,12 @@ fn run_assist(
 
 fn run_skill(reference: bool, install: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
 	let Some(skills_dir) = install else {
-		print!(
-			"{}",
-			if reference {
-				skill::REFERENCE_MD
-			} else {
-				skill::SKILL_MD
-			}
-		);
+		let text = if reference {
+			skill::reference_md()
+		} else {
+			skill::skill_md()
+		};
+		print!("{text}");
 
 		return Ok(());
 	};
@@ -2557,11 +2645,8 @@ fn run_skill(reference: bool, install: Option<&Path>) -> Result<(), Box<dyn std:
 	Ok(())
 }
 
-// The `Ok` keeps this arm the same type as the other command handlers.
-#[allow(clippy::unnecessary_wraps)]
-fn run_completions(shell: clap_complete::Shell) -> Result<(), Box<dyn std::error::Error>> {
-	let mut command = MdtCli::command();
-	clap_complete::generate(shell, &mut command, "mdt", &mut std::io::stdout());
+fn run_completions(shell: Shell) -> Result<(), Box<dyn std::error::Error>> {
+	generate_completions(shell, &mut std::io::stdout())?;
 
 	Ok(())
 }
@@ -2596,9 +2681,8 @@ fn run_hook(root: &Path, command: HookCommand) -> Result<(), Box<dyn std::error:
 	Ok(())
 }
 
-/// Describe a template warning for humans.
-fn template_warning_message(warning: &TemplateWarning, root: &Path) -> String {
-	let rel = relative_display_path(&warning.provider_file, root);
+/// Describe a template warning for humans using a precomputed relative path.
+fn template_warning_message_with_rel(warning: &TemplateWarning, rel: &str) -> String {
 	let vars = warning.undefined_variables.join(", ");
 
 	if warning.template_rendered {
@@ -2618,18 +2702,21 @@ fn template_warning_message(warning: &TemplateWarning, root: &Path) -> String {
 
 /// Print warnings about undefined template variables.
 fn print_template_warnings(warnings: &[TemplateWarning], root: &Path) {
-	let mut sorted_warnings: Vec<_> = warnings.iter().collect();
-	sorted_warnings.sort_by(|a, b| {
-		relative_display_path(&a.provider_file, root)
-			.cmp(&relative_display_path(&b.provider_file, root))
+	let mut sorted_warnings: Vec<_> = warnings
+		.iter()
+		.map(|warning| (relative_display_path(&warning.provider_file, root), warning))
+		.collect();
+	sorted_warnings.sort_unstable_by(|(rel_a, a), (rel_b, b)| {
+		rel_a
+			.cmp(rel_b)
 			.then_with(|| a.block_name.cmp(&b.block_name))
 	});
 
-	for warning in sorted_warnings {
+	for (rel, warning) in sorted_warnings {
 		eprintln!(
 			"{} {}",
 			styled!(stderr, "warning:", yellow_bold),
-			template_warning_message(warning, root)
+			template_warning_message_with_rel(warning, &rel)
 		);
 	}
 }

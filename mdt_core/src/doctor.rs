@@ -8,21 +8,23 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::BlockType;
 use crate::MdtConfig;
+use crate::OrphanConsumer;
 use crate::check_project;
 use crate::project::ConsumerEntry;
 use crate::project::DiagnosticKind;
-use crate::project::NamespaceRenderConfig;
 use crate::project::ProjectContext;
 use crate::project::ProviderEntry;
 use crate::project::ScanOptions;
 use crate::project::ValidationOptions;
 use crate::project::inspect_project_cache;
 use crate::project::relative_display_path;
+use crate::project::scan_project_with_config_detailed;
 use crate::project::scan_project_with_options;
 use crate::project::suggest_similar_provider_names;
 use crate::remote::RemoteFetchOptions;
@@ -32,12 +34,41 @@ use crate::remote::RemoteFetchOptions;
 /// Forward slashes are used on every platform so printed diagnostics and
 /// JSON reports render identically across operating systems.
 pub fn display_path(path: impl AsRef<Path>) -> String {
-	path.as_ref().display().to_string().replace('\\', "/")
+	display_path_inner(path.as_ref())
+}
+
+fn display_path_inner(path: &Path) -> String {
+	let text = path.to_string_lossy();
+	if text.contains('\\') {
+		text.replace('\\', "/")
+	} else {
+		text.into_owned()
+	}
+}
+
+/// Append a JSON-escaped quoted string to `out` without `serde`.
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+	out.push('"');
+	for ch in s.chars() {
+		match ch {
+			'"' => out.push_str("\\\""),
+			'\\' => out.push_str("\\\\"),
+			'\x08' => out.push_str("\\b"),
+			'\x0c' => out.push_str("\\f"),
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'\t' => out.push_str("\\t"),
+			c if (c as u32) < 0x20 => {
+				let _ = write!(out, "\\u{:04x}", c as u32);
+			}
+			c => out.push(c),
+		}
+	}
+	out.push('"');
 }
 
 /// The outcome of a doctor check.
-#[derive(Debug, Clone, Copy, serde::Serialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum DoctorStatus {
 	Pass,
 	Warn,
@@ -56,10 +87,25 @@ impl DoctorStatus {
 			Self::Skip => "SKIP",
 		}
 	}
+
+	/// The lowercase JSON status string (`"pass"`, `"warn"`, `"fail"`, `"skip"`).
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pass => "pass",
+			Self::Warn => "warn",
+			Self::Fail => "fail",
+			Self::Skip => "skip",
+		}
+	}
+
+	/// Convert this status into a JSON string value.
+	pub fn to_json_value(self) -> serde_json::Value {
+		serde_json::Value::String(self.as_str().to_string())
+	}
 }
 
 /// One health check: what was inspected, how it ended, and how to fix it.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug)]
 pub struct DoctorCheck {
 	pub id: &'static str,
 	pub title: &'static str,
@@ -68,8 +114,35 @@ pub struct DoctorCheck {
 	pub hint: Option<String>,
 }
 
+impl DoctorCheck {
+	/// Convert this check into a JSON object matching the `mdt doctor --format json` schema.
+	pub fn to_json_value(&self) -> serde_json::Value {
+		let mut map = serde_json::Map::with_capacity(5);
+		map.insert(
+			"id".to_string(),
+			serde_json::Value::String(self.id.to_string()),
+		);
+		map.insert(
+			"title".to_string(),
+			serde_json::Value::String(self.title.to_string()),
+		);
+		map.insert("status".to_string(), self.status.to_json_value());
+		map.insert(
+			"message".to_string(),
+			serde_json::Value::String(self.message.clone()),
+		);
+		map.insert(
+			"hint".to_string(),
+			self.hint.as_ref().map_or(serde_json::Value::Null, |h| {
+				serde_json::Value::String(h.clone())
+			}),
+		);
+		serde_json::Value::Object(map)
+	}
+}
+
 /// How many checks ended in each status.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default)]
 pub struct DoctorSummary {
 	pub pass: usize,
 	pub warn: usize,
@@ -77,12 +150,80 @@ pub struct DoctorSummary {
 	pub skip: usize,
 }
 
+impl DoctorSummary {
+	/// Convert this summary into a JSON object matching the `mdt doctor --format json` schema.
+	pub fn to_json_value(&self) -> serde_json::Value {
+		let mut map = serde_json::Map::with_capacity(4);
+		map.insert("pass".to_string(), serde_json::Value::from(self.pass));
+		map.insert("warn".to_string(), serde_json::Value::from(self.warn));
+		map.insert("fail".to_string(), serde_json::Value::from(self.fail));
+		map.insert("skip".to_string(), serde_json::Value::from(self.skip));
+		serde_json::Value::Object(map)
+	}
+}
+
 /// The full `mdt doctor` outcome.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug)]
 pub struct DoctorReport {
 	pub ok: bool,
 	pub summary: DoctorSummary,
 	pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+	/// Convert this report into a JSON value matching the `mdt doctor --format json` schema.
+	pub fn to_json_value(&self) -> serde_json::Value {
+		let mut map = serde_json::Map::with_capacity(3);
+		map.insert("ok".to_string(), serde_json::Value::Bool(self.ok));
+		map.insert("summary".to_string(), self.summary.to_json_value());
+		map.insert(
+			"checks".to_string(),
+			serde_json::Value::Array(self.checks.iter().map(DoctorCheck::to_json_value).collect()),
+		);
+		serde_json::Value::Object(map)
+	}
+
+	/// Render this report as 2-space pretty-printed JSON in canonical struct
+	/// field order (`ok`, `summary`, `checks`).
+	pub fn to_json_pretty(&self) -> String {
+		let mut out = String::with_capacity(256 + self.checks.len() * 192);
+		out.push_str("{\n  \"ok\": ");
+		out.push_str(if self.ok { "true" } else { "false" });
+		let _ = write!(
+			out,
+			",\n  \"summary\": {{\n    \"pass\": {},\n    \"warn\": {},\n    \"fail\": {},\n    \
+			 \"skip\": {}\n  }},\n  \"checks\": [",
+			self.summary.pass, self.summary.warn, self.summary.fail, self.summary.skip
+		);
+
+		if self.checks.is_empty() {
+			out.push_str("]\n}");
+			return out;
+		}
+
+		for (idx, check) in self.checks.iter().enumerate() {
+			if idx > 0 {
+				out.push(',');
+			}
+			out.push_str("\n    {\n      \"id\": ");
+			push_json_str(&mut out, check.id);
+			out.push_str(",\n      \"title\": ");
+			push_json_str(&mut out, check.title);
+			out.push_str(",\n      \"status\": ");
+			push_json_str(&mut out, check.status.as_str());
+			out.push_str(",\n      \"message\": ");
+			push_json_str(&mut out, &check.message);
+			out.push_str(",\n      \"hint\": ");
+			match &check.hint {
+				Some(hint) => push_json_str(&mut out, hint),
+				None => out.push_str("null"),
+			}
+			out.push_str("\n    }");
+		}
+
+		out.push_str("\n  ]\n}");
+		out
+	}
 }
 
 /// Append one check to `checks`.
@@ -94,11 +235,22 @@ pub fn add_doctor_check(
 	message: impl Into<String>,
 	hint: Option<String>,
 ) {
+	push_doctor_check(checks, id, title, status, message.into(), hint);
+}
+
+fn push_doctor_check(
+	checks: &mut Vec<DoctorCheck>,
+	id: &'static str,
+	title: &'static str,
+	status: DoctorStatus,
+	message: String,
+	hint: Option<String>,
+) {
 	checks.push(DoctorCheck {
 		id,
 		title,
 		status,
-		message: message.into(),
+		message,
 		hint,
 	});
 }
@@ -178,12 +330,13 @@ pub fn sorted_render_errors<'a>(
 	root: &Path,
 ) -> Vec<&'a crate::RenderError> {
 	let mut render_errors: Vec<_> = result.render_errors.iter().collect();
-	render_errors.sort_by(|a, b| {
-		relative_display_path(&a.file, root)
-			.cmp(&relative_display_path(&b.file, root))
-			.then_with(|| a.line.cmp(&b.line))
-			.then_with(|| a.column.cmp(&b.column))
-			.then_with(|| a.block_name.cmp(&b.block_name))
+	render_errors.sort_by_cached_key(|&err| {
+		(
+			relative_display_path(&err.file, root),
+			err.line,
+			err.column,
+			err.block_name.as_str(),
+		)
 	});
 	render_errors
 }
@@ -257,14 +410,19 @@ pub fn doctor_report_with_remote_options(
 ) -> DoctorReport {
 	let mut checks = Vec::new();
 
-	let (config_path, config, config_error) = match MdtConfig::load_with_path(root) {
-		Ok(Some((path, config))) => (Some(path), Some(config), None),
-		Ok(None) => (None, None, None),
-		Err(error) => (MdtConfig::resolve_path(root), None, Some(error)),
+	let config_path = MdtConfig::resolve_path(root);
+	let (config, config_error) = match &config_path {
+		Some(path) => {
+			match MdtConfig::load_from_file(root, path) {
+				Ok(config) => (Some(config), None),
+				Err(error) => (None, Some(error)),
+			}
+		}
+		None => (None, None),
 	};
 
 	if let Some(path) = &config_path {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"config_discovery",
 			"Config Discovery",
@@ -273,12 +431,12 @@ pub fn doctor_report_with_remote_options(
 			None,
 		);
 	} else {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"config_discovery",
 			"Config Discovery",
 			DoctorStatus::Warn,
-			"no config file found (using defaults)",
+			"no config file found (using defaults)".to_string(),
 			Some(
 				"create `mdt.toml`, `.mdt.toml`, or `.config/mdt.toml` to define data and scan \
 				 rules"
@@ -288,7 +446,7 @@ pub fn doctor_report_with_remote_options(
 	}
 
 	if let Some(error) = &config_error {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"config_parse",
 			"Config Parse",
@@ -300,7 +458,7 @@ pub fn doctor_report_with_remote_options(
 
 	let loaded_data: Result<HashMap<String, serde_json::Value>, String> = match &config {
 		Some(config) if config.data.is_empty() => {
-			add_doctor_check(
+			push_doctor_check(
 				&mut checks,
 				"data_sources",
 				"Data Sources",
@@ -314,7 +472,7 @@ pub fn doctor_report_with_remote_options(
 		Some(config) => {
 			match config.load_data(root) {
 				Ok(loaded_data) => {
-					add_doctor_check(
+					push_doctor_check(
 						&mut checks,
 						"data_sources",
 						"Data Sources",
@@ -326,7 +484,7 @@ pub fn doctor_report_with_remote_options(
 				}
 				Err(error) => {
 					let err_text = error.to_string();
-					add_doctor_check(
+					push_doctor_check(
 						&mut checks,
 						"data_sources",
 						"Data Sources",
@@ -343,7 +501,7 @@ pub fn doctor_report_with_remote_options(
 			}
 		}
 		None => {
-			add_doctor_check(
+			push_doctor_check(
 				&mut checks,
 				"data_sources",
 				"Data Sources",
@@ -355,16 +513,15 @@ pub fn doctor_report_with_remote_options(
 		}
 	};
 
-	let template_paths: Vec<PathBuf> = config
+	let template_paths: &[PathBuf] = config
 		.as_ref()
-		.map(|cfg| cfg.templates.paths.clone())
-		.unwrap_or_default();
+		.map_or(&[], |cfg| cfg.templates.paths.as_slice());
 
 	if template_paths
 		.iter()
 		.any(|path| is_canonical_template_dir(path))
 	{
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"template_layout",
 			"Template Layout",
@@ -373,7 +530,7 @@ pub fn doctor_report_with_remote_options(
 			None,
 		);
 	} else if root.join(".templates").is_dir() {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"template_layout",
 			"Template Layout",
@@ -387,7 +544,7 @@ pub fn doctor_report_with_remote_options(
 			.map(display_path)
 			.collect::<Vec<_>>()
 			.join(", ");
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"template_layout",
 			"Template Layout",
@@ -396,7 +553,7 @@ pub fn doctor_report_with_remote_options(
 			Some("prefer `.templates/` as the canonical location for template files".to_string()),
 		);
 	} else if root.join("templates").is_dir() {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"template_layout",
 			"Template Layout",
@@ -405,7 +562,7 @@ pub fn doctor_report_with_remote_options(
 			Some("consider moving templates to `.templates/` for consistency".to_string()),
 		);
 	} else {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"template_layout",
 			"Template Layout",
@@ -418,8 +575,19 @@ pub fn doctor_report_with_remote_options(
 	let mut scan_options = ScanOptions::from_config(config.as_ref());
 	scan_options.remote_options = remote_options;
 	// Block checks scan without loading `[data]`, so a broken data file does
-	// not hide unrelated block problems.
-	let scanned_project = match scan_project_with_options(root, &scan_options) {
+	// not hide unrelated block problems. When config parsed cleanly, reuse the
+	// cache inspection returned alongside the scan to avoid reading the index
+	// cache manifest twice.
+	let (scan_result, cache_inspection) = if config_error.is_none() {
+		match scan_project_with_config_detailed(root, remote_options, false, true) {
+			Ok((ctx, cache)) => (Ok(ctx.project), Some(cache)),
+			Err(error) => (Err(error), None),
+		}
+	} else {
+		(scan_project_with_options(root, &scan_options), None)
+	};
+
+	let sync_check_result = match scan_result {
 		Ok(project) => {
 			if let Some(cfg) = config.as_ref() {
 				let remote_namespaces: Vec<_> = cfg
@@ -447,7 +615,7 @@ pub fn doctor_report_with_remote_options(
 						})
 						.collect();
 					if unlocked.is_empty() {
-						add_doctor_check(
+						push_doctor_check(
 							&mut checks,
 							"remote_templates",
 							"Remote Templates",
@@ -459,7 +627,7 @@ pub fn doctor_report_with_remote_options(
 							None,
 						);
 					} else {
-						add_doctor_check(
+						push_doctor_check(
 							&mut checks,
 							"remote_templates",
 							"Remote Templates",
@@ -479,8 +647,30 @@ pub fn doctor_report_with_remote_options(
 					}
 				}
 			}
-			add_block_checks(&mut checks, &project, root, options);
-			Ok(project)
+
+			match (config_error, loaded_data) {
+				(None, Ok(data)) => {
+					let ctx = ProjectContext::from_parts(root.to_path_buf(), project, data, config);
+					let check_res = check_project(&ctx).map_err(|e| e.to_string());
+					let precomputed_orphans = check_res.as_ref().ok().map(|r| r.orphans.as_slice());
+					add_block_checks(
+						&mut checks,
+						&ctx.project,
+						root,
+						options,
+						precomputed_orphans,
+					);
+					check_res
+				}
+				(Some(err), _) => {
+					add_block_checks(&mut checks, &project, root, options, None);
+					Err(err.to_string())
+				}
+				(None, Err(err)) => {
+					add_block_checks(&mut checks, &project, root, options, None);
+					Err(err)
+				}
+			}
 		}
 		Err(error) => {
 			let err_text = error.to_string();
@@ -490,7 +680,7 @@ pub fn doctor_report_with_remote_options(
 					first_file,
 					second_file,
 				} => {
-					add_doctor_check(
+					push_doctor_check(
 						&mut checks,
 						"duplicate_providers",
 						"Duplicate Providers",
@@ -506,7 +696,7 @@ pub fn doctor_report_with_remote_options(
 					);
 				}
 				other => {
-					add_doctor_check(
+					push_doctor_check(
 						&mut checks,
 						"project_scan",
 						"Project Scan",
@@ -522,7 +712,7 @@ pub fn doctor_report_with_remote_options(
 				("unused_providers", "Unused Providers"),
 				("parser_diagnostics", "Parser Diagnostics"),
 			] {
-				add_doctor_check(
+				push_doctor_check(
 					&mut checks,
 					id,
 					title,
@@ -532,49 +722,19 @@ pub fn doctor_report_with_remote_options(
 				);
 			}
 
-			Err(err_text)
+			match config_error {
+				Some(err) => Err(err.to_string()),
+				None => Err(err_text),
+			}
 		}
 	};
 
-	let sync_context = match (config_error, scanned_project, loaded_data) {
-		(Some(err), ..) => Err(err.to_string()),
-		(None, Err(err), _) | (None, Ok(_), Err(err)) => Err(err),
-		(None, Ok(project), Ok(data)) => {
-			let padding = config.as_ref().and_then(|c| c.padding.clone());
-			let format = config
-				.as_ref()
-				.map_or_else(crate::config::ResolvedFormatRules::default, |c| {
-					c.format.resolved()
-				});
-			let formatters = config
-				.as_ref()
-				.map_or_else(Vec::new, |c| c.formatters.clone());
-			let comparison = config
-				.as_ref()
-				.map_or_else(Default::default, |c| c.check.comparison.clone());
-			let namespace_contexts = NamespaceRenderConfig::from_config(config.as_ref());
+	add_sync_check(&mut checks, root, sync_check_result);
 
-			Ok(ProjectContext {
-				root: root.to_path_buf(),
-				project,
-				data,
-				padding,
-				format,
-				formatters,
-				markdown_codeblocks: scan_options.markdown_codeblocks.clone(),
-				comparison,
-				namespace_contexts,
-				template_namespaces: scan_options.template_namespaces.clone(),
-			})
-		}
-	};
-
-	add_sync_check(&mut checks, root, sync_context);
-
-	let cache = inspect_project_cache(root, &scan_options);
+	let cache = cache_inspection.unwrap_or_else(|| inspect_project_cache(root, &scan_options));
 
 	if !cache.artifact.exists {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"cache_artifact",
 			"Cache Artifact",
@@ -586,7 +746,7 @@ pub fn doctor_report_with_remote_options(
 			),
 		);
 	} else if !cache.artifact.readable {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"cache_artifact",
 			"Cache Artifact",
@@ -601,7 +761,7 @@ pub fn doctor_report_with_remote_options(
 		let schema = cache
 			.schema_version
 			.map_or_else(|| "unknown".to_string(), |version| version.to_string());
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"cache_artifact",
 			"Cache Artifact",
@@ -614,7 +774,7 @@ pub fn doctor_report_with_remote_options(
 			),
 		);
 	} else if !cache.compatibility.project_key_matches {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"cache_artifact",
 			"Cache Artifact",
@@ -627,7 +787,7 @@ pub fn doctor_report_with_remote_options(
 			),
 		);
 	} else {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"cache_artifact",
 			"Cache Artifact",
@@ -646,7 +806,7 @@ pub fn doctor_report_with_remote_options(
 		"content-hash verification disabled (mtime + size fingerprints only)".to_string()
 	};
 
-	add_doctor_check(
+	push_doctor_check(
 		&mut checks,
 		"cache_hash_mode",
 		"Cache Hash Mode",
@@ -663,7 +823,7 @@ pub fn doctor_report_with_remote_options(
 			.saturating_add(telemetry.reparsed_file_count_total);
 
 		if telemetry.scan_count < 3 || total_files == 0 {
-			add_doctor_check(
+			push_doctor_check(
 				&mut checks,
 				"cache_efficiency",
 				"Cache Efficiency",
@@ -678,7 +838,7 @@ pub fn doctor_report_with_remote_options(
 			if telemetry.reparsed_file_count_total
 				> telemetry.reused_file_count_total.saturating_mul(3)
 			{
-				add_doctor_check(
+				push_doctor_check(
 					&mut checks,
 					"cache_efficiency",
 					"Cache Efficiency",
@@ -694,7 +854,7 @@ pub fn doctor_report_with_remote_options(
 			} else {
 				let reuse_rate =
 					ratio_percent_string(telemetry.reused_file_count_total, total_files);
-				add_doctor_check(
+				push_doctor_check(
 					&mut checks,
 					"cache_efficiency",
 					"Cache Efficiency",
@@ -708,7 +868,7 @@ pub fn doctor_report_with_remote_options(
 			}
 		}
 	} else {
-		add_doctor_check(
+		push_doctor_check(
 			&mut checks,
 			"cache_efficiency",
 			"Cache Efficiency",
@@ -742,13 +902,17 @@ pub fn doctor_report_with_remote_options(
 
 /// Checks that only need the scanned blocks: provider uniqueness, orphan
 /// consumers, unused providers, and parser diagnostics.
+///
+/// Runs a single pass over `project.consumers` to compute unused provider
+/// counts (and orphan consumers when `precomputed_orphans` is `None`).
 fn add_block_checks(
 	checks: &mut Vec<DoctorCheck>,
 	project: &crate::project::Project,
 	root: &Path,
 	options: &ValidationOptions,
+	precomputed_orphans: Option<&[OrphanConsumer]>,
 ) {
-	add_doctor_check(
+	push_doctor_check(
 		checks,
 		"duplicate_providers",
 		"Duplicate Providers",
@@ -757,29 +921,49 @@ fn add_block_checks(
 		None,
 	);
 
-	let mut orphans: Vec<&ConsumerEntry> = project
-		.consumers
-		.iter()
-		.filter(|consumer| {
-			consumer.block.r#type == BlockType::Consumer
-				&& !project.providers.contains_key(&consumer.block.name)
-		})
-		.collect();
-	orphans.sort_by(|a, b| {
-		(&a.file, a.block.opening.start.line).cmp(&(&b.file, b.block.opening.start.line))
-	});
+	let mut referenced_providers: HashSet<&str> = HashSet::with_capacity(project.providers.len());
+	let mut scanned_orphans: Vec<&ConsumerEntry> = Vec::new();
+	for consumer in &project.consumers {
+		if consumer.block.r#type != BlockType::Consumer {
+			continue;
+		}
+		let name = consumer.block.name.as_str();
+		if project.providers.contains_key(name) {
+			referenced_providers.insert(name);
+		} else if precomputed_orphans.is_none() {
+			scanned_orphans.push(consumer);
+		}
+	}
 
-	if orphans.is_empty() {
-		add_doctor_check(
-			checks,
-			"orphan_consumers",
-			"Orphan Consumers",
-			DoctorStatus::Pass,
-			"every consumer block has a provider".to_string(),
-			None,
-		);
+	let (orphan_total, described): (usize, Vec<String>) = if let Some(orphans) = precomputed_orphans
+	{
+		if orphans.is_empty() {
+			(0, Vec::new())
+		} else {
+			let mut sorted: Vec<&OrphanConsumer> = orphans.iter().collect();
+			sorted.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+			let described = sorted
+				.iter()
+				.take(5)
+				.map(|orphan| {
+					let location = format!(
+						"{}:{}:{}",
+						relative_display_path(&orphan.file, root),
+						orphan.line,
+						orphan.column
+					);
+					orphan_description(&orphan.block_name, &location, &orphan.suggestions)
+				})
+				.collect();
+			(sorted.len(), described)
+		}
+	} else if scanned_orphans.is_empty() {
+		(0, Vec::new())
 	} else {
-		let described: Vec<String> = orphans
+		scanned_orphans.sort_by(|a, b| {
+			(&a.file, a.block.opening.start.line).cmp(&(&b.file, b.block.opening.start.line))
+		});
+		let described = scanned_orphans
 			.iter()
 			.take(5)
 			.map(|consumer| {
@@ -799,10 +983,22 @@ fn add_block_checks(
 				orphan_description(&consumer.block.name, &location, &suggestions)
 			})
 			.collect();
-		let more = orphans.len().saturating_sub(described.len());
+		(scanned_orphans.len(), described)
+	};
+
+	if orphan_total == 0 {
+		push_doctor_check(
+			checks,
+			"orphan_consumers",
+			"Orphan Consumers",
+			DoctorStatus::Pass,
+			"every consumer block has a provider".to_string(),
+			None,
+		);
+	} else {
+		let more = orphan_total.saturating_sub(described.len());
 		let mut message = format!(
-			"{} consumer block(s) have no provider: {}",
-			orphans.len(),
+			"{orphan_total} consumer block(s) have no provider: {}",
 			described.join("; ")
 		);
 
@@ -816,7 +1012,7 @@ fn add_block_checks(
 			"rename the consumers to match a provider, or define the providers in `*.t.md` files"
 		};
 
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"orphan_consumers",
 			"Orphan Consumers",
@@ -826,10 +1022,13 @@ fn add_block_checks(
 		);
 	}
 
-	let unused_provider_count = count_unused_providers(&project.providers, &project.consumers);
+	let unused_provider_count = project
+		.providers
+		.len()
+		.saturating_sub(referenced_providers.len());
 
 	if unused_provider_count == 0 {
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"unused_providers",
 			"Unused Providers",
@@ -838,7 +1037,7 @@ fn add_block_checks(
 			None,
 		);
 	} else {
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"unused_providers",
 			"Unused Providers",
@@ -865,7 +1064,7 @@ fn add_block_checks(
 		.count();
 	let warnings = diagnostics.len() - errors;
 	let Some(first) = diagnostics.first() else {
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"parser_diagnostics",
 			"Parser Diagnostics",
@@ -891,7 +1090,7 @@ fn add_block_checks(
 	};
 
 	let help = diagnostic_help(&first.kind);
-	add_doctor_check(
+	push_doctor_check(
 		checks,
 		"parser_diagnostics",
 		"Parser Diagnostics",
@@ -905,19 +1104,16 @@ fn add_block_checks(
 	);
 }
 
-/// Render every consumer (with `[data]`) to catch template errors and
-/// report whether the project is in sync.
+/// Report render errors and sync status from the project check result.
 fn add_sync_check(
 	checks: &mut Vec<DoctorCheck>,
 	root: &Path,
-	ctx_result: Result<ProjectContext, String>,
+	result: Result<crate::CheckResult, String>,
 ) {
-	let result = ctx_result.and_then(|ctx| check_project(&ctx).map_err(|e| e.to_string()));
-
 	let result = match result {
 		Ok(result) => result,
 		Err(error) => {
-			add_doctor_check(
+			push_doctor_check(
 				checks,
 				"consumer_sync",
 				"Consumer Sync",
@@ -930,7 +1126,7 @@ fn add_sync_check(
 	};
 
 	if let Some(error) = sorted_render_errors(&result, root).first() {
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"consumer_sync",
 			"Consumer Sync",
@@ -947,7 +1143,7 @@ fn add_sync_check(
 			Some("fix the provider template, then run `mdt update`".to_string()),
 		);
 	} else if !result.stale.is_empty() || !result.stale_files.is_empty() {
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"consumer_sync",
 			"Consumer Sync",
@@ -960,7 +1156,7 @@ fn add_sync_check(
 			Some("run `mdt update`, then `mdt check`".to_string()),
 		);
 	} else {
-		add_doctor_check(
+		push_doctor_check(
 			checks,
 			"consumer_sync",
 			"Consumer Sync",

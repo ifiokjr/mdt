@@ -5,6 +5,7 @@
 //! entry for the local cache. It never overwrites existing files and always
 //! leaves the project passing `mdt check`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -13,7 +14,11 @@ use crate::MdtResult;
 use crate::UpdateScope;
 use crate::compute_updates;
 use crate::default_mdt_toml::DEFAULT_MDT_TOML;
-use crate::project::scan_project_with_config;
+use crate::engine::DEFAULT_PADDING;
+use crate::engine::pad_content_with_config;
+use crate::project::ProjectContext;
+use crate::project::ScanOptions;
+use crate::project::scan_project_with_options;
 use crate::write_updates;
 
 /// Name of the sample provider block written by [`init_project`].
@@ -32,19 +37,22 @@ fn sample_tag(sigil: char) -> String {
 	format!("<!-- {{{sigil}{SAMPLE_BLOCK_NAME}}} -->")
 }
 
+const SAMPLE_PROVIDER_CONTENT: &str = "\n\nHello from mdt! This is a provider block.\n\n";
+
 fn sample_provider() -> String {
 	format!(
-		"{}\n\nHello from mdt! This is a provider block.\n\n{}\n",
+		"{}{SAMPLE_PROVIDER_CONTENT}{}\n",
 		sample_tag('@'),
 		sample_tag('/')
 	)
 }
 
-/// The sample readme starts with an empty consumer; [`init_project`] then
-/// syncs it through the engine so it honours an existing `[padding]`.
-fn sample_readme() -> String {
+/// Build the initial `readme.md` with the sample consumer already padded using
+/// `padding`, so initialization does not need a second full-project scan.
+fn sample_readme(padding: &crate::config::PaddingConfig) -> String {
+	let padded = pad_content_with_config(SAMPLE_PROVIDER_CONTENT, "", padding);
 	format!(
-		"# My Project\n\nWelcome to my project.\n\n{}\n{}\n",
+		"# My Project\n\nWelcome to my project.\n\n{}{padded}{}\n",
 		sample_tag('='),
 		sample_tag('/')
 	)
@@ -159,12 +167,12 @@ pub fn init_project(root: &Path) -> MdtResult<InitReport> {
 	std::fs::create_dir_all(root)?;
 	let repository = root.ancestors().find(|dir| dir.join(".git").exists());
 
-	let config = if let Some(existing) = MdtConfig::resolve_path(root) {
-		ConfigOutcome::Exists(existing)
+	let (config, existing_config_path) = if let Some(existing) = MdtConfig::resolve_path(root) {
+		(ConfigOutcome::Exists(existing.clone()), Some(existing))
 	} else {
 		let path = root.join("mdt.toml");
 		std::fs::write(&path, DEFAULT_MDT_TOML)?;
-		ConfigOutcome::Created(path)
+		(ConfigOutcome::Created(path), None)
 	};
 
 	let enclosing_project = match (&config, repository) {
@@ -178,7 +186,7 @@ pub fn init_project(root: &Path) -> MdtResult<InitReport> {
 		_ => None,
 	};
 
-	let sample = init_sample(root)?;
+	let sample = init_sample(root, existing_config_path.as_deref())?;
 	let gitignore = ignore_cache_directory(root, repository.is_some())?;
 
 	Ok(InitReport {
@@ -191,7 +199,7 @@ pub fn init_project(root: &Path) -> MdtResult<InitReport> {
 	})
 }
 
-fn init_sample(root: &Path) -> MdtResult<SampleOutcome> {
+fn init_sample(root: &Path, existing_config_path: Option<&Path>) -> MdtResult<SampleOutcome> {
 	let existing_template = std::iter::once(SAMPLE_TEMPLATE_PATH)
 		.chain(LEGACY_TEMPLATE_PATHS)
 		.map(|relative| root.join(relative))
@@ -201,7 +209,18 @@ fn init_sample(root: &Path) -> MdtResult<SampleOutcome> {
 		return Ok(SampleOutcome::TemplateExists { template });
 	}
 
-	let provider_count = scan_project_with_config(root)?.project.providers.len();
+	// Only parse an existing config file; a freshly written `DEFAULT_MDT_TOML`
+	// has every option commented out and uses default scan/padding settings.
+	let loaded_config = match existing_config_path {
+		Some(path) => Some(MdtConfig::load_from_file(root, path)?),
+		None => None,
+	};
+
+	// Scan once without loading `[data]` files or running data scripts.
+	let scan_options = ScanOptions::from_config(loaded_config.as_ref());
+	let provider_count = scan_project_with_options(root, &scan_options)?
+		.providers
+		.len();
 
 	if provider_count > 0 {
 		return Ok(SampleOutcome::ProvidersExist {
@@ -221,9 +240,22 @@ fn init_sample(root: &Path) -> MdtResult<SampleOutcome> {
 		return Ok(SampleOutcome::CreatedWithoutConsumer { template, readme });
 	}
 
+	let padding = loaded_config
+		.as_ref()
+		.and_then(|cfg| cfg.padding.as_ref())
+		.unwrap_or(&DEFAULT_PADDING);
 	let readme = root.join("readme.md");
-	std::fs::write(&readme, sample_readme())?;
-	sync_file(root, &readme)?;
+	std::fs::write(&readme, sample_readme(padding))?;
+
+	// When an existing config defines `[[formatters]]`, run the formatter
+	// pipeline on `readme.md` so `mdt check` passes out of the box.
+	if loaded_config
+		.as_ref()
+		.is_some_and(|cfg| !cfg.formatters.is_empty())
+	{
+		sync_formatted_file(root, &readme, &scan_options, loaded_config)?;
+	}
+
 	Ok(SampleOutcome::CreatedWithReadme { template, readme })
 }
 
@@ -232,10 +264,11 @@ fn init_sample(root: &Path) -> MdtResult<SampleOutcome> {
 fn find_readme(root: &Path) -> MdtResult<Option<PathBuf>> {
 	for entry in std::fs::read_dir(root)? {
 		let entry = entry?;
-		let is_readme = entry
-			.file_name()
-			.to_str()
-			.is_some_and(|name| name.to_ascii_lowercase().starts_with("readme"));
+		let is_readme = entry.file_name().to_str().is_some_and(|name| {
+			name.as_bytes()
+				.get(..6)
+				.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"readme"))
+		});
 
 		if is_readme && entry.file_type()?.is_file() {
 			return Ok(Some(entry.path()));
@@ -245,10 +278,18 @@ fn find_readme(root: &Path) -> MdtResult<Option<PathBuf>> {
 	Ok(None)
 }
 
-/// Sync the consumers in `file` only, so initialization never rewrites
-/// other files in an existing project.
-fn sync_file(root: &Path, file: &Path) -> MdtResult<()> {
-	let ctx = scan_project_with_config(root)?;
+/// Sync `file` through `[[formatters]]` without rewriting other files in an
+/// existing project or loading `[data]`.
+#[cold]
+#[inline(never)]
+fn sync_formatted_file(
+	root: &Path,
+	file: &Path,
+	scan_options: &ScanOptions,
+	config: Option<MdtConfig>,
+) -> MdtResult<()> {
+	let project = scan_project_with_options(root, scan_options)?;
+	let ctx = ProjectContext::from_parts(root.to_path_buf(), project, HashMap::new(), config);
 	let scope = UpdateScope::all().with_files([file.to_path_buf()]);
 	let updates = compute_updates(&ctx, &scope)?;
 	write_updates(&updates)
@@ -257,28 +298,31 @@ fn sync_file(root: &Path, file: &Path) -> MdtResult<()> {
 fn ignore_cache_directory(root: &Path, in_repository: bool) -> MdtResult<GitignoreOutcome> {
 	let path = root.join(".gitignore");
 
-	if path.is_file() {
-		let content = std::fs::read_to_string(&path)?;
-		let already_ignored = content
-			.lines()
-			.map(str::trim)
-			.any(|line| matches!(line, ".mdt" | ".mdt/" | "/.mdt" | "/.mdt/"));
+	match std::fs::read_to_string(&path) {
+		Ok(content) => {
+			let already_ignored = content
+				.lines()
+				.map(str::trim)
+				.any(|line| matches!(line, ".mdt" | ".mdt/" | "/.mdt" | "/.mdt/"));
 
-		if already_ignored {
-			return Ok(GitignoreOutcome::AlreadyIgnored(path));
+			if already_ignored {
+				return Ok(GitignoreOutcome::AlreadyIgnored(path));
+			}
+			let separator = if content.is_empty() || content.ends_with('\n') {
+				""
+			} else {
+				"\n"
+			};
+
+			std::fs::write(
+				&path,
+				format!("{content}{separator}\n# mdt cache\n{CACHE_IGNORE_ENTRY}\n"),
+			)?;
+
+			return Ok(GitignoreOutcome::Updated(path));
 		}
-		let separator = if content.is_empty() || content.ends_with('\n') {
-			""
-		} else {
-			"\n"
-		};
-
-		std::fs::write(
-			&path,
-			format!("{content}{separator}\n# mdt cache\n{CACHE_IGNORE_ENTRY}\n"),
-		)?;
-
-		return Ok(GitignoreOutcome::Updated(path));
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+		Err(error) => return Err(error.into()),
 	}
 
 	// Also in a subdirectory of a repository: git honours nested
