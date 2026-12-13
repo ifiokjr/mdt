@@ -435,7 +435,6 @@ pub fn content_matches(
 	}
 }
 
-
 /// Build a data context that merges base project data with block-specific
 /// positional arguments. Returns `None` if the argument count doesn't match.
 #[allow(clippy::implicit_hasher)]
@@ -655,12 +654,14 @@ impl<'a> RenderCore<'a> {
 		closing_prefix: &str,
 	) -> Result<String, String> {
 		if !self.normalized_providers.contains_key(provider_name) {
-			let rendered = self.render_for_provider(&provider.content, active_ns).map(|s| {
-				match crate::format::normalize_cow(&s, self.format) {
-					Cow::Borrowed(_) => s,
-					Cow::Owned(norm) => norm,
-				}
-			});
+			let rendered = self
+				.render_for_provider(&provider.content, active_ns)
+				.map(|s| {
+					match crate::format::normalize_cow(&s, self.format) {
+						Cow::Borrowed(_) => s,
+						Cow::Owned(norm) => norm,
+					}
+				});
 			self.normalized_providers.insert(provider_name, rendered);
 		}
 
@@ -723,8 +724,8 @@ impl<'a> RenderCore<'a> {
 	fn evaluate_inline(&self, consumer: &ConsumerEntry) -> ExpectedContent {
 		let Some(template) = consumer.block.arguments.first() else {
 			return ExpectedContent::RenderFailed(
-				"inline block requires one template argument, e.g. <!-- {~name:\"{{ \
-				 pkg.version }}\"} -->"
+				"inline block requires one template argument, e.g. <!-- {~name:\"{{ pkg.version \
+				 }}\"} -->"
 					.to_string(),
 			);
 		};
@@ -1319,7 +1320,9 @@ fn check_project_with_formatters(ctx: &ProjectContext) -> MdtResult<CheckResult>
 	}
 
 	// Files are visited in hash order; report orphans in source order.
-	orphans.sort_unstable_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+	crate::sort::sort_slice_by(&mut orphans, |a, b| {
+		(&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column))
+	});
 
 	check_provider_tables(ctx, &mut stale);
 
@@ -1744,7 +1747,7 @@ fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResu
 /// Splice `(start, end, replacement)` byte ranges into `original` in a single
 /// forward pass, returning the spliced text and number of applied ranges.
 fn splice_ranges(original: &str, edits: &mut [(usize, usize, &str)]) -> (String, usize) {
-	edits.sort_unstable_by_key(|&(start, _, _)| start);
+	crate::sort::sort_slice_by(edits, |a, b| a.0.cmp(&b.0));
 
 	let delta_est: isize = edits
 		.iter()
@@ -1875,7 +1878,13 @@ fn group_consumers_by_file<'a>(
 }
 
 fn sort_consumers_in_file(mut consumers: Vec<&ConsumerEntry>) -> Vec<&ConsumerEntry> {
-	consumers.sort_unstable_by_key(|consumer| consumer.block.opening.start.offset);
+	crate::sort::sort_slice_by(&mut consumers, |a, b| {
+		a.block
+			.opening
+			.start
+			.offset
+			.cmp(&b.block.opening.start.offset)
+	});
 	consumers
 }
 
@@ -1948,7 +1957,10 @@ fn apply_provider_table_updates(
 
 	let mut by_file: HashMap<&Path, Vec<usize>> = HashMap::new();
 	for (idx, (_, provider, _)) in unnormalized.iter().enumerate() {
-		by_file.entry(provider.file.as_path()).or_default().push(idx);
+		by_file
+			.entry(provider.file.as_path())
+			.or_default()
+			.push(idx);
 	}
 
 	for (file, indices) in by_file {
@@ -1965,8 +1977,7 @@ fn apply_provider_table_updates(
 			.filter_map(|&idx| {
 				let (_, provider, normalized) = &unnormalized[idx];
 				let block = blocks.iter().find(|block| {
-					matches!(block.r#type, BlockType::Provider)
-						&& block.name == provider.block.name
+					matches!(block.r#type, BlockType::Provider) && block.name == provider.block.name
 				})?;
 				Some((
 					block.opening.end.offset,
@@ -2188,7 +2199,9 @@ fn interpolate_formatter_command(command: &str) -> Result<String, String> {
 		let idx = scan + rel;
 		match bytes.get(idx + 1) {
 			Some(b'%' | b'#') => {
-				return Err("invalid formatter command template: unsupported template tag".to_string());
+				return Err(
+					"invalid formatter command template: unsupported template tag".to_string(),
+				);
 			}
 			Some(b'{') => {
 				let Some(close_idx) = find_double_close_brace(bytes, idx + 2) else {
@@ -2326,10 +2339,7 @@ fn check_provider_template_warning(
 /// that have at least one consumer in `scope`. Each provider is checked at
 /// most once even if it has multiple consumers. Checks pass
 /// [`UpdateScope::all`] so they keep reporting on the whole project.
-fn collect_template_warnings(
-	ctx: &ProjectContext,
-	scope: &UpdateScope,
-) -> Vec<TemplateWarning> {
+fn collect_template_warnings(ctx: &ProjectContext, scope: &UpdateScope) -> Vec<TemplateWarning> {
 	let provider_count = ctx.project.providers.len();
 	if provider_count == 0 {
 		return Vec::new();
@@ -2564,7 +2574,11 @@ pub fn apply_transformers_with_data(
 	transformers: &[Transformer],
 	data: Option<&HashMap<String, serde_json::Value>>,
 ) -> String {
-	crate::mdt_trace!("apply_transformers transformer_count={} has_data={}", transformers.len(), data.is_some());
+	crate::mdt_trace!(
+		"apply_transformers transformer_count={} has_data={}",
+		transformers.len(),
+		data.is_some()
+	);
 	apply_transformers_cow(content, transformers, data, None).into_owned()
 }
 

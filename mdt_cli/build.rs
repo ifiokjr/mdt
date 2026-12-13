@@ -25,9 +25,8 @@ fn main() {
 		env::var_os("CARGO_MANIFEST_DIR")
 			.unwrap_or_else(|| panic!("CARGO_MANIFEST_DIR is not set")),
 	);
-	let out_dir = PathBuf::from(
-		env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR is not set")),
-	);
+	let out_dir =
+		PathBuf::from(env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR is not set")));
 
 	let files = [
 		("skill/SKILL.md", "skill.lzss"),
@@ -52,8 +51,7 @@ fn compress_file(src: &Path, dst: &Path) {
 		src.display()
 	);
 
-	fs::write(dst, &compressed)
-		.unwrap_or_else(|error| panic!("write {}: {error}", dst.display()));
+	fs::write(dst, &compressed).unwrap_or_else(|error| panic!("write {}: {error}", dst.display()));
 }
 
 #[inline]

@@ -158,7 +158,7 @@ Each namespace is independent, and one provider can use several:
 
 ## Template syntax
 
-Providers are rendered with [minijinja](https://docs.rs/minijinja), so its variables, conditionals, loops, and built-in filters are available.
+Providers are rendered with mdt's built-in Jinja-compatible template engine, so its variables, conditionals, loops, and built-in filters are available.
 
 Variables use dot notation:
 
@@ -191,7 +191,7 @@ Filters:
 {{ config.features | join(", ") }}
 ```
 
-Only minijinja's built-in filters are available, such as `upper`, `lower`, `title`, `trim`, `replace`, `join`, `length`, and `default`. Other filters, such as `truncate`, are not available; an unknown filter is a render error for that provider.
+Only the built-in filters are available, such as `upper`, `lower`, `title`, `trim`, `replace`, `join`, `length`, and `default`. Other filters, such as `truncate`, are not available; an unknown filter is a render error for that provider.
 
 An undefined variable renders as empty text, and `mdt check` and `mdt update` print a warning that names it.
 
@@ -211,7 +211,7 @@ Template variables are rendered before transformers run:
 
 ```text
 Provider content
-  → render {{ variables }} with minijinja
+  → render {{ variables }} with the template engine
   → apply |transformers
   → replace consumer content
 ```

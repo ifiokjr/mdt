@@ -427,7 +427,7 @@ impl DataScriptCache {
 			existing.1 = entry;
 		} else {
 			self.entries.push((key, entry));
-			self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+			crate::sort::sort_slice_by(&mut self.entries, |a, b| a.0.cmp(&b.0));
 		}
 	}
 
@@ -892,7 +892,7 @@ impl TemplateNamespaceSource {
 		}
 		if let Some(allow) = self.data_allowlist() {
 			let mut sorted: Vec<&str> = allow.iter().map(String::as_str).collect();
-			sorted.sort_unstable();
+			crate::sort::sort_strs(&mut sorted);
 			out.push_str("|data=");
 			out.push_str(&sorted.join(","));
 		}
@@ -1125,10 +1125,7 @@ fn validate_local_namespace_path<'a>(
 	}
 
 	let normalized = crate::project::normalize_lexically(&root.join(path));
-	if let Some((_, existing_ns)) = seen_local_paths
-		.iter()
-		.find(|entry| entry.0 == normalized)
-	{
+	if let Some((_, existing_ns)) = seen_local_paths.iter().find(|entry| entry.0 == normalized) {
 		return Err(cfg_err(
 			Some(config_path),
 			&format!(
@@ -1197,7 +1194,12 @@ fn sub_type_err(
 	expected: &str,
 	found: &Value,
 ) -> MdtError {
-	type_err(config_path, &format!("{prefix}{key}{suffix}"), expected, found)
+	type_err(
+		config_path,
+		&format!("{prefix}{key}{suffix}"),
+		expected,
+		found,
+	)
 }
 
 #[cold]
@@ -1230,12 +1232,7 @@ fn unknown_sub_field_err(
 	field: &str,
 	expected: &str,
 ) -> MdtError {
-	unknown_field_err(
-		config_path,
-		&format!("[{prefix}.{key}]"),
-		field,
-		expected,
-	)
+	unknown_field_err(config_path, &format!("[{prefix}.{key}]"), field, expected)
 }
 
 #[cold]
@@ -1989,12 +1986,8 @@ fn load_file_data_source(
 			reason: e.to_string(),
 		}
 	})?;
-	let raw_format = explicit_format.unwrap_or_else(|| {
-		abs_path
-			.extension()
-			.and_then(|e| e.to_str())
-			.unwrap_or("")
-	});
+	let raw_format = explicit_format
+		.unwrap_or_else(|| abs_path.extension().and_then(|e| e.to_str()).unwrap_or(""));
 	let format = to_ascii_lowercase_cow(raw_format);
 	parse_data_file(&content, &format, rel_path)
 }
@@ -2032,7 +2025,7 @@ fn load_script_data_source(
 		.iter()
 		.map(|path| normalize_path_key(path))
 		.collect();
-	watch.sort();
+	crate::sort::sort_strings(&mut watch);
 	watch.dedup();
 
 	let watch_fingerprints: Vec<(String, WatchFingerprint)> = watch

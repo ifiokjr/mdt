@@ -427,11 +427,7 @@ impl<'a> TomlParser<'a> {
 	#[cold]
 	#[inline(never)]
 	fn syntax_err(&self, msg: &str) -> TomlParseError {
-		let line = self.src[..self.pos]
-			.bytes()
-			.filter(|&b| b == b'\n')
-			.count()
-			+ 1;
+		let line = self.src[..self.pos].bytes().filter(|&b| b == b'\n').count() + 1;
 		TomlParseError::Syntax(format!("line {line}: {msg}"))
 	}
 
@@ -634,7 +630,7 @@ impl<'a> TomlParser<'a> {
 				}
 				_ => {
 					return Err(
-						self.syntax_err("cannot extend existing table or value with dotted key"),
+						self.syntax_err("cannot extend existing table or value with dotted key")
 					);
 				}
 			};
@@ -670,8 +666,7 @@ impl<'a> TomlParser<'a> {
 		let start = self.pos;
 		let bytes = self.src.as_bytes();
 		while self.pos < bytes.len()
-			&& (bytes[self.pos].is_ascii_alphanumeric()
-				|| matches!(bytes[self.pos], b'_' | b'-'))
+			&& (bytes[self.pos].is_ascii_alphanumeric() || matches!(bytes[self.pos], b'_' | b'-'))
 		{
 			self.pos += 1;
 		}
@@ -945,7 +940,9 @@ impl<'a> TomlParser<'a> {
 
 		match parse_toml_number(token) {
 			TomlNumberResult::Number(n) => Ok(Value::Number(n)),
-			TomlNumberResult::NonFinite(v) => Err(TomlParseError::UnconvertibleFloat(v.to_string())),
+			TomlNumberResult::NonFinite(v) => {
+				Err(TomlParseError::UnconvertibleFloat(v.to_string()))
+			}
 			TomlNumberResult::IntOverflow => {
 				Err(self.syntax_err(&format!("integer out of range `{token}`")))
 			}
@@ -1040,9 +1037,9 @@ fn parse_toml_number(token: &str) -> TomlNumberResult {
 	let (mantissa, exp_opt) = rest
 		.find(['e', 'E'])
 		.map_or((rest, None), |i| (&rest[..i], Some(&rest[i + 1..])));
-	let (int_part, frac_opt) = mantissa
-		.find('.')
-		.map_or((mantissa, None), |i| (&mantissa[..i], Some(&mantissa[i + 1..])));
+	let (int_part, frac_opt) = mantissa.find('.').map_or((mantissa, None), |i| {
+		(&mantissa[..i], Some(&mantissa[i + 1..]))
+	});
 	if !is_valid_toml_dec_int_part(int_part)
 		|| frac_opt.is_some_and(|f| !is_valid_toml_digits(f))
 		|| exp_opt.is_some_and(|e| !is_valid_toml_digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
@@ -2949,7 +2946,8 @@ port : 5432
 			"\r\n",
 			"[templates.namespaces]\r\n",
 			"\"cli.sub\" = \".templates/cli/sub\"\r\n",
-			"org = { git = \"https://example.com/repo.git\", vars = { env = \"prod\", retries = 3 } }\r\n",
+			"org = { git = \"https://example.com/repo.git\", vars = { env = \"prod\", retries = 3 \
+			 } }\r\n",
 			"\r\n",
 			"[[formatters]]\r\n",
 			"command = \"dprint fmt --stdin \\\"{{ filePath }}\\\"\"\r\n",
@@ -3003,26 +3001,31 @@ tabs-in-doc-comments = \"allow\"
 			cargo["workspace"]["dependencies"]["tracing"]["features"],
 			json!(["attributes"])
 		);
-		assert_eq!(cargo["profile"]["release"]["package"]["memchr"]["opt-level"], json!(3));
-		assert_eq!(cargo["workspace"]["lints"]["clippy"]["pedantic"]["priority"], json!(-1));
+		assert_eq!(
+			cargo["profile"]["release"]["package"]["memchr"]["opt-level"],
+			json!(3)
+		);
+		assert_eq!(
+			cargo["workspace"]["lints"]["clippy"]["pedantic"]["priority"],
+			json!(-1)
+		);
 		assert_eq!(
 			cargo["workspace"]["lints"]["clippy"]["tabs-in-doc-comments"],
 			json!("allow")
 		);
 
-		let lock_src = "\
-version = 1
+		let lock_src = r#"version = 1
 
 [namespaces.org]
-kind = \"git\"
-source = \"https://example.com/org.git\"
-rev = \"deadbeef\"
+kind = "git"
+source = "https://example.com/org.git"
+rev = "deadbeef"
 
-[namespaces.\"docs.api\"]
-kind = \"url\"
-source = \"https://example.com/api.t.md\"
-sha256 = \"0123456789abcdef\"
-";
+[namespaces."docs.api"]
+kind = "url"
+source = "https://example.com/api.t.md"
+sha256 = "0123456789abcdef"
+"#;
 		let lock = parse_toml_str(lock_src).unwrap_or_else(|e| panic!("{e}"));
 		assert_eq!(lock["version"], json!(1));
 		assert_eq!(lock["namespaces"]["org"]["rev"], json!("deadbeef"));

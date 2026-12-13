@@ -119,10 +119,7 @@ enum CompiledBranch {
 	DirSuffix(Box<str>),
 	/// Matches any path containing `needle` (`*foo*`); when `forbid_sep` is true,
 	/// also requires that `path` contains no `/`.
-	Substring {
-		needle: Box<str>,
-		forbid_sep: bool,
-	},
+	Substring { needle: Box<str>, forbid_sep: bool },
 	/// Matches `prefix + middle + suffix`, stored concatenated in `text` and split
 	/// at `prefix_len` (`docs/**/*.md`, `src/**/*.rs`, `dir/*.md`, `docs/**/foo.md`).
 	PrefixStarSuffix {
@@ -279,19 +276,14 @@ impl CompiledBranch {
 				let split = *prefix_len as usize;
 				let prefix = &text[..split];
 				let suffix = &text[split..];
-				if path.len() < text.len()
-					|| !path.starts_with(prefix)
-					|| !path.ends_with(suffix)
-				{
+				if path.len() < text.len() || !path.starts_with(prefix) || !path.ends_with(suffix) {
 					return false;
 				}
 				let middle = &path[split..path.len() - suffix.len()];
 				match mode {
 					MiddleMode::Any => true,
 					MiddleMode::NoSlash => memchr::memchr(b'/', middle.as_bytes()).is_none(),
-					MiddleMode::EmptyOrTrailingSlash => {
-						middle.is_empty() || middle.ends_with('/')
-					}
+					MiddleMode::EmptyOrTrailingSlash => middle.is_empty() || middle.ends_with('/'),
 				}
 			}
 			Self::Nfa(nfa) => nfa.is_match(path),
@@ -390,7 +382,11 @@ fn detect_branch(mut tokens: Vec<Token>, literal_separator: bool) -> CompiledBra
 			return CompiledBranch::Prefix(Box::from("/"));
 		}
 		[Token::Literals(prefix), Token::SlashDoubleStar]
-		| [Token::Literals(prefix), Token::SlashDoubleStarSlash, Token::Star] => {
+		| [
+			Token::Literals(prefix),
+			Token::SlashDoubleStarSlash,
+			Token::Star,
+		] => {
 			let mut with_slash = String::with_capacity(prefix.len() + 1);
 			with_slash.push_str(prefix);
 			with_slash.push('/');
@@ -444,7 +440,11 @@ fn detect_branch(mut tokens: Vec<Token>, literal_separator: bool) -> CompiledBra
 		}
 
 		// Prefix + wildcard + suffix (`dir/*.md`, `docs/**/*.md`, `docs/**/foo.md`, `a**b`).
-		[Token::Literals(prefix), Token::Star, Token::Literals(suffix)] => {
+		[
+			Token::Literals(prefix),
+			Token::Star,
+			Token::Literals(suffix),
+		] => {
 			let mode = if literal_separator {
 				MiddleMode::NoSlash
 			} else {
@@ -1369,7 +1369,11 @@ mod tests {
 		let multi = compile("**/*.{md,rs,ts}");
 		assert!(matches!(multi.branches, GlobBranches::Many(_)));
 		if let GlobBranches::Many(branches) = &multi.branches {
-			assert!(branches.iter().all(|b| matches!(b, CompiledBranch::Suffix(_))));
+			assert!(
+				branches
+					.iter()
+					.all(|b| matches!(b, CompiledBranch::Suffix(_)))
+			);
 		}
 		assert!(multi.is_match_str("readme.md"));
 		assert!(multi.is_match_str("src/lib.rs"));

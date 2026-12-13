@@ -171,7 +171,11 @@ pub fn init_project(root: &Path) -> MdtResult<InitReport> {
 
 	let (config, existing_config_path, enclosing_project) =
 		if let Some(existing) = MdtConfig::resolve_path(root) {
-			(ConfigOutcome::Exists(existing.clone()), Some(existing), None)
+			(
+				ConfigOutcome::Exists(existing.clone()),
+				Some(existing),
+				None,
+			)
 		} else {
 			let path = root.join("mdt.toml");
 			std::fs::write(&path, DEFAULT_MDT_TOML)?;

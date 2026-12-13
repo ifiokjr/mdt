@@ -44,6 +44,7 @@ use mdt_core::doctor::display_path;
 use mdt_core::doctor::orphan_description;
 use mdt_core::fetch_remote_namespaces;
 use mdt_core::project::CheckScanOutcome;
+use mdt_core::project::CleanCheckStamp;
 use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ProjectDiagnostic;
@@ -57,6 +58,7 @@ use mdt_core::project::scan_project_for_list;
 use mdt_core::project::scan_project_for_update;
 use mdt_core::project::scan_project_with_config_and_remote_options;
 use mdt_core::project::suggest_similar_provider_names;
+use mdt_core::sort::sort_indices;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -154,25 +156,25 @@ fn paint<'a>(
 
 /// Apply ANSI styles only when the target stream supports color.
 macro_rules! styled {
-	(stdout, $text:expr, bold) => {
+	(stdout, $text:expr,bold) => {
 		style_str(ColorStream::Stdout, "\x1b[1m", "\x1b[0m", $text)
 	};
-	(stdout, $text:expr, red_bold) => {
+	(stdout, $text:expr,red_bold) => {
 		style_str(ColorStream::Stdout, "\x1b[1;31m", "\x1b[0m", $text)
 	};
-	(stdout, $text:expr, green_bold) => {
+	(stdout, $text:expr,green_bold) => {
 		style_str(ColorStream::Stdout, "\x1b[1;32m", "\x1b[0m", $text)
 	};
-	(stdout, $text:expr, yellow_bold) => {
+	(stdout, $text:expr,yellow_bold) => {
 		style_str(ColorStream::Stdout, "\x1b[1;33m", "\x1b[0m", $text)
 	};
-	(stderr, $text:expr, cyan) => {
+	(stderr, $text:expr,cyan) => {
 		style_str(ColorStream::Stderr, "\x1b[36m", "\x1b[39m", $text)
 	};
-	(stderr, $text:expr, red_bold) => {
+	(stderr, $text:expr,red_bold) => {
 		style_str(ColorStream::Stderr, "\x1b[1;31m", "\x1b[0m", $text)
 	};
-	(stderr, $text:expr, yellow_bold) => {
+	(stderr, $text:expr,yellow_bold) => {
 		style_str(ColorStream::Stderr, "\x1b[1;33m", "\x1b[0m", $text)
 	};
 }
@@ -299,18 +301,6 @@ fn format_location(file: &Path, line: usize, column: usize, root: &Path) -> Stri
 	format!("{}:{line}:{column}", relative_display_path(file, root))
 }
 
-/// Return `0..len` sorted by `cmp`, sharing a single `slice::sort_by`
-/// monomorphization across all CLI collections.
-#[inline(never)]
-fn sort_indices(
-	len: usize,
-	cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
-) -> Vec<usize> {
-	let mut indices: Vec<usize> = (0..len).collect();
-	indices.sort_by(|&a, &b| cmp(a, b));
-	indices
-}
-
 fn main() {
 	let args = MdtCli::parse();
 
@@ -366,10 +356,7 @@ fn main() {
 }
 
 #[inline(never)]
-fn dispatch_command(
-	args: &MdtCli,
-	root: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn dispatch_command(args: &MdtCli, root: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
 	let require_root = || root.unwrap_or_else(|| panic!("project root missing for command"));
 	match &args.command {
 		Commands::Init => run_init(args, require_root()),
@@ -964,11 +951,7 @@ fn spawn_watcher(root: &Path, tx: mpsc::Sender<()>) -> std::io::Result<PollingWa
 }
 
 #[inline(never)]
-fn diagnostic_json(
-	diag: &ProjectDiagnostic,
-	rel: &str,
-	options: &ValidationOptions,
-) -> Value {
+fn diagnostic_json(diag: &ProjectDiagnostic, rel: &str, options: &ValidationOptions) -> Value {
 	let mut obj = JsonObj::new();
 	obj.str(
 		"severity",
@@ -1224,7 +1207,7 @@ fn run_check_once(
 ) -> Result<CheckStatus, Box<dyn std::error::Error>> {
 	let options = validation_options(args);
 
-	let scan_res: Result<(ProjectContext, Option<String>), Box<dyn std::error::Error>> =
+	let scan_res: Result<(ProjectContext, Option<CleanCheckStamp>), Box<dyn std::error::Error>> =
 		if args.verbose {
 			scan(args, root).map(|ctx| (ctx, None))
 		} else {
@@ -1239,13 +1222,13 @@ fn run_check_once(
 				}
 				Ok(CheckScanOutcome::Scanned {
 					context,
-					clean_check_sig,
-				}) => Ok((*context, clean_check_sig)),
+					clean_check_stamp,
+				}) => Ok((*context, clean_check_stamp)),
 				Err(err) => Err(err.into()),
 			}
 		};
 
-	let (ctx, clean_check_sig) = match (scan_res, format) {
+	let (ctx, clean_check_stamp) = match (scan_res, format) {
 		(Ok(scanned), _) => scanned,
 		(Err(error), OutputFormat::Text) => return Err(error),
 		// Machine formats report scan failures (bad config, duplicate
@@ -1293,7 +1276,7 @@ fn run_check_once(
 	let result = check_project(&ctx)?;
 
 	if result.is_ok() && result.warnings.is_empty() && result.orphans.is_empty() {
-		record_clean_check_sig(root, &ctx, &options, clean_check_sig.as_deref());
+		record_clean_check_sig(root, &ctx, &options, clean_check_stamp);
 	}
 
 	// Always print template variable warnings (they don't affect exit code).
@@ -1302,7 +1285,9 @@ fn run_check_once(
 	}
 
 	match format {
-		OutputFormat::Json => report_check_json(&ctx, &result, root, &visible_diagnostics, &options),
+		OutputFormat::Json => {
+			report_check_json(&ctx, &result, root, &visible_diagnostics, &options);
+		}
 		OutputFormat::Github => {
 			report_check_github(&ctx, &result, root, &visible_diagnostics, &options);
 		}
@@ -1433,9 +1418,10 @@ impl GithubAnchor {
 
 /// The diagnostic code of an error, when it is one of mdt's.
 fn error_code(error: &(dyn std::error::Error + 'static)) -> String {
-	error
-		.downcast_ref::<MdtError>()
-		.map_or_else(|| "mdt::error".to_string(), |error| error.code().to_string())
+	error.downcast_ref::<MdtError>().map_or_else(
+		|| "mdt::error".to_string(),
+		|error| error.code().to_string(),
+	)
 }
 
 /// Each template warning with the location of its provider's opening tag.
@@ -1571,7 +1557,11 @@ fn print_check_failure(result: &mdt_core::CheckResult, root: &Path, show_diff: b
 		write_err_heading(&mut err, "Stale files:", "\x1b[1;33m", use_color);
 
 		for (rel, entry) in sorted_stale_files {
-			let _ = writeln!(err, "  file {}", paint(&rel, "\x1b[36m", "\x1b[39m", use_color));
+			let _ = writeln!(
+				err,
+				"  file {}",
+				paint(&rel, "\x1b[36m", "\x1b[39m", use_color)
+			);
 
 			if show_diff {
 				write_diff(
@@ -2263,7 +2253,8 @@ fn run_list_json(
 
 	let mut consumers = Vec::new();
 	for consumer in &ctx.project.consumers {
-		if filter_pattern.is_some_and(|pattern| !block_matches_pattern(&consumer.block.name, pattern))
+		if filter_pattern
+			.is_some_and(|pattern| !block_matches_pattern(&consumer.block.name, pattern))
 		{
 			continue;
 		}
@@ -2496,7 +2487,10 @@ fn run_info(
 		for source in &report.data.namespaces {
 			print_field_args(
 				"source",
-				format_args!("{} [{}] -> {}", source.namespace, source.kind, source.location),
+				format_args!(
+					"{} [{}] -> {}",
+					source.namespace, source.kind, source.location
+				),
 			);
 		}
 	}
@@ -2746,8 +2740,8 @@ const ASSISTANT_PROFILES: [AssistantProfile; 5] = [
 			 project root is the directory it starts in; add `--path <repo>` to `args` for a \
 			 user-level config.",
 			"`.agents/skills` is a shared project skills directory; check which directory your \
-			 agent loads skills from. Agents without skill support can still learn mdt from \
-			 `mdt skill` when the guidance above is in AGENTS.md.",
+			 agent loads skills from. Agents without skill support can still learn mdt from `mdt \
+			 skill` when the guidance above is in AGENTS.md.",
 		],
 	},
 	AssistantProfile {
@@ -2755,7 +2749,9 @@ const ASSISTANT_PROFILES: [AssistantProfile; 5] = [
 		display_name: "Claude Code",
 		skills_dir: Some(".claude/skills"),
 		mcp_config_file: Some(".mcp.json"),
-		mcp_install_command: Some("claude mcp add --transport stdio --scope project mdt -- mdt mcp"),
+		mcp_install_command: Some(
+			"claude mcp add --transport stdio --scope project mdt -- mdt mcp",
+		),
 		mcp_config: Some(McpConfigKind::McpServersStdio),
 		notes: &[
 			"`claude mcp add ... --scope project` writes `.mcp.json` at the repository root; \
@@ -2936,11 +2932,9 @@ fn run_hook(root: &Path, command: HookCommand) -> Result<(), Box<dyn std::error:
 				hook::InstallOutcome::Installed(path) => {
 					("Installed the mdt pre-commit hook at ", path, "")
 				}
-				hook::InstallOutcome::AlreadyInstalled(path) => (
-					"The mdt pre-commit hook at ",
-					path,
-					" is already installed",
-				),
+				hook::InstallOutcome::AlreadyInstalled(path) => {
+					("The mdt pre-commit hook at ", path, " is already installed")
+				}
 				hook::InstallOutcome::Replaced(path) => {
 					("Replaced the existing pre-commit hook at ", path, "")
 				}

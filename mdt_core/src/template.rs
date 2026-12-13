@@ -54,9 +54,7 @@ pub(crate) fn is_simple_ident_segment(segment: &str) -> bool {
 		return false;
 	};
 	(first.is_ascii_alphabetic() || first == b'_')
-		&& rest
-			.iter()
-			.all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+		&& rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Find the byte index of the closing `}}` starting at `scan`, if present.
@@ -139,10 +137,25 @@ fn resolve_json_path<'a>(
 	Some(current)
 }
 
-#[allow(clippy::float_cmp)]
+/// Write `f` the way `minijinja` displays floats: integral values keep a
+/// trailing `.0`, everything else uses the shortest round-trip `Display`.
+///
+/// Integral values in `i64` range are written via integer formatting (exact,
+/// and avoids linking `core::fmt`'s exact-precision float formatter); larger
+/// integral values fall back to shortest `Display` plus `.0`.
+#[allow(clippy::float_cmp, clippy::cast_possible_truncation)]
 fn write_float(out: &mut String, f: f64) {
 	if f.is_finite() && f.fract() == 0.0 {
-		let _ = write!(out, "{f:.1}");
+		// 2^63: every integral `f64` strictly inside this bound fits in `i64`.
+		const I64_BOUND: f64 = 9_223_372_036_854_775_808.0;
+		if f.abs() < I64_BOUND {
+			if f == 0.0 && f.is_sign_negative() {
+				out.push('-');
+			}
+			let _ = write!(out, "{}.0", f as i64);
+		} else {
+			let _ = write!(out, "{f}.0");
+		}
 	} else {
 		let _ = write!(out, "{f}");
 	}
@@ -230,7 +243,7 @@ fn try_collect_simple_template_paths(content: &str) -> Option<Vec<String>> {
 		}
 	}
 
-	paths.sort_unstable();
+	crate::sort::sort_strings(&mut paths);
 	paths.dedup();
 	Some(paths)
 }
@@ -296,7 +309,7 @@ fn undeclared_variables_full(content: &str) -> MdtResult<Vec<String>> {
 		found: Vec::new(),
 	};
 	collector.visit_stmts(&ast);
-	collector.found.sort_unstable();
+	crate::sort::sort_strings(&mut collector.found);
 	collector.found.dedup();
 	Ok(collector.found)
 }
@@ -1217,11 +1230,7 @@ impl<'a> ExprParser<'a> {
 			TokKind::Punct(p) => {
 				matches!(
 					p,
-					Punct::LParen
-						| Punct::LBracket
-						| Punct::LBrace
-						| Punct::Minus
-						| Punct::Plus
+					Punct::LParen | Punct::LBracket | Punct::LBrace | Punct::Minus | Punct::Plus
 				)
 			}
 			TokKind::Ident(s) => {
@@ -1535,7 +1544,7 @@ impl<'c, 'a> TemplateParser<'c, 'a> {
 	}
 
 	fn parse_root(&mut self) -> MdtResult<Vec<Stmt<'a>>> {
-		let (stmts, _, _) = self.parse_block(BlockMode::Root, 0)?;
+		let (stmts, ..) = self.parse_block(BlockMode::Root, 0)?;
 		Ok(stmts)
 	}
 
@@ -1591,7 +1600,10 @@ impl<'c, 'a> TemplateParser<'c, 'a> {
 						"else" | "endif" | "endfor" | "endset" => {
 							let (allowed, stop) = match tag {
 								"else" => {
-									(matches!(mode, BlockMode::If | BlockMode::For), StopTag::Else)
+									(
+										matches!(mode, BlockMode::If | BlockMode::For),
+										StopTag::Else,
+									)
 								}
 								"endif" => {
 									(
@@ -1648,8 +1660,13 @@ impl<'c, 'a> TemplateParser<'c, 'a> {
 					cond = next;
 				}
 				StopTag::Else => {
-					else_body =
-						self.parse_end_block(BlockMode::IfElse, StopTag::EndIf, depth, if_line, ERR)?;
+					else_body = self.parse_end_block(
+						BlockMode::IfElse,
+						StopTag::EndIf,
+						depth,
+						if_line,
+						ERR,
+					)?;
 					break;
 				}
 				StopTag::EndIf => break,
@@ -2379,9 +2396,7 @@ fn val_eq(a: &TVal<'_>, b: &TVal<'_>) -> bool {
 		(TVal::Undefined, TVal::Undefined) | (TVal::Null, TVal::Null) => true,
 		(TVal::Bool(x), TVal::Bool(y)) => x == y,
 		(TVal::Int(x), TVal::Int(y)) => x == y,
-		(TVal::Int(_) | TVal::Float(_), TVal::Int(_) | TVal::Float(_)) => {
-			a.as_f64() == b.as_f64()
-		}
+		(TVal::Int(_) | TVal::Float(_), TVal::Int(_) | TVal::Float(_)) => a.as_f64() == b.as_f64(),
 		(TVal::Str(x, _), TVal::Str(y, _)) => x.as_ref() == y.as_ref(),
 		(TVal::Loop(x), TVal::Loop(y)) => x == y,
 		(TVal::List(_) | TVal::JsonArr(_), TVal::List(_) | TVal::JsonArr(_)) => {
@@ -2531,9 +2546,7 @@ impl<'a, 'o> Evaluator<'a, 'o> {
 		if let Some(arg) = lookup_overlay(self.overlay, name) {
 			return TVal::str_borrowed(arg);
 		}
-		self.data
-			.get(name)
-			.map_or(TVal::Undefined, TVal::from_json)
+		self.data.get(name).map_or(TVal::Undefined, TVal::from_json)
 	}
 
 	fn get_attr(&self, target: &TVal<'a>, attr: &str) -> TVal<'a> {
@@ -2738,7 +2751,11 @@ impl<'a, 'o> Evaluator<'a, 'o> {
 		Ok(())
 	}
 
-	fn eval_opt(&mut self, expr: Option<&'a Expr<'a>>, depth: usize) -> MdtResult<Option<TVal<'a>>> {
+	fn eval_opt(
+		&mut self,
+		expr: Option<&'a Expr<'a>>,
+		depth: usize,
+	) -> MdtResult<Option<TVal<'a>>> {
 		match expr {
 			Some(e) => Ok(Some(self.eval_expr(e, depth)?)),
 			None => Ok(None),
@@ -2892,10 +2909,7 @@ impl<'a, 'o> Evaluator<'a, 'o> {
 			} => {
 				let tv = self.eval_opt(target.as_ref(), depth)?;
 				let (pos, kw) = self.eval_call_args(args, depth)?;
-				let eval_args = EvalArgs {
-					pos: &pos,
-					kw: &kw,
-				};
+				let eval_args = EvalArgs { pos: &pos, kw: &kw };
 				match kind {
 					InvokeKind::Call => eval_function(name, eval_args, *line),
 					InvokeKind::Method => {
@@ -3410,7 +3424,10 @@ fn eval_filter<'a>(
 			if value.is_safe() {
 				Ok(value)
 			} else {
-				Ok(TVal::str_owned(html_escape(&value.to_display_string()), true))
+				Ok(TVal::str_owned(
+					html_escape(&value.to_display_string()),
+					true,
+				))
 			}
 		}
 		"upper" | "lower" | "title" | "capitalize" => {
@@ -3483,9 +3500,10 @@ fn eval_filter<'a>(
 		"split" => {
 			let s = value.to_display_string();
 			let safe = value.is_safe();
-			let sep = args.pos.first().and_then(|v| {
-				(!v.is_null() && !v.is_undefined()).then(|| v.to_display_string())
-			});
+			let sep = args
+				.pos
+				.first()
+				.and_then(|v| (!v.is_null() && !v.is_undefined()).then(|| v.to_display_string()));
 			let max = args
 				.i64_opt(1, "")
 				.and_then(|n| (n >= 0).then_some(n as usize + 1))
@@ -4044,6 +4062,7 @@ mod tests {
 	use super::render;
 	use super::render_with_overlay;
 	use super::undeclared_variables;
+	use super::write_float;
 
 	fn data_map(entries: Vec<(&str, serde_json::Value)>) -> HashMap<String, serde_json::Value> {
 		entries
@@ -4054,6 +4073,32 @@ mod tests {
 
 	fn ok(tmpl: &str, data: &HashMap<String, serde_json::Value>) -> String {
 		render(tmpl, data).unwrap_or_else(|e| panic!("render failed for `{tmpl}`: {e}"))
+	}
+
+	#[test]
+	fn write_float_matches_precision_formatting_for_integral_values() {
+		let integral = [
+			0.0,
+			-0.0,
+			1.0,
+			-1.0,
+			42.0,
+			-1234.0,
+			1e15,
+			9_007_199_254_740_992.0,
+			-9_223_372_036_854_774_784.0,
+			1e20,
+		];
+		for f in integral {
+			let mut out = String::new();
+			write_float(&mut out, f);
+			assert_eq!(out, format!("{f:.1}"), "integral float {f:e}");
+		}
+		for f in [0.5, -2.25, 1.0e-7, 1234.5678, f64::NAN, f64::INFINITY] {
+			let mut out = String::new();
+			write_float(&mut out, f);
+			assert_eq!(out, format!("{f}"), "non-integral float {f:e}");
+		}
 	}
 
 	#[test]
@@ -4081,12 +4126,16 @@ mod tests {
 			("word", json!("héllo")),
 			("obj", json!({"x": 1, "y": 2})),
 		]);
-		assert_eq!(ok("{{ items[0] }} {{ items[-1] }} {{ items.2 }}", &data), "a d c");
+		assert_eq!(
+			ok("{{ items[0] }} {{ items[-1] }} {{ items.2 }}", &data),
+			"a d c"
+		);
 		assert_eq!(ok("{{ items[1:3] | join('-') }}", &data), "b-c");
 		assert_eq!(ok("{{ items[::-1] | join(',') }}", &data), "d,c,b,a");
 		assert_eq!(
 			ok(
-				"{{ word[1] }} {{ word[-1] }} {{ word[-2:] }} {{ word[::-1] }} {{ word[1:4:2] }} {{ word[3:0:-2] }}",
+				"{{ word[1] }} {{ word[-1] }} {{ word[-2:] }} {{ word[::-1] }} {{ word[1:4:2] }} \
+				 {{ word[3:0:-2] }}",
 				&data
 			),
 			"é o lo olléh él lé"
@@ -4105,7 +4154,10 @@ mod tests {
 		);
 		assert_eq!(ok("{{ {'a': {'b': 1}}['a']['b'] }}", &data), "1");
 		assert_eq!(
-			ok("{{ dict(b=2, a=1, b=3).items() | map('join', '=') | join(',') }}", &data),
+			ok(
+				"{{ dict(b=2, a=1, b=3).items() | map('join', '=') | join(',') }}",
+				&data
+			),
 			"a=1,b=3"
 		);
 	}
@@ -4129,10 +4181,14 @@ mod tests {
 		);
 		assert_eq!(
 			ok(
-				"{% for x in items %}{{ loop.index }}/{{ loop.length }}:{{ loop.index0 }}:{{ loop.revindex }}:{{ loop.revindex0 }}:{{ loop.first }}:{{ loop.last }}:{{ loop.depth }}:{{ loop.depth0 }}:{{ loop.previtem }}:{{ loop.nextitem }}={{ x }}|{% endfor %}",
+				"{% for x in items %}{{ loop.index }}/{{ loop.length }}:{{ loop.index0 }}:{{ \
+				 loop.revindex }}:{{ loop.revindex0 }}:{{ loop.first }}:{{ loop.last }}:{{ \
+				 loop.depth }}:{{ loop.depth0 }}:{{ loop.previtem }}:{{ loop.nextitem }}={{ x \
+				 }}|{% endfor %}",
 				&data
 			),
-			"1/3:0:3:2:true:false:1:0::b=a|2/3:1:2:1:false:false:1:0:a:c=b|3/3:2:1:0:false:true:1:0:b:=c|"
+			"1/3:0:3:2:true:false:1:0::b=a|2/3:1:2:1:false:false:1:0:a:c=b|3/3:2:1:0:false:true:1:\
+			 0:b:=c|"
 		);
 		assert_eq!(
 			ok("{% for x in nums if x > 2 %}{{ x }}{% endfor %}", &data),
@@ -4190,7 +4246,8 @@ mod tests {
 		let data = data_map(vec![("a", json!(7)), ("b", json!(2))]);
 		assert_eq!(
 			ok(
-				"{{ a + b }} {{ a - b }} {{ a * b }} {{ a / b }} {{ a // b }} {{ a % b }} {{ 2 ** 3 }}",
+				"{{ a + b }} {{ a - b }} {{ a * b }} {{ a / b }} {{ a // b }} {{ a % b }} {{ 2 ** \
+				 3 }}",
 				&data
 			),
 			"9 5 14 3.5 3 1 8"
@@ -4199,7 +4256,10 @@ mod tests {
 		assert_eq!(ok("{{ 'v' ~ 1 ~ '.' ~ 2 }}", &data), "v1.2");
 		assert_eq!(ok("{{ 'yes' if a > 5 else 'no' }}", &data), "yes");
 		assert_eq!(
-			ok("{{ '' or 'fallback' }} {{ 'a' and 'b' }} {{ not false }}", &data),
+			ok(
+				"{{ '' or 'fallback' }} {{ 'a' and 'b' }} {{ not false }}",
+				&data
+			),
 			"fallback b true"
 		);
 		assert_eq!(
@@ -4207,7 +4267,10 @@ mod tests {
 			"true true"
 		);
 		assert_eq!(
-			ok("{{ range(1, 6, 2) | join(',') }} {{ range(5, 0, -2) | join(',') }}", &data),
+			ok(
+				"{{ range(1, 6, 2) | join(',') }} {{ range(5, 0, -2) | join(',') }}",
+				&data
+			),
 			"1,3,5 5,3,1"
 		);
 		assert_eq!(ok("{{ dict(a=1, b=2)['b'] }}", &data), "2");
@@ -4235,11 +4298,17 @@ mod tests {
 			"a|b  c "
 		);
 		assert_eq!(
-			ok("{{ nums | length }} {{ nums | count }} {{ nums | first }} {{ nums | last }}", &data),
+			ok(
+				"{{ nums | length }} {{ nums | count }} {{ nums | first }} {{ nums | last }}",
+				&data
+			),
 			"4 4 3 1"
 		);
 		assert_eq!(
-			ok("{{ missing | default('x') }} {{ '' | d('y', true) }}", &data),
+			ok(
+				"{{ missing | default('x') }} {{ '' | d('y', true) }}",
+				&data
+			),
 			"x y"
 		);
 		assert_eq!(ok("{{ nums | sort | unique | join(',') }}", &data), "1,2,3");
@@ -4249,7 +4318,8 @@ mod tests {
 		);
 		assert_eq!(
 			ok(
-				"{{ users | sort(attribute='name') | map(attribute='name') | map('upper') | join(',') }}",
+				"{{ users | sort(attribute='name') | map(attribute='name') | map('upper') | \
+				 join(',') }}",
 				&data
 			),
 			"ALICE,BOB"
@@ -4270,14 +4340,18 @@ mod tests {
 		);
 		assert_eq!(
 			ok(
-				"{{ '-5' | int | abs }} {{ '2.56' | float | round(1) }} {{ 1 | string }} {{ 0 | bool }}",
+				"{{ '-5' | int | abs }} {{ '2.56' | float | round(1) }} {{ 1 | string }} {{ 0 | \
+				 bool }}",
 				&data
 			),
 			"5 2.6 1 false"
 		);
 		assert_eq!(ok("{{ 'ab' | list | join('-') }}", &data), "a-b");
 		assert_eq!(
-			ok("{% for k, v in obj | items %}{{ k }}{{ v }}{% endfor %}", &data),
+			ok(
+				"{% for k, v in obj | items %}{{ k }}{{ v }}{% endfor %}",
+				&data
+			),
 			"a1b2"
 		);
 		assert_eq!(ok("{{ 'a\nb' | indent(2) }}", &data), "a\n  b");
@@ -4292,17 +4366,24 @@ mod tests {
 		);
 		assert_eq!(
 			ok(
-				"{{ 4 is even }} {{ 3 is odd }} {{ 6 is divisibleby 3 }} {{ 'abc' is lower }} {{ 'ABC' is upper }} {{ 'hi' is startingwith('h') }} {{ 'hi' is endingwith('i') }} {{ missing is undefined }} {{ s is defined }} {{ none is none }} {{ 'x' is string }} {{ 1 is integer }} {{ 1.5 is float }} {{ 1 is number }} {{ true is boolean }} {{ true is true }} {{ false is false }} {{ nums is sequence }} {{ obj is mapping }} {{ nums is iterable }} {{ 2 is == 2 }} {{ 1 is not == 2 }}",
+				"{{ 4 is even }} {{ 3 is odd }} {{ 6 is divisibleby 3 }} {{ 'abc' is lower }} {{ \
+				 'ABC' is upper }} {{ 'hi' is startingwith('h') }} {{ 'hi' is endingwith('i') }} \
+				 {{ missing is undefined }} {{ s is defined }} {{ none is none }} {{ 'x' is \
+				 string }} {{ 1 is integer }} {{ 1.5 is float }} {{ 1 is number }} {{ true is \
+				 boolean }} {{ true is true }} {{ false is false }} {{ nums is sequence }} {{ obj \
+				 is mapping }} {{ nums is iterable }} {{ 2 is == 2 }} {{ 1 is not == 2 }}",
 				&data
 			),
-			"true true true true true true true true true true true true true true true true true true true true true true"
+			"true true true true true true true true true true true true true true true true true \
+			 true true true true true"
 		);
 	}
 
 	#[test]
 	fn undeclared_variables_tracks_scopes_and_paths() {
 		let vars = undeclared_variables(
-			"{% set local = a.b %}{% for item in items %}{{ loop.index }} {{ item.name }} {{ local }} {{ other.x }}{% endfor %}",
+			"{% set local = a.b %}{% for item in items %}{{ loop.index }} {{ item.name }} {{ \
+			 local }} {{ other.x }}{% endfor %}",
 		)
 		.unwrap_or_else(|e| panic!("undeclared failed: {e}"));
 		assert_eq!(vars, vec!["a.b", "items", "other.x"]);

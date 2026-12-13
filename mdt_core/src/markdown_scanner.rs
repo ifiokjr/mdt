@@ -136,10 +136,12 @@ pub(crate) fn scan_markdown_comments<'a>(
 		// Determine current line bounds [line_start..line_end] (excluding '\n').
 		let line_end = match precomputed_line {
 			Some((end, ..)) => end,
-			None => match memchr::memchr(b'\n', &bytes[pos..]) {
-				Some(rel) => pos + rel,
-				None => len,
-			},
+			None => {
+				match memchr::memchr(b'\n', &bytes[pos..]) {
+					Some(rel) => pos + rel,
+					None => len,
+				}
+			}
 		};
 		let next_line_start = if line_end < len { line_end + 1 } else { len };
 
@@ -257,7 +259,13 @@ pub(crate) fn scan_markdown_comments<'a>(
 				let start_point = Point::new(line_no, abs_open - line_start + 1, abs_open);
 
 				if let Some(close_end) = find_html_comment_end(bytes, abs_open) {
-					advance_line_tracking(bytes, abs_open, close_end, &mut line_no, &mut line_start);
+					advance_line_tracking(
+						bytes,
+						abs_open,
+						close_end,
+						&mut line_no,
+						&mut line_start,
+					);
 					let end_point = Point::new(line_no, close_end - line_start + 1, close_end);
 					on_comment(
 						&content[abs_open..close_end],
@@ -426,7 +434,13 @@ pub(crate) fn scan_source_comments_from<'a>(
 		);
 		let start_point = Point::new(line_no, abs_open - line_start + 1, abs_open);
 
-		advance_line_tracking(bytes, abs_open, abs_close_end, &mut line_no, &mut line_start);
+		advance_line_tracking(
+			bytes,
+			abs_open,
+			abs_close_end,
+			&mut line_no,
+			&mut line_start,
+		);
 		let slice = &content[abs_open..abs_close_end];
 		let end_point = Point::new(line_no, abs_close_end - line_start + 1, abs_close_end);
 		tracked_offset = abs_close_end;

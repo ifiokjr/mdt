@@ -16,7 +16,8 @@ const TOP_USAGE: &str = "mdt [OPTIONS] <COMMAND>";
 
 const MISSING_SUBCOMMAND_ERR: &str = concat!(
 	"error: 'mdt' requires a subcommand but one was not provided\n",
-	"  [subcommands: init, check, update, fetch, list, info, doctor, assist, skill, completions, hook, lsp, mcp, help]\n",
+	"  [subcommands: init, check, update, fetch, list, info, doctor, assist, skill, completions, \
+	 hook, lsp, mcp, help]\n",
 	"\nUsage: mdt [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
 );
 
@@ -298,7 +299,13 @@ impl OptSpec {
 		}
 	}
 
-	const fn val(id: OptId, long: &'static str, v: &'static str, is_path: bool, help: &'static str) -> Self {
+	const fn val(
+		id: OptId,
+		long: &'static str,
+		v: &'static str,
+		is_path: bool,
+		help: &'static str,
+	) -> Self {
 		Self {
 			value_name: Some(v),
 			is_path,
@@ -411,44 +418,129 @@ const TEXT_JSON_OPT: OptSpec = OptSpec::choices(
 const TEXT_JSON_OPTIONS: &[OptSpec] = &[TEXT_JSON_OPT];
 
 const GLOBAL_OPTIONS: &[OptSpec] = &[
-	OptSpec::val(OptId::Path, "path", "PATH", true, "Path to the project root directory").short('p'),
+	OptSpec::val(
+		OptId::Path,
+		"path",
+		"PATH",
+		true,
+		"Path to the project root directory",
+	)
+	.short('p'),
 	OptSpec::flag(OptId::Verbose, "verbose", "Enable verbose output").short('v'),
 	OptSpec::flag(OptId::NoColor, "no-color", "Disable colored output"),
-	OptSpec::flag(OptId::IgnoreUnclosed, "ignore-unclosed-blocks", "Ignore unclosed block errors during validation"),
-	OptSpec::flag(OptId::IgnoreUnused, "ignore-unused-blocks", "Silence warnings about unused provider blocks"),
-	OptSpec::flag(OptId::IgnoreInvalidNames, "ignore-invalid-names", "Ignore malformed comments that look like mdt tags"),
-	OptSpec::flag(OptId::IgnoreInvalidTransformers, "ignore-invalid-transformers", "Ignore unknown transformers and invalid transformer arguments"),
-	OptSpec::flag(OptId::Offline, "offline", "Do not access the network for remote template namespaces"),
+	OptSpec::flag(
+		OptId::IgnoreUnclosed,
+		"ignore-unclosed-blocks",
+		"Ignore unclosed block errors during validation",
+	),
+	OptSpec::flag(
+		OptId::IgnoreUnused,
+		"ignore-unused-blocks",
+		"Silence warnings about unused provider blocks",
+	),
+	OptSpec::flag(
+		OptId::IgnoreInvalidNames,
+		"ignore-invalid-names",
+		"Ignore malformed comments that look like mdt tags",
+	),
+	OptSpec::flag(
+		OptId::IgnoreInvalidTransformers,
+		"ignore-invalid-transformers",
+		"Ignore unknown transformers and invalid transformer arguments",
+	),
+	OptSpec::flag(
+		OptId::Offline,
+		"offline",
+		"Do not access the network for remote template namespaces",
+	),
 ];
 
 const CHECK_OPTIONS: &[OptSpec] = &[
-	OptSpec::flag(OptId::Diff, "diff", "Show a unified diff for each stale consumer block"),
-	OptSpec::choices(OptId::CheckFormat, "format", "FORMAT", CHECK_FORMATS, "Output format [default: text] [possible values: text, json, github]"),
-	OptSpec::flag(OptId::Watch, "watch", "Watch for file changes and re-run checks automatically"),
+	OptSpec::flag(
+		OptId::Diff,
+		"diff",
+		"Show a unified diff for each stale consumer block",
+	),
+	OptSpec::choices(
+		OptId::CheckFormat,
+		"format",
+		"FORMAT",
+		CHECK_FORMATS,
+		"Output format [default: text] [possible values: text, json, github]",
+	),
+	OptSpec::flag(
+		OptId::Watch,
+		"watch",
+		"Watch for file changes and re-run checks automatically",
+	),
 ];
 
 const UPDATE_OPTIONS: &[OptSpec] = &[
-	OptSpec::flag(OptId::DryRun, "dry-run", "Preview changes without writing to disk"),
-	OptSpec::flag(OptId::Watch, "watch", "Watch for file changes and re-run updates automatically"),
-	OptSpec::val(OptId::Block, "block", "NAME", false, "Only update consumers of the named block or namespace wildcard (repeatable)"),
-	OptSpec::val(OptId::File, "file", "PATH", true, "Only update consumers in the given file (repeatable)"),
-	OptSpec::flag(OptId::Refresh, "refresh", "Re-fetch cached remote template namespaces before updating"),
+	OptSpec::flag(
+		OptId::DryRun,
+		"dry-run",
+		"Preview changes without writing to disk",
+	),
+	OptSpec::flag(
+		OptId::Watch,
+		"watch",
+		"Watch for file changes and re-run updates automatically",
+	),
+	OptSpec::val(
+		OptId::Block,
+		"block",
+		"NAME",
+		false,
+		"Only update consumers of the named block or namespace wildcard (repeatable)",
+	),
+	OptSpec::val(
+		OptId::File,
+		"file",
+		"PATH",
+		true,
+		"Only update consumers in the given file (repeatable)",
+	),
+	OptSpec::flag(
+		OptId::Refresh,
+		"refresh",
+		"Re-fetch cached remote template namespaces before updating",
+	),
 	TEXT_JSON_OPT,
 ];
 
 const FETCH_OPTIONS: &[OptSpec] = &[
-	OptSpec::flag(OptId::Frozen, "frozen", "Require remote namespaces to match mdt.lock without modifying it"),
+	OptSpec::flag(
+		OptId::Frozen,
+		"frozen",
+		"Require remote namespaces to match mdt.lock without modifying it",
+	),
 	TEXT_JSON_OPT,
 ];
 
 const LIST_OPTIONS: &[OptSpec] = &[
-	OptSpec::val(OptId::Namespace, "namespace", "NAMESPACE", false, "Only list blocks in the given namespace"),
+	OptSpec::val(
+		OptId::Namespace,
+		"namespace",
+		"NAMESPACE",
+		false,
+		"Only list blocks in the given namespace",
+	),
 	TEXT_JSON_OPT,
 ];
 
 const SKILL_OPTIONS: &[OptSpec] = &[
-	OptSpec::flag(OptId::Reference, "reference", "Print the detailed REFERENCE.md instead of SKILL.md"),
-	OptSpec::val(OptId::Install, "install", "DIR", true, "Write SKILL.md and REFERENCE.md to <DIR>/mdt/"),
+	OptSpec::flag(
+		OptId::Reference,
+		"reference",
+		"Print the detailed REFERENCE.md instead of SKILL.md",
+	),
+	OptSpec::val(
+		OptId::Install,
+		"install",
+		"DIR",
+		true,
+		"Write SKILL.md and REFERENCE.md to <DIR>/mdt/",
+	),
 ];
 
 const HOOK_INSTALL_OPTIONS: &[OptSpec] = &[OptSpec::flag(
@@ -474,32 +566,111 @@ const ASSIST_POS: PosSpec = PosSpec {
 const COMPLETIONS_POS: PosSpec = PosSpec {
 	name: "SHELL",
 	possible_values: SHELLS,
-	help: "Shell to generate completions for [possible values: bash, elvish, fish, powershell, zsh]",
+	help: "Shell to generate completions for [possible values: bash, elvish, fish, powershell, \
+	       zsh]",
 };
 
 const COMMANDS: &[CmdSpec] = &[
-	cmd(CmdId::Init, "init", "mdt init [OPTIONS]", "Initialize mdt in a project, adding only what is missing", &[]),
-	cmd(CmdId::Check, "check", "mdt check [OPTIONS]", "Check that all consumer blocks are up to date", CHECK_OPTIONS),
-	cmd(CmdId::Update, "update", "mdt update [OPTIONS]", "Update all consumer blocks with the latest provider content", UPDATE_OPTIONS),
-	cmd(CmdId::Fetch, "fetch", "mdt fetch [OPTIONS]", "Fetch and cache remote template namespaces and update mdt.lock", FETCH_OPTIONS),
-	cmd(CmdId::List, "list", "mdt list [OPTIONS]", "List all provider and consumer blocks in the project", LIST_OPTIONS),
-	cmd(CmdId::Info, "info", "mdt info [OPTIONS]", "Print a diagnostic summary of the current project", TEXT_JSON_OPTIONS),
-	cmd(CmdId::Doctor, "doctor", "mdt doctor [OPTIONS]", "Run project health checks with actionable remediation hints", TEXT_JSON_OPTIONS),
+	cmd(
+		CmdId::Init,
+		"init",
+		"mdt init [OPTIONS]",
+		"Initialize mdt in a project, adding only what is missing",
+		&[],
+	),
+	cmd(
+		CmdId::Check,
+		"check",
+		"mdt check [OPTIONS]",
+		"Check that all consumer blocks are up to date",
+		CHECK_OPTIONS,
+	),
+	cmd(
+		CmdId::Update,
+		"update",
+		"mdt update [OPTIONS]",
+		"Update all consumer blocks with the latest provider content",
+		UPDATE_OPTIONS,
+	),
+	cmd(
+		CmdId::Fetch,
+		"fetch",
+		"mdt fetch [OPTIONS]",
+		"Fetch and cache remote template namespaces and update mdt.lock",
+		FETCH_OPTIONS,
+	),
+	cmd(
+		CmdId::List,
+		"list",
+		"mdt list [OPTIONS]",
+		"List all provider and consumer blocks in the project",
+		LIST_OPTIONS,
+	),
+	cmd(
+		CmdId::Info,
+		"info",
+		"mdt info [OPTIONS]",
+		"Print a diagnostic summary of the current project",
+		TEXT_JSON_OPTIONS,
+	),
+	cmd(
+		CmdId::Doctor,
+		"doctor",
+		"mdt doctor [OPTIONS]",
+		"Run project health checks with actionable remediation hints",
+		TEXT_JSON_OPTIONS,
+	),
 	CmdSpec {
 		positional: Some(&ASSIST_POS),
-		..cmd(CmdId::Assist, "assist", "mdt assist [OPTIONS] <ASSISTANT>", "Print an official assistant setup profile", TEXT_JSON_OPTIONS)
+		..cmd(
+			CmdId::Assist,
+			"assist",
+			"mdt assist [OPTIONS] <ASSISTANT>",
+			"Print an official assistant setup profile",
+			TEXT_JSON_OPTIONS,
+		)
 	},
-	cmd(CmdId::Skill, "skill", "mdt skill [OPTIONS]", "Print or install the mdt agent skill for AI coding agents", SKILL_OPTIONS),
+	cmd(
+		CmdId::Skill,
+		"skill",
+		"mdt skill [OPTIONS]",
+		"Print or install the mdt agent skill for AI coding agents",
+		SKILL_OPTIONS,
+	),
 	CmdSpec {
 		positional: Some(&COMPLETIONS_POS),
-		..cmd(CmdId::Completions, "completions", "mdt completions [OPTIONS] <SHELL>", "Generate shell completion scripts", &[])
+		..cmd(
+			CmdId::Completions,
+			"completions",
+			"mdt completions [OPTIONS] <SHELL>",
+			"Generate shell completion scripts",
+			&[],
+		)
 	},
 	CmdSpec {
 		subcommands: HOOK_SUBCOMMANDS,
-		..cmd(CmdId::Hook, "hook", "mdt hook [OPTIONS] <COMMAND>", "Install or manage the mdt git pre-commit hook", &[])
+		..cmd(
+			CmdId::Hook,
+			"hook",
+			"mdt hook [OPTIONS] <COMMAND>",
+			"Install or manage the mdt git pre-commit hook",
+			&[],
+		)
 	},
-	cmd(CmdId::Lsp, "lsp", "mdt lsp [OPTIONS]", "Start the mdt language server (LSP)", &[]),
-	cmd(CmdId::Mcp, "mcp", "mdt mcp [OPTIONS]", "Start the mdt MCP (Model Context Protocol) server", &[]),
+	cmd(
+		CmdId::Lsp,
+		"lsp",
+		"mdt lsp [OPTIONS]",
+		"Start the mdt language server (LSP)",
+		&[],
+	),
+	cmd(
+		CmdId::Mcp,
+		"mcp",
+		"mdt mcp [OPTIONS]",
+		"Start the mdt MCP (Model Context Protocol) server",
+		&[],
+	),
 ];
 
 // ---------------------------------------------------------------------------
@@ -539,7 +710,10 @@ fn usage_err(detail: fmt::Arguments<'_>, usage: &str) -> ParseError {
 
 #[inline(never)]
 fn conflict_err(first: &str, second: &str, usage: &str) -> ParseError {
-	usage_err(format_args!("the argument '{first}' cannot be used with '{second}'"), usage)
+	usage_err(
+		format_args!("the argument '{first}' cannot be used with '{second}'"),
+		usage,
+	)
 }
 
 #[inline(never)]
@@ -556,7 +730,10 @@ fn invalid_enum_error(value: &str, target: &str, possible: &[&str]) -> ParseErro
 }
 
 fn unexpected_positional(raw: &OsStr, usage: &str) -> ParseError {
-	usage_err(format_args!("unexpected argument '{}' found", raw.to_string_lossy()), usage)
+	usage_err(
+		format_args!("unexpected argument '{}' found", raw.to_string_lossy()),
+		usage,
+	)
 }
 
 fn reject_inline_value(flag: &str, inline: Option<&str>, usage: &str) -> Result<(), ParseError> {
@@ -817,7 +994,10 @@ fn resolve_help(cursor: &mut ArgCursor, parent: Option<&CmdSpec>) -> ParseError 
 	if parent.is_none() {
 		if let Some(second) = cursor.args.next() {
 			let sub_name = second.to_string_lossy();
-			let Some(sub) = spec.subcommands.iter().find(|cmd| cmd.name == sub_name.as_ref())
+			let Some(sub) = spec
+				.subcommands
+				.iter()
+				.find(|cmd| cmd.name == sub_name.as_ref())
 			else {
 				return usage_err(
 					format_args!("unrecognized subcommand '{sub_name}'"),
@@ -931,8 +1111,18 @@ fn parse_subcommand(
 				format: mode,
 			})
 		}
-		CmdId::Fetch => Ok(Commands::Fetch { frozen: local.frozen, format: mode }),
-		CmdId::List => Ok(Commands::List { namespace: local.namespace.take(), format: mode }),
+		CmdId::Fetch => {
+			Ok(Commands::Fetch {
+				frozen: local.frozen,
+				format: mode,
+			})
+		}
+		CmdId::List => {
+			Ok(Commands::List {
+				namespace: local.namespace.take(),
+				format: mode,
+			})
+		}
 		CmdId::Info => Ok(Commands::Info { format: mode }),
 		CmdId::Doctor => Ok(Commands::Doctor { format: mode }),
 		CmdId::Assist => {
@@ -986,7 +1176,9 @@ fn render_help(spec: Option<&CmdSpec>) -> String {
 		for sub in subcommands {
 			let _ = writeln!(out, "  {:<13}{}", sub.name, sub.about);
 		}
-		out.push_str("  help         Print this message or the help of the given subcommand(s)\n\n");
+		out.push_str(
+			"  help         Print this message or the help of the given subcommand(s)\n\n",
+		);
 	}
 
 	out.push_str("Options:\n");
@@ -1167,7 +1359,14 @@ fn write_bash(out: &mut dyn io::Write) -> io::Result<()> {
 	push_opt_tokens(&mut global_flags, GLOBAL_OPTIONS);
 	let mut buf = String::new();
 	out.write_all(BASH_HEADER)?;
-	write_parts(out, &["        mdt) opts=\"", &global_flags, " -h --help -V --version"])?;
+	write_parts(
+		out,
+		&[
+			"        mdt) opts=\"",
+			&global_flags,
+			" -h --help -V --version",
+		],
+	)?;
 	for cmd in COMMANDS {
 		write_parts(out, &[" ", cmd.name])?;
 	}
@@ -1175,7 +1374,13 @@ fn write_bash(out: &mut dyn io::Write) -> io::Result<()> {
 	for cmd in COMMANDS {
 		write_bash_case(out, &["mdt__", cmd.name], cmd, &global_flags, &mut buf)?;
 		for sub in cmd.subcommands {
-			write_bash_case(out, &["mdt__", cmd.name, "__", sub.name], sub, &global_flags, &mut buf)?;
+			write_bash_case(
+				out,
+				&["mdt__", cmd.name, "__", sub.name],
+				sub,
+				&global_flags,
+				&mut buf,
+			)?;
 		}
 	}
 	out.write_all(BASH_FOOTER)
@@ -1186,7 +1391,20 @@ fn write_zsh_opt(out: &mut dyn io::Write, opt: &OptSpec) -> io::Result<()> {
 	let mut short_buf = [0u8; 4];
 	if let Some(short) = opt.short {
 		let s = short.encode_utf8(&mut short_buf);
-		write_parts(out, &["        '(-", s, " --", opt.long, ")'{-", s, ",--", opt.long, "}'["])?;
+		write_parts(
+			out,
+			&[
+				"        '(-",
+				s,
+				" --",
+				opt.long,
+				")'{-",
+				s,
+				",--",
+				opt.long,
+				"}'[",
+			],
+		)?;
 	} else {
 		write_parts(out, &["        '--", opt.long, "["])?;
 	}
@@ -1227,7 +1445,14 @@ fn write_zsh(out: &mut dyn io::Write) -> io::Result<()> {
 		  commands' commands ;;\n        args) case \"$line[1]\" in\n",
 	)?;
 	for cmd in COMMANDS {
-		write_parts(out, &["            ", cmd.name, ")\n                _arguments \\\n"])?;
+		write_parts(
+			out,
+			&[
+				"            ",
+				cmd.name,
+				")\n                _arguments \\\n",
+			],
+		)?;
 		for opt in cmd.options.iter().chain(GLOBAL_OPTIONS.iter()) {
 			write_zsh_opt(out, opt)?;
 		}
@@ -1248,7 +1473,9 @@ fn write_zsh(out: &mut dyn io::Write) -> io::Result<()> {
 				}
 			}
 		}
-		out.write_all(b"                    '(-h --help)'{-h,--help}'[Print help]'\n                ;;\n")?;
+		out.write_all(
+			b"                    '(-h --help)'{-h,--help}'[Print help]'\n                ;;\n",
+		)?;
 	}
 	out.write_all(
 		b"        esac ;;\n    esac\n}\nif [ \"$funcstack[1]\" = \"_mdt\" ]; then _mdt \"$@\"; else \
@@ -1296,18 +1523,34 @@ fn write_fish(out: &mut dyn io::Write) -> io::Result<()> {
 		  complete -c mdt -n \"__fish_use_subcommand\" -s V -l version -d 'Print version'\n",
 	)?;
 	for cmd in COMMANDS {
-		write_parts(out, &["complete -c mdt -n \"__fish_use_subcommand\" -f -a \"", cmd.name, "\" -d '"])?;
+		write_parts(
+			out,
+			&[
+				"complete -c mdt -n \"__fish_use_subcommand\" -f -a \"",
+				cmd.name,
+				"\" -d '",
+			],
+		)?;
 		write_escaped(out, cmd.about, "\\'", false)?;
 		out.write_all(b"'\n")?;
 	}
-	out.write_all(b"complete -c mdt -n \"__fish_use_subcommand\" -f -a \"help\" -d 'Print help'\n")?;
+	out.write_all(
+		b"complete -c mdt -n \"__fish_use_subcommand\" -f -a \"help\" -d 'Print help'\n",
+	)?;
 	for cmd in COMMANDS {
 		let cond = ["__fish_seen_subcommand_from ", cmd.name];
 		for opt in cmd.options {
 			write_fish_opt(out, &cond, opt)?;
 		}
 		if let Some(pos) = cmd.positional {
-			write_parts(out, &["complete -c mdt -n \"__fish_seen_subcommand_from ", cmd.name, "\" -f -a \""])?;
+			write_parts(
+				out,
+				&[
+					"complete -c mdt -n \"__fish_seen_subcommand_from ",
+					cmd.name,
+					"\" -f -a \"",
+				],
+			)?;
 			write_joined(out, pos.possible_values)?;
 			out.write_all(b"\"\n")?;
 		}
@@ -1417,7 +1660,14 @@ fn write_map_opts(out: &mut dyn io::Write, is_ps: bool, options: &[OptSpec]) -> 
 	let mut short_buf = [0u8; 4];
 	for opt in options {
 		if let Some(short) = opt.short {
-			write_map_cand(out, is_ps, "-", short.encode_utf8(&mut short_buf), "ParameterName", opt.help)?;
+			write_map_cand(
+				out,
+				is_ps,
+				"-",
+				short.encode_utf8(&mut short_buf),
+				"ParameterName",
+				opt.help,
+			)?;
 		}
 		write_map_cand(out, is_ps, "--", opt.long, "ParameterName", opt.help)?;
 	}
@@ -1443,7 +1693,14 @@ fn write_map_block(
 	match (cmd, sub) {
 		(None, _) => {
 			write_map_cand(out, is_ps, "-", "V", "ParameterName", "Print version")?;
-			write_map_cand(out, is_ps, "--", "version", "ParameterName", "Print version")?;
+			write_map_cand(
+				out,
+				is_ps,
+				"--",
+				"version",
+				"ParameterName",
+				"Print version",
+			)?;
 			for entry in COMMANDS {
 				write_map_cand(out, is_ps, "", entry.name, "ParameterValue", entry.about)?;
 			}
@@ -1461,7 +1718,11 @@ fn write_map_block(
 		}
 		(Some(_), Some(_)) => {}
 	}
-	out.write_all(if is_ps { b"            break\n        }\n" } else { b"        }\n" })
+	out.write_all(if is_ps {
+		b"            break\n        }\n"
+	} else {
+		b"        }\n"
+	})
 }
 
 /// Shared generator for `PowerShell` (`is_ps = true`) and Elvish (`is_ps = false`).
@@ -1472,7 +1733,13 @@ fn write_map_completions(out: &mut dyn io::Write, is_ps: bool) -> io::Result<()>
 	for cmd in COMMANDS {
 		write_map_block(out, is_ps, &["mdt;", cmd.name], Some(cmd), None)?;
 		for sub in cmd.subcommands {
-			write_map_block(out, is_ps, &["mdt;", cmd.name, ";", sub.name], Some(cmd), Some(sub))?;
+			write_map_block(
+				out,
+				is_ps,
+				&["mdt;", cmd.name, ";", sub.name],
+				Some(cmd),
+				Some(sub),
+			)?;
 		}
 	}
 	out.write_all(if is_ps { PS_FOOTER } else { ELVISH_FOOTER })
@@ -1594,7 +1861,11 @@ mod tests {
 				.err()
 				.unwrap_or_else(|| panic!("expected conflict"));
 		assert_eq!(refresh_offline_after.exit_code(), 2);
-		assert!(refresh_offline_after.message().contains("cannot be used with"));
+		assert!(
+			refresh_offline_after
+				.message()
+				.contains("cannot be used with")
+		);
 
 		let skill_conflict =
 			MdtCli::try_parse_from(["mdt", "skill", "--reference", "--install", "skills"])

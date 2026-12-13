@@ -57,7 +57,7 @@ pub fn template_directory_hints(template_dirs: &[PathBuf]) -> Vec<String> {
 		hints.push(normalize_dir_hint(dir));
 	}
 
-	hints.sort_unstable();
+	crate::sort::sort_strings(&mut hints);
 	hints.dedup();
 	hints
 }
@@ -283,7 +283,10 @@ impl InfoReport {
 				})
 				.collect();
 			if let serde_json::Value::Object(m) = &mut templates {
-				m.insert("namespaces".to_string(), serde_json::Value::Array(ns_values));
+				m.insert(
+					"namespaces".to_string(),
+					serde_json::Value::Array(ns_values),
+				);
 			}
 		}
 
@@ -328,7 +331,10 @@ impl InfoReport {
 
 		let cache = json_object(&mut [
 			("path", serde_json::Value::String(self.cache.path.clone())),
-			("exists", serde_json::Value::Bool(self.cache.artifact.exists)),
+			(
+				"exists",
+				serde_json::Value::Bool(self.cache.artifact.exists),
+			),
 			(
 				"readable",
 				serde_json::Value::Bool(self.cache.artifact.readable),
@@ -352,10 +358,7 @@ impl InfoReport {
 				"hash_verification_enabled",
 				serde_json::Value::Bool(self.cache.compatibility.hash_verification_enabled),
 			),
-			(
-				"scan_count",
-				serde_json::Value::from(self.cache.scan_count),
-			),
+			("scan_count", serde_json::Value::from(self.cache.scan_count)),
 			(
 				"full_project_hit_count",
 				serde_json::Value::from(self.cache.full_project_hit_count),
@@ -396,7 +399,11 @@ impl InfoReport {
 		let mut out = String::with_capacity(1024);
 
 		// project
-		push_json_kv_str(&mut out, "{\n  \"project\": {\n    \"root\": ", &self.project.root);
+		push_json_kv_str(
+			&mut out,
+			"{\n  \"project\": {\n    \"root\": ",
+			&self.project.root,
+		);
 		push_json_kv_str(
 			&mut out,
 			",\n    \"resolved_config\": ",
@@ -407,7 +414,8 @@ impl InfoReport {
 		// blocks
 		let _ = write!(
 			out,
-			"\n  \"blocks\": {{\n    \"providers\": {},\n    \"consumers\": {},\n    \"orphan_consumers\": {},\n    \"unused_providers\": {}\n  }},",
+			"\n  \"blocks\": {{\n    \"providers\": {},\n    \"consumers\": {},\n    \
+			 \"orphan_consumers\": {},\n    \"unused_providers\": {}\n  }},",
 			self.blocks.providers,
 			self.blocks.consumers,
 			self.blocks.orphan_consumers,
@@ -427,7 +435,11 @@ impl InfoReport {
 				if idx > 0 {
 					out.push(',');
 				}
-				push_json_kv_str(&mut out, "\n      {\n        \"namespace\": ", &source.namespace);
+				push_json_kv_str(
+					&mut out,
+					"\n      {\n        \"namespace\": ",
+					&source.namespace,
+				);
 				push_json_kv_str(&mut out, ",\n        \"location\": ", &source.location);
 				push_json_kv_str(&mut out, ",\n        \"kind\": ", &source.kind);
 				push_json_kv_str(&mut out, ",\n        \"format\": ", &source.format);
@@ -459,7 +471,11 @@ impl InfoReport {
 				if idx > 0 {
 					out.push(',');
 				}
-				push_json_kv_str(&mut out, "\n      {\n        \"namespace\": ", &ns.namespace);
+				push_json_kv_str(
+					&mut out,
+					"\n      {\n        \"namespace\": ",
+					&ns.namespace,
+				);
 				push_json_kv_str(&mut out, ",\n        \"kind\": ", &ns.kind);
 				push_json_kv_str(&mut out, ",\n        \"location\": ", &ns.location);
 				if let Some(cached) = ns.cached {
@@ -481,7 +497,8 @@ impl InfoReport {
 		// diagnostics
 		let _ = write!(
 			out,
-			"\n  \"diagnostics\": {{\n    \"total\": {},\n    \"errors\": {},\n    \"warnings\": {},\n    \"missing_provider_count\": {},\n    \"missing_provider_names\": ",
+			"\n  \"diagnostics\": {{\n    \"total\": {},\n    \"errors\": {},\n    \"warnings\": \
+			 {},\n    \"missing_provider_count\": {},\n    \"missing_provider_names\": ",
 			self.diagnostics.total,
 			self.diagnostics.errors,
 			self.diagnostics.warnings,
@@ -491,10 +508,15 @@ impl InfoReport {
 		out.push_str("\n  },");
 
 		// cache
-		push_json_kv_str(&mut out, "\n  \"cache\": {\n    \"path\": ", &self.cache.path);
+		push_json_kv_str(
+			&mut out,
+			"\n  \"cache\": {\n    \"path\": ",
+			&self.cache.path,
+		);
 		let _ = write!(
 			out,
-			",\n    \"exists\": {},\n    \"readable\": {},\n    \"valid\": {},\n    \"schema_version\": ",
+			",\n    \"exists\": {},\n    \"readable\": {},\n    \"valid\": {},\n    \
+			 \"schema_version\": ",
 			self.cache.artifact.exists, self.cache.artifact.readable, self.cache.artifact.valid,
 		);
 		match self.cache.schema_version {
@@ -505,7 +527,9 @@ impl InfoReport {
 		}
 		let _ = write!(
 			out,
-			",\n    \"schema_supported\": {},\n    \"project_key_matches\": {},\n    \"hash_verification_enabled\": {},\n    \"scan_count\": {},\n    \"full_project_hit_count\": {},\n    \"full_project_hit_rate\": ",
+			",\n    \"schema_supported\": {},\n    \"project_key_matches\": {},\n    \
+			 \"hash_verification_enabled\": {},\n    \"scan_count\": {},\n    \
+			 \"full_project_hit_count\": {},\n    \"full_project_hit_rate\": ",
 			self.cache.compatibility.schema_supported,
 			self.cache.compatibility.project_key_matches,
 			self.cache.compatibility.hash_verification_enabled,
@@ -515,7 +539,8 @@ impl InfoReport {
 		push_json_str(&mut out, &self.cache.full_project_hit_rate);
 		let _ = write!(
 			out,
-			",\n    \"reused_file_count_total\": {},\n    \"reparsed_file_count_total\": {},\n    \"file_reuse_rate\": ",
+			",\n    \"reused_file_count_total\": {},\n    \"reparsed_file_count_total\": {},\n    \
+			 \"file_reuse_rate\": ",
 			self.cache.reused_file_count_total, self.cache.reparsed_file_count_total,
 		);
 		push_json_str(&mut out, &self.cache.file_reuse_rate);
@@ -524,7 +549,9 @@ impl InfoReport {
 			Some(scan) => {
 				let _ = write!(
 					out,
-					"{{\n      \"timestamp_unix_ms\": {},\n      \"full_project_hit\": {},\n      \"reused_files\": {},\n      \"reparsed_files\": {},\n      \"total_files\": {}\n    }}",
+					"{{\n      \"timestamp_unix_ms\": {},\n      \"full_project_hit\": {},\n      \
+					 \"reused_files\": {},\n      \"reparsed_files\": {},\n      \"total_files\": \
+					 {}\n    }}",
 					scan.timestamp_unix_ms,
 					scan.full_project_hit,
 					scan.reused_files,
@@ -637,7 +664,7 @@ fn summarize_blocks_and_diagnostics(
 		.providers
 		.len()
 		.saturating_sub(referenced_providers.len());
-	missing_provider_names.sort_unstable();
+	crate::sort::sort_strs(&mut missing_provider_names);
 	missing_provider_names.dedup();
 	let missing_providers: Vec<String> = missing_provider_names
 		.into_iter()
@@ -705,7 +732,7 @@ fn summarize_config_sections(
 		.collect();
 
 	let mut configured_dirs: Vec<String> = cfg.templates.paths.iter().map(display_path).collect();
-	configured_dirs.sort_unstable();
+	crate::sort::sort_strings(&mut configured_dirs);
 
 	let template_hints = template_directory_hints(&cfg.templates.paths);
 
@@ -842,7 +869,7 @@ pub fn info_report_with_remote_options(
 		.values()
 		.map(|provider| relative_display_path(&provider.file, root))
 		.collect();
-	discovered_template_files.sort_unstable();
+	crate::sort::sort_strings(&mut discovered_template_files);
 	discovered_template_files.dedup();
 
 	let (data, configured_dirs, canonical_hints, template_namespaces) =

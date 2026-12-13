@@ -235,8 +235,8 @@ impl CacheManifest {
 		push_json_escaped(&mut out, &self.project_key);
 		let _ = write!(
 			out,
-			"\",\"generation\":{},\"telemetry\":{{\"scan_count\":{},\"full_project_hit_count\":\
-			 {},\"reused_file_count_total\":{},\"reparsed_file_count_total\":{},\"last_scan\":",
+			"\",\"generation\":{},\"telemetry\":{{\"scan_count\":{},\"full_project_hit_count\":{},\
+			 \"reused_file_count_total\":{},\"reparsed_file_count_total\":{},\"last_scan\":",
 			self.generation,
 			self.telemetry.scan_count,
 			self.telemetry.full_project_hit_count,
@@ -247,8 +247,8 @@ impl CacheManifest {
 			Some(last) => {
 				let _ = write!(
 					out,
-					"{{\"timestamp_unix_ms\":{},\"full_project_hit\":{},\"reused_files\":{},\
-					 \"reparsed_files\":{},\"total_files\":{}}}",
+					"{{\"timestamp_unix_ms\":{},\"full_project_hit\":{},\"reused_files\":{},\"\
+					 reparsed_files\":{},\"total_files\":{}}}",
 					last.timestamp_unix_ms,
 					last.full_project_hit,
 					last.reused_files,
@@ -504,23 +504,11 @@ pub(crate) fn load_headers(
 }
 
 /// Read and parse `.mdt/cache/index-v2.json` without reading `index-v3.bin`.
+#[cfg(test)]
 pub(crate) fn load_manifest(root: &Path) -> Option<CacheManifest> {
 	let manifest_bytes = std::fs::read(cache_path(root)).ok()?;
 	let value = parse_json_bytes(&manifest_bytes)?;
 	CacheManifest::from_json_value(&value)
-}
-
-/// Read `.mdt/cache/index-v3.bin` and decode only Section 1 (file headers and
-/// fingerprints), dropping the raw buffer immediately without decoding
-/// Section 2 string/transformer pools or block payloads.
-pub(crate) fn load_binary_headers(
-	root: &Path,
-	project_key_hash: [u8; 16],
-	generation: u64,
-) -> Option<Vec<CachedFileHeader>> {
-	let bin_bytes = std::fs::read(binary_cache_path(root)).ok()?;
-	let (headers, _, _) = decode_binary_headers(&bin_bytes, project_key_hash, generation)?;
-	Some(headers)
 }
 
 #[cfg(test)]
@@ -1248,11 +1236,7 @@ impl DecodedCacheBody<'_> {
 
 #[inline]
 fn take_or_clone_path(slot: &mut Option<PathBuf>, is_last: bool) -> Option<PathBuf> {
-	if is_last {
-		slot.take()
-	} else {
-		slot.clone()
-	}
+	if is_last { slot.take() } else { slot.clone() }
 }
 
 #[cold]
@@ -1350,14 +1334,14 @@ fn write_block<'a>(
 		&& block.closing.end.column == block.closing.start.column.saturating_add(close_off_len);
 
 	let single_line = open_single_line && close_single_line;
-	let close_matches_content =
-		block.closing.start.offset == block.opening.end.offset.saturating_add(content.len())
-			&& block.closing.start.line
-				== block
-					.opening
-					.end
-					.line
-					.saturating_add(memchr::memchr_iter(b'\n', content.as_bytes()).count());
+	let close_matches_content = block.closing.start.offset
+		== block.opening.end.offset.saturating_add(content.len())
+		&& block.closing.start.line
+			== block
+				.opening
+				.end
+				.line
+				.saturating_add(memchr::memchr_iter(b'\n', content.as_bytes()).count());
 	let both_col_one = block.opening.start.column == 1 && block.closing.start.column == 1;
 	let default_tag_len = DEFAULT_TAG_OVERHEAD.saturating_add(block.name.len());
 	let default_open_len = open_off_len == default_tag_len;
@@ -1913,10 +1897,7 @@ mod tests {
 		assert_eq!(decoded_tmpl.providers[0].origin, TemplateOrigin::Local);
 		assert_eq!(decoded_tmpl.providers[1].block, mutated_provider.block);
 		assert_eq!(decoded_tmpl.providers[1].content, mutated_provider.content);
-		assert_eq!(
-			decoded_tmpl.providers[1].namespace.as_deref(),
-			Some("docs")
-		);
+		assert_eq!(decoded_tmpl.providers[1].namespace.as_deref(), Some("docs"));
 		assert_eq!(decoded_tmpl.providers[1].origin, TemplateOrigin::External);
 
 		let decoded_src = body

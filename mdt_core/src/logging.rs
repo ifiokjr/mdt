@@ -10,7 +10,6 @@
 //! branch, with zero formatting or heap allocation.
 
 use std::cell::RefCell;
-use std::cmp::Reverse;
 use std::fmt;
 use std::fmt::Write as _;
 use std::io;
@@ -122,9 +121,7 @@ pub fn init_env_logging(env_var: &str, default_filter: Option<&str>) -> bool {
 		return false;
 	}
 
-	let mut state = GATE_STATE
-		.lock()
-		.unwrap_or_else(PoisonError::into_inner);
+	let mut state = GATE_STATE.lock().unwrap_or_else(PoisonError::into_inner);
 	state.env_max = max_level;
 	state.sync_gate();
 	true
@@ -173,18 +170,14 @@ struct CaptureGuard {
 
 impl CaptureGuard {
 	fn decrement_gate(&self) {
-		let mut state = GATE_STATE
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
+		let mut state = GATE_STATE.lock().unwrap_or_else(PoisonError::into_inner);
 		state.capture_counts[usize::from(self.level as u8)] -= 1;
 		state.sync_gate();
 	}
 
 	fn enter(level: LogLevel) -> Self {
 		{
-			let mut state = GATE_STATE
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner);
+			let mut state = GATE_STATE.lock().unwrap_or_else(PoisonError::into_inner);
 			state.capture_counts[usize::from(level as u8)] += 1;
 			state.sync_gate();
 		}
@@ -297,7 +290,7 @@ impl Filter {
 		}
 
 		// Sort longest prefix first so the most specific target directive wins.
-		targets.sort_by_key(|dir| Reverse(dir.target.len()));
+		crate::sort::sort_slice_by(&mut targets, |a, b| b.target.len().cmp(&a.target.len()));
 
 		let max_level = targets
 			.iter()

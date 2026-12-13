@@ -689,7 +689,10 @@ impl Client {
 		let mut params = JsonObj::new();
 		params
 			.string("uri", uri.0)
-			.field("diagnostics", map_json_vec(diagnostics, Diagnostic::into_json))
+			.field(
+				"diagnostics",
+				map_json_vec(diagnostics, Diagnostic::into_json),
+			)
 			.opt_field("version", version.map(Value::from));
 		self.send_notification("textDocument/publishDiagnostics", params.build());
 	}

@@ -261,10 +261,7 @@ impl WorkspaceState {
 
 		// Update consumers for this file: remove existing then re-add (only for
 		// local project files, matching `mdt_core` scan behavior).
-		self.ctx
-			.project
-			.consumers
-			.retain(|c| c.file != file_path);
+		self.ctx.project.consumers.retain(|c| c.file != file_path);
 
 		let record_consumers = origin == TemplateOrigin::Local;
 		for block in &doc.blocks {

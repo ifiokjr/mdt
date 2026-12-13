@@ -1,4 +1,3 @@
-
 use super::MdtError;
 use super::MdtResult;
 use crate::Position;
@@ -78,7 +77,10 @@ pub fn parse(content: &str) -> MdtResult<Vec<Block>> {
 /// Unlike [`parse`], this does not error on unclosed blocks — instead they
 /// are collected as diagnostics.
 pub fn parse_with_diagnostics(content: &str) -> (Vec<Block>, Vec<ParseDiagnostic>) {
-	crate::mdt_debug!("parsing markdown with diagnostics content_len={}", content.len());
+	crate::mdt_debug!(
+		"parsing markdown with diagnostics content_len={}",
+		content.len()
+	);
 	let mut builder = DiagnosticBlockBuilder::new();
 	let mut unknown_buf = Vec::new();
 	scan_markdown_comments(content, |comment, position| {

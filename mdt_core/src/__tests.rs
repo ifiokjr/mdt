@@ -8764,9 +8764,21 @@ fn formatter_config_matches_file_respects_ignore_patterns() {
 		ignore: vec!["docs/generated/**".to_string()],
 	};
 	let root = Path::new("/repo");
-	assert!(formatter_matches(&formatter, root, Path::new("/repo/readme.md")));
-	assert!(!formatter_matches(&formatter, root, Path::new("/repo/src/lib.rs")));
-	assert!(!formatter_matches(&formatter, root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/readme.md")
+	));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/src/lib.rs")
+	));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/generated/readme.md")
+	));
 }
 
 #[test]
@@ -8777,8 +8789,16 @@ fn formatter_config_patterns_support_negation() {
 		ignore: Vec::new(),
 	};
 	let root = Path::new("/repo");
-	assert!(formatter_matches(&formatter, root, Path::new("/repo/readme.md")));
-	assert!(!formatter_matches(&formatter, root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/readme.md")
+	));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/generated/readme.md")
+	));
 }
 
 #[test]
@@ -8789,8 +8809,16 @@ fn formatter_config_ignore_supports_negation() {
 		ignore: vec!["docs/**".to_string(), "!docs/manual.md".to_string()],
 	};
 	let root = Path::new("/repo");
-	assert!(!formatter_matches(&formatter, root, Path::new("/repo/docs/generated/readme.md")));
-	assert!(formatter_matches(&formatter, root, Path::new("/repo/docs/manual.md")));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/generated/readme.md")
+	));
+	assert!(formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/manual.md")
+	));
 }
 
 #[test]
@@ -11775,9 +11803,7 @@ fn logging_check_project_emits_events() -> MdtResult<()> {
 		namespace_contexts: HashMap::new(),
 		template_namespaces: BTreeMap::new(),
 	};
-	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
-		check_project(&ctx)
-	});
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || check_project(&ctx));
 	res?;
 
 	assert!(logs.contains("checking project"), "logs: {logs}");
@@ -11810,9 +11836,7 @@ fn logging_check_project_warns_on_render_error() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let ctx = scan_project_with_config(tmp.path())?;
-	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
-		check_project(&ctx)
-	});
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || check_project(&ctx));
 	let result = res?;
 
 	assert!(!result.render_errors.is_empty());
@@ -11880,7 +11904,10 @@ fn logging_scan_and_config_emit_events() -> MdtResult<()> {
 
 	assert!(logs.contains("no config file found"), "logs: {logs}");
 	assert!(logs.contains("loaded project config"), "logs: {logs}");
-	assert!(logs.contains("collected files for scanning"), "logs: {logs}");
+	assert!(
+		logs.contains("collected files for scanning"),
+		"logs: {logs}"
+	);
 	assert!(logs.contains("project scan complete"), "logs: {logs}");
 	assert!(logs.contains("loaded data sources"), "logs: {logs}");
 
@@ -11892,17 +11919,24 @@ fn logging_scan_and_config_emit_events() -> MdtResult<()> {
 	std::fs::write(tmp.path().join("package.json"), r#"{"version":"1.0.0"}"#)
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
-	let (data_res, data_logs) =
-		logging::capture_logs(logging::LogLevel::Trace, || {
-			let config = MdtConfig::load(tmp.path())?
-				.unwrap_or_else(|| panic!("expected config"));
-			config.load_data(tmp.path())
-		});
+	let (data_res, data_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		let config = MdtConfig::load(tmp.path())?.unwrap_or_else(|| panic!("expected config"));
+		config.load_data(tmp.path())
+	});
 	assert_eq!(data_res?.len(), 1);
-	assert!(data_logs.contains("loading config file"), "logs: {data_logs}");
-	assert!(data_logs.contains("loading data namespace"), "logs: {data_logs}");
+	assert!(
+		data_logs.contains("loading config file"),
+		"logs: {data_logs}"
+	);
+	assert!(
+		data_logs.contains("loading data namespace"),
+		"logs: {data_logs}"
+	);
 	assert!(data_logs.contains("data_sources=1"), "logs: {data_logs}");
-	assert!(data_logs.contains("data loading complete"), "logs: {data_logs}");
+	assert!(
+		data_logs.contains("data loading complete"),
+		"logs: {data_logs}"
+	);
 
 	Ok(())
 }
@@ -11914,19 +11948,20 @@ fn logging_render_transformers_and_parsers_skip_content() -> MdtResult<()> {
 		"name".to_string(),
 		serde_json::Value::String("world".to_string()),
 	);
-	let (rendered, render_logs) =
-		logging::capture_logs(logging::LogLevel::Trace, || {
-			render_template("Hello {{ name }}", &data)
-		});
+	let (rendered, render_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		render_template("Hello {{ name }}", &data)
+	});
 	assert_eq!(rendered?, "Hello world");
-	assert!(render_logs.contains("rendering template"), "logs: {render_logs}");
+	assert!(
+		render_logs.contains("rendering template"),
+		"logs: {render_logs}"
+	);
 	assert!(render_logs.contains("content_len="), "logs: {render_logs}");
 	assert!(render_logs.contains("data_keys=1"), "logs: {render_logs}");
 
-	let (secret_res, secret_logs) =
-		logging::capture_logs(logging::LogLevel::Trace, || {
-			render_template("secret content here", &HashMap::new())
-		});
+	let (secret_res, secret_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		render_template("secret content here", &HashMap::new())
+	});
 	secret_res?;
 	assert!(secret_logs.contains("rendering template"));
 	assert!(!secret_logs.contains("secret content here"));
@@ -11959,9 +11994,18 @@ fn logging_render_transformers_and_parsers_skip_content() -> MdtResult<()> {
 		Ok::<(usize, usize, usize), MdtError>((b1.len(), b2.len(), b3.len()))
 	});
 	assert_eq!(blocks?, (1, 1, 1));
-	assert!(parse_logs.contains("parsing markdown"), "logs: {parse_logs}");
-	assert!(parse_logs.contains("parsing markdown with diagnostics"), "logs: {parse_logs}");
-	assert!(parse_logs.contains("parsing source file with diagnostics"), "logs: {parse_logs}");
+	assert!(
+		parse_logs.contains("parsing markdown"),
+		"logs: {parse_logs}"
+	);
+	assert!(
+		parse_logs.contains("parsing markdown with diagnostics"),
+		"logs: {parse_logs}"
+	);
+	assert!(
+		parse_logs.contains("parsing source file with diagnostics"),
+		"logs: {parse_logs}"
+	);
 	assert!(parse_logs.contains("content_len="), "logs: {parse_logs}");
 	assert!(!parse_logs.contains("SecretText"));
 
@@ -11983,12 +12027,17 @@ fn logging_validate_and_find_missing_providers_emit_events() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let p = scan_project(tmp.path())?;
-	let (val_res, val_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
-		validate_project(&p)
-	});
+	let (val_res, val_logs) =
+		logging::capture_logs(logging::LogLevel::Trace, || validate_project(&p));
 	val_res?;
-	assert!(val_logs.contains("found missing providers"), "logs: {val_logs}");
-	assert!(val_logs.contains("project validation passed"), "logs: {val_logs}");
+	assert!(
+		val_logs.contains("found missing providers"),
+		"logs: {val_logs}"
+	);
+	assert!(
+		val_logs.contains("project validation passed"),
+		"logs: {val_logs}"
+	);
 
 	Ok(())
 }
@@ -13292,5 +13341,40 @@ org = {{ git = "{upstream_url}", branch = "main", path = "templates", vars = {{ 
 		assert!(check_project(&ctx_offline)?.is_ok());
 
 		Ok(())
+	}
+}
+
+#[test]
+fn ratio_percent_string_matches_one_decimal_float_formatting() {
+	use crate::doctor::ratio_percent_string;
+
+	assert_eq!(ratio_percent_string(1, 0), "n/a");
+	let mut denominators: Vec<u64> = (1..=400).collect();
+	denominators.extend([1_000, 4_096, 65_536, 1_000_003, u64::MAX]);
+	for &denominator in &denominators {
+		let numerators = (0..=denominator.min(400)).chain([
+			denominator / 3,
+			denominator / 2,
+			denominator - 1,
+			denominator,
+		]);
+		for numerator in numerators {
+			#[allow(clippy::cast_precision_loss)]
+			let ratio = (numerator as f64 / denominator as f64) * 100.0;
+			assert_eq!(
+				ratio_percent_string(numerator, denominator),
+				format!("{ratio:.1}%"),
+				"{numerator}/{denominator}"
+			);
+		}
+	}
+	// Ratios above 100% and extreme magnitudes.
+	for (numerator, denominator) in [(u64::MAX, 1), (u64::MAX, 7), (5, 2), (1, u64::MAX)] {
+		#[allow(clippy::cast_precision_loss)]
+		let ratio = (numerator as f64 / denominator as f64) * 100.0;
+		assert_eq!(
+			ratio_percent_string(numerator, denominator),
+			format!("{ratio:.1}%")
+		);
 	}
 }

@@ -144,11 +144,9 @@ impl DoctorCheck {
 			("message", serde_json::Value::String(self.message.clone())),
 			(
 				"hint",
-				self.hint
-					.as_ref()
-					.map_or(serde_json::Value::Null, |h| {
-						serde_json::Value::String(h.clone())
-					}),
+				self.hint.as_ref().map_or(serde_json::Value::Null, |h| {
+					serde_json::Value::String(h.clone())
+				}),
 			),
 		])
 	}
@@ -206,7 +204,8 @@ impl DoctorReport {
 		out.push_str(if self.ok { "true" } else { "false" });
 		let _ = write!(
 			out,
-			",\n  \"summary\": {{\n    \"pass\": {},\n    \"warn\": {},\n    \"fail\": {},\n    \"skip\": {}\n  }},\n  \"checks\": [",
+			",\n  \"summary\": {{\n    \"pass\": {},\n    \"warn\": {},\n    \"fail\": {},\n    \
+			 \"skip\": {}\n  }},\n  \"checks\": [",
 			self.summary.pass, self.summary.warn, self.summary.fail, self.summary.skip
 		);
 
@@ -298,7 +297,42 @@ pub fn ratio_percent_string(numerator: u64, denominator: u64) -> String {
 	}
 
 	let ratio = (numerator as f64 / denominator as f64) * 100.0;
-	format!("{ratio:.1}%")
+	let tenths = round_tenths_half_even(ratio);
+	format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// `round_half_even(x * 10)` evaluated on the exact binary value of the
+/// finite, non-negative `x`, i.e. exactly the digits `format!("{x:.1}")`
+/// prints, computed with integer math so the exact-precision float
+/// formatter (`float_to_decimal_common_exact`) is never linked.
+fn round_tenths_half_even(x: f64) -> u128 {
+	let bits = x.to_bits();
+	let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+	let fraction = bits & ((1u64 << 52) - 1);
+	let (mantissa, exp) = if exp_bits == 0 {
+		(fraction, -1074)
+	} else {
+		(fraction | (1u64 << 52), exp_bits - 1075)
+	};
+	// `x * 10 == scaled * 2^exp` exactly; `scaled < 2^57`.
+	let scaled = u128::from(mantissa) * 10;
+	if exp >= 0 {
+		// Ratios of `u64` values stay far below `2^128 / 2^57`.
+		return scaled << exp.unsigned_abs().min(70);
+	}
+	let shift = exp.unsigned_abs();
+	if shift > 64 {
+		// `scaled / 2^shift < 2^-7`, which rounds to zero.
+		return 0;
+	}
+	let quotient = scaled >> shift;
+	let remainder = scaled & ((1u128 << shift) - 1);
+	let half = 1u128 << (shift - 1);
+	if remainder > half || (remainder == half && quotient & 1 == 1) {
+		quotient + 1
+	} else {
+		quotient
+	}
 }
 
 fn cache_hash_mode_hint_str(hash_verification_enabled: bool) -> &'static str {
@@ -359,19 +393,23 @@ pub fn sorted_render_errors<'a>(
 	result: &'a crate::CheckResult,
 	root: &Path,
 ) -> Vec<&'a crate::RenderError> {
-	let mut render_errors: Vec<_> = result.render_errors.iter().collect();
-	render_errors.sort_unstable_by(|a, b| {
-		relative_display_path(&a.file, root)
-			.cmp(&relative_display_path(&b.file, root))
-			.then_with(|| {
-				(a.line, a.column, a.block_name.as_str()).cmp(&(
-					b.line,
-					b.column,
-					b.block_name.as_str(),
-				))
-			})
+	let errors = &result.render_errors;
+	// Compute each display path once instead of twice per comparison.
+	let rels: Vec<String> = errors
+		.iter()
+		.map(|error| relative_display_path(&error.file, root))
+		.collect();
+	let order = crate::sort::sort_indices(errors.len(), &mut |a, b| {
+		let (ea, eb) = (&errors[a], &errors[b]);
+		rels[a].cmp(&rels[b]).then_with(|| {
+			(ea.line, ea.column, ea.block_name.as_str()).cmp(&(
+				eb.line,
+				eb.column,
+				eb.block_name.as_str(),
+			))
+		})
 	});
-	render_errors
+	order.into_iter().map(|idx| &errors[idx]).collect()
 }
 
 /// How to fix a diagnostic, shown as miette help text.
@@ -493,7 +531,13 @@ pub fn doctor_report_with_remote_options(
 					let ctx = ProjectContext::from_parts(root.to_path_buf(), project, data, config);
 					let check_res = check_project(&ctx).map_err(|e| e.to_string());
 					let precomputed_orphans = check_res.as_ref().ok().map(|r| r.orphans.as_slice());
-					add_block_checks(&mut checks, &ctx.project, root, options, precomputed_orphans);
+					add_block_checks(
+						&mut checks,
+						&ctx.project,
+						root,
+						options,
+						precomputed_orphans,
+					);
 					check_res
 				}
 				(Some(err), _) => {
@@ -604,7 +648,9 @@ fn add_config_and_data_checks(
 					let err_text = error.to_string();
 					(
 						DoctorStatus::Fail,
-						Cow::Owned(format!("failed to load configured data sources: {err_text}")),
+						Cow::Owned(format!(
+							"failed to load configured data sources: {err_text}"
+						)),
 						Some(
 							"verify data file paths, script commands, formats, and parse validity \
 							 for each [data] namespace",
@@ -623,7 +669,14 @@ fn add_config_and_data_checks(
 			)
 		}
 	};
-	push_check(checks, "data_sources", "Data Sources", status, message, hint);
+	push_check(
+		checks,
+		"data_sources",
+		"Data Sources",
+		status,
+		message,
+		hint,
+	);
 	result
 }
 
@@ -1026,21 +1079,23 @@ fn add_block_checks(
 	} else {
 		let described: Vec<String> = top_orphans
 			.into_iter()
-			.map(|(file, line, column, block_name, precomputed_suggestions)| {
-				let location = format!("{}:{line}:{column}", relative_display_path(file, root));
-				if let Some(suggestions) = precomputed_suggestions {
-					orphan_description(block_name, &location, suggestions)
-				} else {
-					let suggestions: Vec<String> = suggest_similar_provider_names(
-						block_name,
-						project.providers.keys().map(String::as_str),
-					)
-					.into_iter()
-					.map(str::to_string)
-					.collect();
-					orphan_description(block_name, &location, &suggestions)
-				}
-			})
+			.map(
+				|(file, line, column, block_name, precomputed_suggestions)| {
+					let location = format!("{}:{line}:{column}", relative_display_path(file, root));
+					if let Some(suggestions) = precomputed_suggestions {
+						orphan_description(block_name, &location, suggestions)
+					} else {
+						let suggestions: Vec<String> = suggest_similar_provider_names(
+							block_name,
+							project.providers.keys().map(String::as_str),
+						)
+						.into_iter()
+						.map(str::to_string)
+						.collect();
+						orphan_description(block_name, &location, &suggestions)
+					}
+				},
+			)
 			.collect();
 		let more = orphan_total.saturating_sub(described.len());
 		let mut msg = format!(

@@ -735,6 +735,10 @@ type OptionsScanResult = (
 
 type ParsedFileResult = (index_cache::CachedFileData, Option<RetainedFile>);
 
+/// [`OptionsScanResult`] plus the manifest persisted by the scan (only when
+/// the index cache was written successfully).
+type CoreScanResult = (OptionsScanResult, Option<index_cache::CacheManifest>);
+
 /// Outcome of [`scan_project_for_check`].
 #[derive(Debug)]
 pub enum CheckScanOutcome {
@@ -746,10 +750,22 @@ pub enum CheckScanOutcome {
 	/// checked with [`check_project`](crate::check_project).
 	Scanned {
 		context: Box<ProjectContext>,
-		/// Precomputed clean-check signature to pass to
-		/// [`record_clean_check_sig`] if the check succeeds cleanly.
-		clean_check_sig: Option<String>,
+		/// Pending clean-check stamp to pass to [`record_clean_check_sig`] if
+		/// the check succeeds cleanly. `None` when the fast clean-check path is
+		/// ineligible or the scan could not persist the index cache.
+		clean_check_stamp: Option<CleanCheckStamp>,
 	},
+}
+
+/// Opaque, pending clean-check signature produced by [`scan_project_for_check`].
+///
+/// Holds the exact `.mdt/cache/index-v2.json` manifest the scan just wrote,
+/// so [`record_clean_check_sig`] can persist the signature with a single
+/// manifest write instead of re-reading the manifest from disk.
+#[derive(Debug)]
+pub struct CleanCheckStamp {
+	manifest: index_cache::CacheManifest,
+	sig: String,
 }
 
 /// Scan a directory and discover all provider and consumer blocks.
@@ -846,7 +862,9 @@ pub fn scan_project_for_check(
 ) -> MdtResult<CheckScanOutcome> {
 	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
 	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
-	let fast_clean_eligible = !config.as_ref().is_some_and(config_disables_fast_clean_check);
+	let fast_clean_eligible = !config
+		.as_ref()
+		.is_some_and(config_disables_fast_clean_check);
 	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
 	let (key_hash, key_hex) = build_project_cache_key_parts(root, &options);
 	let expected_clean_sig = if fast_clean_eligible && !options.cache_verify_hash {
@@ -864,14 +882,22 @@ pub fn scan_project_for_check(
 		retain_consumers: false,
 		expected_clean_sig: expected_clean_sig.as_deref(),
 	};
-	let Some((project, _inspection, _retained)) = scan_project_with_options_core(&args)? else {
+	let Some(((project, _inspection, _retained), saved_manifest)) =
+		scan_project_with_options_core(&args)?
+	else {
 		return Ok(CheckScanOutcome::CleanHit);
 	};
 
+	// Only offer a stamp when the scan persisted a manifest for this exact
+	// project key and generation, so stamping never resurrects a stale cache.
+	let clean_check_stamp = match (expected_clean_sig, saved_manifest) {
+		(Some(sig), Some(manifest)) => Some(CleanCheckStamp { manifest, sig }),
+		_ => None,
+	};
 	let ctx = build_project_context(root, project, config, options, true)?;
 	Ok(CheckScanOutcome::Scanned {
 		context: Box::new(ctx),
-		clean_check_sig: expected_clean_sig,
+		clean_check_stamp,
 	})
 }
 
@@ -1010,13 +1036,8 @@ fn compute_clean_check_sig(
 
 		buf.extend_from_slice(&(cfg.include.patterns.len() as u64).to_le_bytes());
 		if !cfg.include.patterns.is_empty() {
-			let mut patterns: Vec<&str> = cfg
-				.include
-				.patterns
-				.iter()
-				.map(String::as_str)
-				.collect();
-			patterns.sort_unstable();
+			let mut patterns: Vec<&str> = cfg.include.patterns.iter().map(String::as_str).collect();
+			crate::sort::sort_strs(&mut patterns);
 			for pat in patterns {
 				buf.extend_from_slice(&(pat.len() as u64).to_le_bytes());
 				buf.extend_from_slice(pat.as_bytes());
@@ -1065,77 +1086,6 @@ fn compute_clean_check_sig(
 	Some(index_cache::encode_hex_16(prefix))
 }
 
-/// Attempt a sound project-level clean-check fast path using the persisted
-/// `.mdt/cache/` fingerprint index and `clean_check_sig`.
-///
-/// Returns `Ok(Some(()))` only when a previous clean check with zero visible
-/// diagnostics or template warnings recorded a matching `clean_check_sig` and
-/// every scanned file, `[data]` source file, config option, and
-/// [`ValidationOptions`] flag is unchanged — skipping binary block decoding,
-/// `[data]` file parsing, and consumer evaluation while keeping cache
-/// telemetry accurate. Returns `Ok(None)` whenever a full scan and check is
-/// required.
-///
-/// # Errors
-///
-/// Returns [`MdtError`] if config loading or filesystem traversal fails.
-pub fn try_fast_clean_check(
-	root: &Path,
-	validation: &ValidationOptions,
-	remote_options: RemoteFetchOptions,
-) -> MdtResult<Option<()>> {
-	if std::env::var_os("MDT_CACHE_VERIFY_HASH").is_some() {
-		return Ok(None);
-	}
-
-	let Some(mut manifest) = index_cache::load_manifest(root) else {
-		return Ok(None);
-	};
-	if manifest.schema_version != index_cache::CACHE_SCHEMA_VERSION
-		|| manifest.clean_check_sig.is_none()
-	{
-		return Ok(None);
-	}
-
-	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
-	if config.as_ref().is_some_and(config_disables_fast_clean_check) {
-		return Ok(None);
-	}
-
-	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
-	let (project_key_hash, project_key) = build_project_cache_key_parts(root, &options);
-	if manifest.project_key != project_key {
-		return Ok(None);
-	}
-
-	let Some(expected_sig) =
-		compute_clean_check_sig(root, project_key_hash, config.as_ref(), validation)
-	else {
-		return Ok(None);
-	};
-	if manifest.clean_check_sig.as_deref() != Some(expected_sig.as_str()) {
-		return Ok(None);
-	}
-
-	let Some(headers) =
-		index_cache::load_binary_headers(root, project_key_hash, manifest.generation)
-	else {
-		return Ok(None);
-	};
-
-	let (collected, _mounts) = collect_sorted_fingerprints(root, &options)?;
-	if !is_full_cache_hit(&headers, &collected) {
-		return Ok(None);
-	}
-
-	let total_files = collected.len();
-	manifest
-		.telemetry
-		.record_scan(true, total_files, 0, total_files);
-	let _ = index_cache::save_manifest_only(root, &manifest);
-	Ok(Some(()))
-}
-
 fn can_record_clean_check(ctx: &ProjectContext, validation: &ValidationOptions) -> bool {
 	ctx.formatters.is_empty()
 		&& !ctx
@@ -1149,87 +1099,34 @@ fn can_record_clean_check(ctx: &ProjectContext, validation: &ValidationOptions) 
 			.any(|diag| diag.is_error(validation) || !diag.is_ignored(validation))
 }
 
-fn stamp_clean_check_sig(root: &Path, expected_project_key: Option<&str>, sig: &str) {
-	let Some(mut manifest) = index_cache::load_manifest(root) else {
-		return;
-	};
-	if manifest.schema_version != index_cache::CACHE_SCHEMA_VERSION {
-		return;
-	}
-	if let Some(expected_key) = expected_project_key {
-		if manifest.project_key != expected_key {
-			return;
-		}
-	}
-	if manifest.clean_check_sig.as_deref() == Some(sig) {
-		return;
-	}
-
-	manifest.clean_check_sig = Some(sig.to_string());
-	let _ = index_cache::save_manifest_only(root, &manifest);
-}
-
-/// Stamp a precomputed clean-check signature from [`scan_project_for_check`]
-/// onto `.mdt/cache/index-v2.json` without re-parsing `mdt.toml` or re-statting
-/// `[data]` files.
+/// Persist the pending clean-check signature from [`scan_project_for_check`]
+/// onto `.mdt/cache/index-v2.json` with a single manifest write (no re-read,
+/// `mdt.toml` re-parse, or `[data]` re-stat), so subsequent
+/// [`scan_project_for_check`] calls can confirm an unchanged clean project
+/// without decoding cached blocks, loading `[data]` files, or re-evaluating
+/// consumers.
 ///
 /// Callers must only invoke this when [`check_project`](crate::check_project)
 /// succeeded (`result.is_ok()`) with no template warnings
-/// (`!result.has_warnings()`). Skips stamping automatically when `clean_sig` is
+/// (`!result.has_warnings()`). Skips stamping automatically when `stamp` is
 /// `None` or visible scan diagnostics are present.
 pub fn record_clean_check_sig(
 	root: &Path,
 	ctx: &ProjectContext,
 	validation: &ValidationOptions,
-	clean_sig: Option<&str>,
+	stamp: Option<CleanCheckStamp>,
 ) {
-	let Some(sig) = clean_sig else {
+	let Some(CleanCheckStamp { mut manifest, sig }) = stamp else {
 		return;
 	};
-	if !can_record_clean_check(ctx, validation) {
-		return;
-	}
-
-	stamp_clean_check_sig(root, None, sig);
-}
-
-/// Stamp a verified clean-check signature onto `.mdt/cache/index-v2.json` so
-/// subsequent [`try_fast_clean_check`] or [`scan_project_for_check`] calls can
-/// confirm an unchanged clean project without decoding cached blocks, loading
-/// `[data]` files, or re-evaluating consumers.
-///
-/// Callers must only invoke this when [`check_project`](crate::check_project)
-/// succeeded (`result.is_ok()`) with no template warnings
-/// (`!result.has_warnings()`). Skips stamping automatically when formatters,
-/// remote template namespaces, script `[data]` sources, hash verification, or
-/// visible scan diagnostics are present.
-pub fn record_clean_check(
-	root: &Path,
-	ctx: &ProjectContext,
-	validation: &ValidationOptions,
-) {
 	if !can_record_clean_check(ctx, validation)
-		|| std::env::var_os("MDT_CACHE_VERIFY_HASH").is_some()
+		|| manifest.clean_check_sig.as_deref() == Some(sig.as_str())
 	{
 		return;
 	}
 
-	let Ok(config_opt) = MdtConfig::load_with_path(root) else {
-		return;
-	};
-	let mut config = config_opt.map(|(_, cfg)| cfg);
-	if config.as_ref().is_some_and(config_disables_fast_clean_check) {
-		return;
-	}
-
-	let options = ScanOptions::from_config_taking(config.as_mut(), RemoteFetchOptions::default());
-	let (project_key_hash, project_key) = build_project_cache_key_parts(root, &options);
-	let Some(sig) = compute_clean_check_sig(root, project_key_hash, config.as_ref(), validation)
-	else {
-		return;
-	};
-
-	stamp_clean_check_sig(root, Some(&project_key), &sig);
+	manifest.clean_check_sig = Some(sig);
+	let _ = index_cache::save_manifest_only(root, &manifest);
 }
 
 /// Build a `GlobSet` from a list of glob pattern strings.
@@ -1288,22 +1185,21 @@ pub fn restore_line_endings(normalized: &str, raw: &str) -> String {
 /// `[templates] paths` or `[templates.namespaces]` reference paths outside
 /// `root`.
 fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16], String) {
-	let has_external_paths = if options.template_paths.is_empty()
-		&& options.template_namespaces.is_empty()
-	{
-		false
-	} else {
-		let norm_root = normalize_lexically(root);
-		options
-			.template_paths
-			.iter()
-			.any(|path| !normalize_lexically(&norm_root.join(path)).starts_with(&norm_root))
-			|| options.template_namespaces.values().any(|source| {
-				source.local_path().is_some_and(|path| {
-					!normalize_lexically(&norm_root.join(path)).starts_with(&norm_root)
+	let has_external_paths =
+		if options.template_paths.is_empty() && options.template_namespaces.is_empty() {
+			false
+		} else {
+			let norm_root = normalize_lexically(root);
+			options
+				.template_paths
+				.iter()
+				.any(|path| !normalize_lexically(&norm_root.join(path)).starts_with(&norm_root))
+				|| options.template_namespaces.values().any(|source| {
+					source.local_path().is_some_and(|path| {
+						!normalize_lexically(&norm_root.join(path)).starts_with(&norm_root)
+					})
 				})
-			})
-	};
+		};
 
 	let mut key = String::with_capacity(128);
 	key.push_str("index-v4");
@@ -1322,7 +1218,7 @@ fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16
 			.iter()
 			.map(String::as_str)
 			.collect();
-		exclude_patterns.sort_unstable();
+		crate::sort::sort_strs(&mut exclude_patterns);
 		for (idx, pattern) in exclude_patterns.iter().enumerate() {
 			if idx > 0 {
 				key.push('\u{1f}');
@@ -1338,7 +1234,7 @@ fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16
 			.iter()
 			.map(|path| path.to_string_lossy().replace('\\', "/"))
 			.collect();
-		template_paths.sort_unstable();
+		crate::sort::sort_strings(&mut template_paths);
 		for (idx, path) in template_paths.iter().enumerate() {
 			if idx > 0 {
 				key.push('\u{1f}');
@@ -1349,12 +1245,9 @@ fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16
 
 	key.push_str("|excluded_blocks=");
 	if !options.excluded_blocks.is_empty() {
-		let mut excluded_blocks: Vec<&str> = options
-			.excluded_blocks
-			.iter()
-			.map(String::as_str)
-			.collect();
-		excluded_blocks.sort_unstable();
+		let mut excluded_blocks: Vec<&str> =
+			options.excluded_blocks.iter().map(String::as_str).collect();
+		crate::sort::sort_strs(&mut excluded_blocks);
 		for (idx, block) in excluded_blocks.iter().enumerate() {
 			if idx > 0 {
 				key.push('\u{1f}');
@@ -1409,7 +1302,7 @@ fn empty_cache_inspection(root: &Path, hash_verification_enabled: bool) -> Proje
 
 fn inspection_from_manifest(
 	root: &Path,
-	manifest: index_cache::CacheManifest,
+	manifest: &index_cache::CacheManifest,
 	expected_project_key: &str,
 	hash_verification_enabled: bool,
 ) -> ProjectCacheInspection {
@@ -1428,7 +1321,7 @@ fn inspection_from_manifest(
 			project_key_matches,
 			hash_verification_enabled,
 		},
-		telemetry: Some(manifest.telemetry.into()),
+		telemetry: Some(manifest.telemetry.clone().into()),
 	}
 }
 
@@ -1466,7 +1359,7 @@ fn inspect_project_cache_with_key(
 	if let Some(manifest) = index_cache::CacheManifest::from_json_value(&value) {
 		return inspection_from_manifest(
 			root,
-			manifest,
+			&manifest,
 			expected_project_key,
 			hash_verification_enabled,
 		);
@@ -1964,8 +1857,7 @@ fn parse_file_for_scan(
 		));
 	};
 
-	let raw_content =
-		std::str::from_utf8(bytes).map_err(|error| read_file_error(file, &error))?;
+	let raw_content = std::str::from_utf8(bytes).map_err(|error| read_file_error(file, &error))?;
 	let content = normalize_line_endings_cow(raw_content);
 	let (blocks, parse_diagnostics) = if is_markdown_file(file) {
 		parse_with_diagnostics(&content)
@@ -2107,7 +1999,13 @@ fn parse_files_parallel(
 		return files
 			.iter()
 			.map(|task| {
-				parse_file_for_scan(task, options, retain_consumers, &mut stack_buf, &mut scratch)
+				parse_file_for_scan(
+					task,
+					options,
+					retain_consumers,
+					&mut stack_buf,
+					&mut scratch,
+				)
 			})
 			.collect();
 	}
@@ -2368,10 +2266,9 @@ fn collect_sorted_fingerprints(
 		options.max_file_size,
 		options.cache_verify_hash,
 	)?;
-	// Guarantee strict `rel_key` order for the O(N) sorted two-pointer merge.
-	if !collected.windows(2).all(|w| w[0].rel_key <= w[1].rel_key) {
-		collected.sort_unstable_by(|a, b| a.rel_key.cmp(&b.rel_key));
-	}
+	// Guarantee strict `rel_key` order for the O(N) sorted two-pointer merge
+	// (`sort_slice_by` returns early without allocating when already sorted).
+	crate::sort::sort_slice_by(&mut collected, |a, b| a.rel_key.cmp(&b.rel_key));
 	Ok((collected, mounts))
 }
 
@@ -2449,7 +2346,7 @@ fn finalize_scanned_entries(
 	manifest_existed: bool,
 	(reused_files, reparsed_files): (usize, usize),
 	retained: HashMap<PathBuf, RetainedFile>,
-) -> MdtResult<OptionsScanResult> {
+) -> MdtResult<CoreScanResult> {
 	let total_files = entries.len();
 	let hash_verify = args.options.cache_verify_hash;
 
@@ -2465,31 +2362,34 @@ fn finalize_scanned_entries(
 			prev_telemetry,
 			prev_generation,
 		);
-		next_cache.manifest.telemetry.record_scan(
-			false,
-			reused_files,
-			reparsed_files,
-			total_files,
-		);
+		next_cache
+			.manifest
+			.telemetry
+			.record_scan(false, reused_files, reparsed_files, total_files);
 		let saved = index_cache::save(args.root, &next_cache);
 		let project = build_project_from_entries_owned(args.root, next_cache.entries)?;
-		let inspection = if saved {
-			inspection_from_manifest(args.root, next_cache.manifest, args.key_hex, hash_verify)
-		} else {
-			inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
-		};
-		return Ok((project, inspection, retained));
+		if saved {
+			let inspection = inspection_from_manifest(
+				args.root,
+				&next_cache.manifest,
+				args.key_hex,
+				hash_verify,
+			);
+			return Ok(((project, inspection, retained), Some(next_cache.manifest)));
+		}
+		let inspection = inspect_project_cache_with_key(args.root, hash_verify, args.key_hex);
+		return Ok(((project, inspection, retained), None));
 	}
 
 	let project = build_project_from_entries_owned(args.root, entries)?;
 	let inspection = if let Some(manifest) = previous_manifest {
-		inspection_from_manifest(args.root, manifest, args.key_hex, hash_verify)
+		inspection_from_manifest(args.root, &manifest, args.key_hex, hash_verify)
 	} else if manifest_existed {
 		inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
 	} else {
 		empty_cache_inspection(args.root, hash_verify)
 	};
-	Ok((project, inspection, retained))
+	Ok(((project, inspection, retained), None))
 }
 
 #[inline(never)]
@@ -2498,7 +2398,7 @@ fn try_incremental_reuse(
 	loaded: index_cache::LoadedIndexCache,
 	collected: &mut [FingerprintedFile],
 	mounts: &[ResolvedMount],
-) -> MdtResult<Option<OptionsScanResult>> {
+) -> MdtResult<Option<CoreScanResult>> {
 	let total_files = collected.len();
 
 	// Pass 1: find cache misses via zero-alloc O(N) sorted two-pointer merge.
@@ -2614,9 +2514,7 @@ fn try_incremental_reuse(
 	.map(Some)
 }
 
-fn scan_project_with_options_core(
-	args: &ScanCoreArgs<'_>,
-) -> MdtResult<Option<OptionsScanResult>> {
+fn scan_project_with_options_core(args: &ScanCoreArgs<'_>) -> MdtResult<Option<CoreScanResult>> {
 	let (mut collected, mounts) = collect_sorted_fingerprints(args.root, args.options)?;
 	let total_files = collected.len();
 	let (loaded_cache, manifest_existed) =
@@ -2648,31 +2546,41 @@ fn scan_project_with_options_core(
 					);
 
 					let hash_verify = args.options.cache_verify_hash;
-					let inspection = if args.write_cache {
+					let (inspection, saved_manifest) = if args.write_cache {
 						loaded
 							.manifest
 							.telemetry
 							.record_scan(true, total_files, 0, total_files);
 						if index_cache::save_manifest_only(args.root, &loaded.manifest) {
-							inspection_from_manifest(
+							let inspection = inspection_from_manifest(
 								args.root,
-								loaded.manifest,
+								&loaded.manifest,
 								args.key_hex,
 								hash_verify,
-							)
+							);
+							(inspection, Some(loaded.manifest))
 						} else {
-							inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
+							let inspection = inspect_project_cache_with_key(
+								args.root,
+								hash_verify,
+								args.key_hex,
+							);
+							(inspection, None)
 						}
 					} else {
-						inspection_from_manifest(
+						let inspection = inspection_from_manifest(
 							args.root,
-							loaded.manifest,
+							&loaded.manifest,
 							args.key_hex,
 							hash_verify,
-						)
+						);
+						(inspection, None)
 					};
 
-					return Ok(Some((project, inspection, HashMap::new())));
+					return Ok(Some((
+						(project, inspection, HashMap::new()),
+						saved_manifest,
+					)));
 				}
 			}
 		} else if let Some(result) = try_incremental_reuse(args, loaded, &mut collected, &mounts)? {
@@ -2726,7 +2634,7 @@ fn scan_project_with_options_inner(
 		expected_clean_sig: None,
 	};
 	match scan_project_with_options_core(&args)? {
-		Some(result) => Ok(result),
+		Some((result, _saved_manifest)) => Ok(result),
 		None => unreachable!("clean-check fast path requires an expected signature"),
 	}
 }
@@ -2959,7 +2867,7 @@ fn collect_template_namespaces(
 
 	// Sort mounts longest-path-first so more specific nested mounts take
 	// precedence over parent mounts (e.g. `.templates/cli` over `.templates`).
-	mounts.sort_by(|a, b| {
+	crate::sort::sort_slice_by(&mut mounts, |a, b| {
 		b.target
 			.as_os_str()
 			.len()
@@ -3101,7 +3009,7 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 	// deduplicate by inode/canonical path when a walk encountered a symlink.
 	let root_bytes = root.as_os_str().as_encoded_bytes();
 	let root_ends_sep = root_bytes.last().is_some_and(|&b| b == b'/' || b == b'\\');
-	files.sort_unstable_by(|a, b| {
+	crate::sort::sort_slice_by(&mut files, |a, b| {
 		let ka = strip_root_bytes(&a.path, root_bytes, root_ends_sep)
 			.unwrap_or_else(|| a.path.as_os_str().as_encoded_bytes());
 		let kb = strip_root_bytes(&b.path, root_bytes, root_ends_sep)
@@ -3136,7 +3044,10 @@ impl IgnoreChain {
 		let mut builder = GitignoreBuilder::new(dir);
 		let mut has_rules = false;
 		for line in content.lines() {
-			let trimmed = line.strip_suffix('\r').unwrap_or(line).trim_end_matches(' ');
+			let trimmed = line
+				.strip_suffix('\r')
+				.unwrap_or(line)
+				.trim_end_matches(' ');
 			if trimmed.is_empty() || trimmed.starts_with('#') {
 				continue;
 			}
@@ -3638,8 +3549,7 @@ fn walk_single_dir(
 			&& name_str.is_some_and(|name| {
 				matches!(name, "mdt.toml" | ".mdt.toml" | ".config")
 					&& is_subproject_config_entry(&entry, name)
-			})
-		{
+			}) {
 			unvisit_dir(shared, &task.dir, &task.meta);
 			return Ok(());
 		}
@@ -3924,7 +3834,7 @@ fn suggest_similar_inner<'a>(
 			}
 		})
 		.collect();
-	candidates.sort_by(|a, b| {
+	crate::sort::sort_slice_by(&mut candidates, |a, b| {
 		a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| {
 			if a.1 == 0 {
 				a.0.cmp(b.0)
@@ -3967,10 +3877,17 @@ mod tests {
 
 		std::fs::write(
 			&template_path,
-			concat!("<!-- {", "@greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n"),
+			concat!(
+				"<!-- {",
+				"@greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n"
+			),
 		)
 		.unwrap_or_else(|e| panic!("write template: {e}"));
-		let readme_raw = "<!-- {=greeting} -->\n\nStale\n\n<!-- {/greeting} -->\n";
+		let readme_raw = "<!-- {=greeting} -->
+
+Hello from mdt!
+
+<!-- {/greeting} -->\n";
 		std::fs::write(&readme_path, readme_raw).unwrap_or_else(|e| panic!("write readme: {e}"));
 		std::fs::write(&plain_path, "# Just plain markdown\n")
 			.unwrap_or_else(|e| panic!("write plain: {e}"));
@@ -3998,113 +3915,6 @@ mod tests {
 		assert!(!retained_readme.is_symlink);
 		#[cfg(unix)]
 		assert!(retained_readme.mode.is_some());
-
-		Ok(())
-	}
-
-	#[test]
-	fn fast_clean_check_hits_and_invalidates_on_changes() -> MdtResult<()> {
-		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-		let templates_dir = tmp.path().join(".templates");
-		std::fs::create_dir_all(&templates_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-		let config_path = tmp.path().join("mdt.toml");
-		let data_path = tmp.path().join("pkg.json");
-		let template_path = templates_dir.join("ver.t.md");
-		let readme_path = tmp.path().join("README.md");
-
-		std::fs::write(
-			&config_path,
-			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = [\".templates\"]\n",
-		)
-		.unwrap_or_else(|e| panic!("write config: {e}"));
-		std::fs::write(&data_path, r#"{"version":"1.0.0"}"#)
-			.unwrap_or_else(|e| panic!("write data: {e}"));
-		std::fs::write(
-			&template_path,
-			concat!(
-				"<!-- {",
-				"@ver} -->\n\n{{ pkg.version }}\n\n<!-- {/ver} -->\n",
-			),
-		)
-		.unwrap_or_else(|e| panic!("write template: {e}"));
-		std::fs::write(
-			&readme_path,
-			"<!-- {=ver} -->\n\n1.0.0\n\n<!-- {/ver} -->\n",
-		)
-		.unwrap_or_else(|e| panic!("write readme: {e}"));
-
-		let validation = ValidationOptions::default();
-		let remote = RemoteFetchOptions::default();
-
-		// Cold: no cache yet -> fallback.
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_none());
-
-		let ctx = scan_project_with_config(tmp.path())?;
-		record_clean_check(tmp.path(), &ctx, &validation);
-
-		// Warm clean hit: succeeds and bumps telemetry.
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_some());
-		let manifest = index_cache::load_manifest(tmp.path())
-			.unwrap_or_else(|| panic!("expected manifest after clean check"));
-		assert_eq!(manifest.telemetry.scan_count, 2);
-		assert_eq!(manifest.telemetry.full_project_hit_count, 1);
-
-		// Different validation flag -> fallback.
-		let other_validation = ValidationOptions {
-			ignore_unused_blocks: true,
-			..ValidationOptions::default()
-		};
-		assert!(try_fast_clean_check(tmp.path(), &other_validation, remote)?.is_none());
-
-		// Editing [data] file -> fallback.
-		std::fs::write(&data_path, r#"{"version":"2.0.0-beta.1"}"#)
-			.unwrap_or_else(|e| panic!("update data: {e}"));
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_none());
-
-		// Re-record with new data file, then edit mdt.toml [padding] -> fallback.
-		let ctx = scan_project_with_config(tmp.path())?;
-		record_clean_check(tmp.path(), &ctx, &validation);
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_some());
-
-		std::fs::write(
-			&config_path,
-			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = [\".templates\"]\n\n\
-			 [padding]\nbefore = 1\n",
-		)
-		.unwrap_or_else(|e| panic!("update config: {e}"));
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_none());
-
-		// Re-record, then edit scanned file -> fallback.
-		let ctx = scan_project_with_config(tmp.path())?;
-		record_clean_check(tmp.path(), &ctx, &validation);
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_some());
-
-		std::fs::write(
-			&readme_path,
-			"<!-- {=ver} -->\n\n2.0.0 edited\n\n<!-- {/ver} -->\n",
-		)
-		.unwrap_or_else(|e| panic!("update readme: {e}"));
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_none());
-
-		// Visible diagnostic (unused provider) must prevent stamping clean_check_sig
-		// unless silenced by `--ignore-unused-blocks`.
-		std::fs::write(
-			&template_path,
-			concat!(
-				"<!-- {",
-				"@ver} -->\n\n{{ pkg.version }}\n\n<!-- {/ver} -->\n\n",
-				"<!-- {",
-				"@unused} -->\n\nUnused\n\n<!-- {/unused} -->\n",
-			),
-		)
-		.unwrap_or_else(|e| panic!("update template: {e}"));
-		let ctx = scan_project_with_config(tmp.path())?;
-		record_clean_check(tmp.path(), &ctx, &validation);
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_none());
-
-		record_clean_check(tmp.path(), &ctx, &other_validation);
-		assert!(try_fast_clean_check(tmp.path(), &other_validation, remote)?.is_some());
-		assert!(try_fast_clean_check(tmp.path(), &validation, remote)?.is_none());
 
 		Ok(())
 	}
@@ -4195,20 +4005,20 @@ mod tests {
 		let validation = ValidationOptions::default();
 		let remote = RemoteFetchOptions::default();
 
-		// 1. Cold scan -> Scanned with precomputed clean_check_sig, then stamp it.
+		// 1. Cold scan -> Scanned with a pending clean-check stamp, then stamp it.
 		let outcome = scan_project_for_check(tmp.path(), &validation, remote)?;
 		let (ctx, sig) = match outcome {
 			CheckScanOutcome::Scanned {
 				context,
-				clean_check_sig,
-			} => (context, clean_check_sig),
+				clean_check_stamp,
+			} => (context, clean_check_stamp),
 			CheckScanOutcome::CleanHit => panic!("cold scan must not return CleanHit"),
 		};
 		assert!(sig.is_some());
 		assert_eq!(ctx.project.providers.len(), 1);
 		assert_eq!(ctx.project.consumers.len(), 1);
 		assert_eq!(ctx.data["pkg"]["version"], "1.0.0");
-		record_clean_check_sig(tmp.path(), &ctx, &validation, sig.as_deref());
+		record_clean_check_sig(tmp.path(), &ctx, &validation, sig);
 
 		// 2. Warm clean -> CleanHit with bumped full_project_hit telemetry.
 		assert!(matches!(
@@ -4227,8 +4037,8 @@ mod tests {
 		let (ctx, sig) = match outcome {
 			CheckScanOutcome::Scanned {
 				context,
-				clean_check_sig,
-			} => (context, clean_check_sig),
+				clean_check_stamp,
+			} => (context, clean_check_stamp),
 			CheckScanOutcome::CleanHit => panic!("edited file must invalidate CleanHit"),
 		};
 		let manifest = index_cache::load_manifest(tmp.path())
@@ -4244,7 +4054,7 @@ mod tests {
 		assert_eq!(last_scan.reused_files, 2);
 		assert_eq!(last_scan.reparsed_files, 1);
 
-		record_clean_check_sig(tmp.path(), &ctx, &validation, sig.as_deref());
+		record_clean_check_sig(tmp.path(), &ctx, &validation, sig);
 		assert!(matches!(
 			scan_project_for_check(tmp.path(), &validation, remote)?,
 			CheckScanOutcome::CleanHit
@@ -4267,12 +4077,12 @@ mod tests {
 		let (ctx, sig) = match outcome {
 			CheckScanOutcome::Scanned {
 				context,
-				clean_check_sig,
-			} => (context, clean_check_sig),
+				clean_check_stamp,
+			} => (context, clean_check_stamp),
 			CheckScanOutcome::CleanHit => panic!("changed [data] file must invalidate CleanHit"),
 		};
 		assert_eq!(ctx.data["pkg"]["version"], "2.0.0-rc.1");
-		record_clean_check_sig(tmp.path(), &ctx, &validation, sig.as_deref());
+		record_clean_check_sig(tmp.path(), &ctx, &validation, sig);
 		assert!(matches!(
 			scan_project_for_check(tmp.path(), &validation, remote)?,
 			CheckScanOutcome::CleanHit
@@ -4281,10 +4091,49 @@ mod tests {
 		// 6. Config [padding] change -> invalidates CleanHit.
 		std::fs::write(
 			&config_path,
-			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = [\".templates\"]\n\n\
-			 [padding]\nbefore = 1\n",
+			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = \
+			 [\".templates\"]\n\n[padding]\nbefore = 1\n",
 		)
 		.unwrap_or_else(|e| panic!("update config: {e}"));
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::Scanned { .. }
+		));
+
+		// 7. Visible diagnostic (unused provider) must prevent stamping unless
+		// silenced by `--ignore-unused-blocks`.
+		std::fs::write(
+			&template_path,
+			concat!(
+				"<!-- {",
+				"@ver} -->\n\n{{ pkg.version }}\n\n<!-- {/ver} -->\n\n",
+				"<!-- {",
+				"@unused} -->\n\nUnused\n\n<!-- {/unused} -->\n",
+			),
+		)
+		.unwrap_or_else(|e| panic!("update template: {e}"));
+		let scan_for = |validation: &ValidationOptions| -> MdtResult<_> {
+			match scan_project_for_check(tmp.path(), validation, remote)? {
+				CheckScanOutcome::Scanned {
+					context,
+					clean_check_stamp,
+				} => Ok((context, clean_check_stamp)),
+				CheckScanOutcome::CleanHit => panic!("expected Scanned outcome"),
+			}
+		};
+		let (ctx, stamp) = scan_for(&validation)?;
+		assert!(stamp.is_some());
+		record_clean_check_sig(tmp.path(), &ctx, &validation, stamp);
+		// `scan_for` panics on `CleanHit`, proving the diagnostic blocked stamping.
+		let (_, stamp) = scan_for(&validation)?;
+		assert!(stamp.is_some(), "unstamped scan must still offer a stamp");
+
+		let (ctx, stamp) = scan_for(&other_validation)?;
+		record_clean_check_sig(tmp.path(), &ctx, &other_validation, stamp);
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &other_validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
 		assert!(matches!(
 			scan_project_for_check(tmp.path(), &validation, remote)?,
 			CheckScanOutcome::Scanned { .. }

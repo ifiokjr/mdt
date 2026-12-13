@@ -188,7 +188,10 @@ impl fmt::Display for MdtError {
 				write!(f, "failed to load data file `{path}`: {reason}")
 			}
 			Self::DataScript { namespace, reason } => {
-				write!(f, "failed to execute data script for `{namespace}`: {reason}")
+				write!(
+					f,
+					"failed to execute data script for `{namespace}`: {reason}"
+				)
 			}
 			Self::UnsupportedDataFormat(format) => {
 				write!(f, "unsupported data file format: `{format}`")
@@ -260,7 +263,10 @@ impl fmt::Display for MdtError {
 				)
 			}
 			Self::UnconvertibleFloat { path, value } => {
-				write!(f, "unconvertible float value in data file `{path}`: {value}")
+				write!(
+					f,
+					"unconvertible float value in data file `{path}`: {value}"
+				)
 			}
 		}
 	}

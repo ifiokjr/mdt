@@ -41,8 +41,7 @@ fn make_test_state(provider_content: &str, consumer_content: &str) -> (Workspace
 	);
 
 	let provider_blocks = parse(&provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(&consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(&consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -2197,8 +2196,7 @@ fn hover_consumer_without_provider_shows_no_matching() {
 #[test]
 fn hover_consumer_with_transformers_shows_transformer_list() {
 	let consumer_doc = "<!-- {=greeting|trim|indent:\"  \"} -->\n\nstuff\n\n<!-- {/greeting} -->\n";
-	let (consumer_blocks, consumer_parse_diags) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diags) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -2913,8 +2911,7 @@ fn diagnostics_stale_consumer_with_template_data() {
 	let consumer_doc = "<!-- {=ver} -->\n\nv1.0.0\n\n<!-- {/ver} -->\n";
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -3009,8 +3006,7 @@ Old farewell
 
 <!-- {/farewell} -->
 ";
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -3966,8 +3962,7 @@ fn diagnostics_consumer_render_failure_is_an_error() {
 	);
 
 	let provider_blocks = parse(&provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(&consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(&consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4035,8 +4030,7 @@ fn hover_consumer_with_render_template_failure_shows_the_error() {
 	let consumer_doc = "# Readme\n\n<!-- {=greeting} -->\n\nold\n\n<!-- {/greeting} -->\n";
 
 	let provider_blocks = parse(&provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4191,8 +4185,7 @@ fn diagnostics_stale_consumer_with_transformers() {
 	let consumer_doc = "<!-- {=greeting|trim} -->\n\nnot trimmed content\n\n<!-- {/greeting} -->\n";
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4453,8 +4446,7 @@ fn diagnostics_stale_consumer_with_successful_template_rendering() {
 	let consumer_doc = "<!-- {=version} -->\n\nVersion: 0.9.0\n\n<!-- {/version} -->\n";
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4528,8 +4520,7 @@ fn diagnostics_stale_consumer_with_successful_template_rendering() {
 #[test]
 fn hover_consumer_with_transformers_shows_transformed_content() {
 	let consumer_doc = "<!-- {=greeting|trim} -->\n\nstuff\n\n<!-- {/greeting} -->\n";
-	let (consumer_blocks, consumer_parse_diags) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diags) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -4834,8 +4825,7 @@ fn hover_provider_shows_raw_content_with_template_syntax() {
 fn diagnostics_multiple_blocks_mixed_states() {
 	let consumer_doc = "<!-- {=greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n\n<!-- {=missing} \
 	                    -->\n\nstuff\n\n<!-- {/missing} -->\n";
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -4988,8 +4978,7 @@ fn make_args_test_state(consumer_arg: &str, consumer_body: &str) -> (WorkspaceSt
 	);
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(&consumer_doc);
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(&consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -7485,7 +7474,9 @@ fn serve_io_exercises_all_lsp_requests_notifications_and_errors() {
 	assert!(by_id(4)["result"][0]["selectionRange"].is_object());
 	// CodeAction returns quickfix with edit.changes
 	assert_eq!(by_id(5)["result"][0]["kind"], "quickfix");
-	assert!(by_id(5)["result"][0]["edit"]["changes"][readme_uri.as_str()][0]["newText"].is_string());
+	assert!(
+		by_id(5)["result"][0]["edit"]["changes"][readme_uri.as_str()][0]["newText"].is_string()
+	);
 	// References returns provider + consumer
 	assert_eq!(
 		by_id(6)["result"].as_array().map(Vec::len),
@@ -7526,6 +7517,7 @@ fn read_lsp_frame_rejects_oversized_content_length() {
 				.extend_from_slice(buf);
 			Ok(buf.len())
 		}
+
 		fn flush(&mut self) -> std::io::Result<()> {
 			Ok(())
 		}
@@ -7546,7 +7538,8 @@ fn cached_formatter_pipeline_honors_patterns_and_ignore() {
 	let dir = write_fixture_project(&[
 		(
 			"mdt.toml",
-			"[[formatters]]\ncommand = \"cat\"\npatterns = [\"**/*.md\"]\nignore = [\"unformatted.md\"]\n",
+			"[[formatters]]\ncommand = \"cat\"\npatterns = [\"**/*.md\"]\nignore = \
+			 [\"unformatted.md\"]\n",
 		),
 		("template.t.md", INSTALL_TEMPLATE),
 		(
@@ -7594,4 +7587,3 @@ fn find_name_range_in_multiline_tag_is_accurate() {
 		}
 	);
 }
-

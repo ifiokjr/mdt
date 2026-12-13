@@ -37,6 +37,8 @@ use mdt_core::project::relative_display_path;
 use mdt_core::project::scan_project_with_config;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::render_provider_for_context;
+use mdt_core::sort::sort_indices;
+use mdt_core::sort::sort_strings;
 use mdt_core::write_updates;
 use serde_json::Value;
 
@@ -50,7 +52,6 @@ use crate::response::diagnostics_json;
 use crate::response::render_errors_json;
 use crate::response::render_failure_message;
 use crate::response::sort_by_location;
-use crate::response::sort_indices;
 use crate::response::str_slice_value;
 use crate::response::string_slice_value;
 use crate::response::template_warnings_json;
@@ -100,7 +101,7 @@ pub(crate) fn check(root: &Path, options: &ValidationOptions) -> Result<CallTool
 	for entry in &result.stale_files {
 		stale_files.push(relative_display_path(&entry.file, root));
 	}
-	stale_files.sort();
+	sort_strings(&mut stale_files);
 
 	let mut orphans = Vec::with_capacity(result.orphans.len());
 	for orphan in &result.orphans {
@@ -113,7 +114,7 @@ pub(crate) fn check(root: &Path, options: &ValidationOptions) -> Result<CallTool
 
 	let render_errors = render_errors_json(&result.render_errors, root);
 	let mut missing_provider_names = ctx.find_missing_providers();
-	missing_provider_names.sort();
+	sort_strings(&mut missing_provider_names);
 
 	let ok = result.is_ok() && diagnostic_errors == 0;
 	let summary = if ok {
@@ -248,10 +249,10 @@ pub(crate) fn update(
 	for path in updates.updated_files.keys() {
 		updated_files.push(relative_display_path(path, root));
 	}
-	updated_files.sort();
+	sort_strings(&mut updated_files);
 	let render_errors = render_errors_json(&updates.render_errors, root);
 	let mut missing_provider_names = ctx.find_missing_providers();
-	missing_provider_names.sort();
+	sort_strings(&mut missing_provider_names);
 
 	let outcome = if updated_files.is_empty() {
 		"All consumer blocks are already up to date. No changes needed.".to_string()
@@ -424,7 +425,10 @@ pub(crate) fn find_reuse(root: &Path, query: &ReuseQuery<'_>) -> Result<CallTool
 		obj.str("name", name)
 			.string("file", relative_display_path(&provider.file, root))
 			.usize("consumer_count", consumers.len())
-			.strings("markdown_files", unique_display_paths(consumers, true, root))
+			.strings(
+				"markdown_files",
+				unique_display_paths(consumers, true, root),
+			)
 			.strings("code_files", unique_display_paths(consumers, false, root))
 			.null_or_str("match", match_kind.map(MatchKind::as_str))
 			.null_or_usize("distance", distance);
@@ -468,7 +472,7 @@ fn unique_display_paths(consumers: &[&ConsumerEntry], markdown: bool, root: &Pat
 			paths.push(relative_display_path(&consumer.file, root));
 		}
 	}
-	paths.sort();
+	sort_strings(&mut paths);
 	paths.dedup();
 	paths
 }
@@ -649,12 +653,8 @@ fn block_summary(
 	provider_error: Option<&str>,
 	statuses: &[ConsumerStatus],
 ) -> (bool, String) {
-	let count = |target: ConsumerStatus| {
-		statuses
-			.iter()
-			.filter(|status| **status == target)
-			.count()
-	};
+	let count =
+		|target: ConsumerStatus| statuses.iter().filter(|status| **status == target).count();
 	let render_errors = count(ConsumerStatus::RenderError);
 	let orphans = count(ConsumerStatus::Orphan);
 
@@ -676,7 +676,10 @@ fn block_summary(
 	}
 
 	if render_errors > 0 {
-		let _ = write!(summary, " {render_errors} consumer block(s) fail to render.");
+		let _ = write!(
+			summary,
+			" {render_errors} consumer block(s) fail to render."
+		);
 	}
 
 	let ok = provider_error.is_none() && render_errors == 0 && orphans == 0;

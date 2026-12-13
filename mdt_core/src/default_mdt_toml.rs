@@ -58,7 +58,7 @@ pub(crate) const DEFAULT_MDT_TOML: &str = r#"# mdt.toml
 # [format]
 # tables = true
 
-# [data] maps namespaces to data that providers can use as minijinja
+# [data] maps namespaces to data that providers can use as template
 # variables, for example `{{ package.version }}`. Entry forms:
 #   "file.json"                            -> parser chosen by extension
 #   { path = "file", format = "json" }     -> explicit parser

@@ -20,6 +20,8 @@ use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ValidationOptions;
 use mdt_core::project::relative_display_path;
+use mdt_core::sort::sort_indices;
+use mdt_core::sort::sort_strings;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -178,18 +180,6 @@ impl JsonObj {
 	pub(crate) fn finish_tool(self) -> CallToolResult {
 		CallToolResult::success(self.build())
 	}
-}
-
-/// Return `0..len` sorted by `cmp`, sharing a single `slice::sort_by`
-/// monomorphization across all MCP tool collections.
-#[inline(never)]
-pub(crate) fn sort_indices(
-	len: usize,
-	cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
-) -> Vec<usize> {
-	let mut indices: Vec<usize> = (0..len).collect();
-	indices.sort_by(|&a, &b| cmp(a, b));
-	indices
 }
 
 #[inline(never)]
@@ -531,7 +521,7 @@ pub(crate) fn template_warnings_json(warnings: &[TemplateWarning], root: &Path) 
 	for idx in order {
 		let (file, warning) = &entries[idx];
 		let mut undefined_variables = warning.undefined_variables.clone();
-		undefined_variables.sort();
+		sort_strings(&mut undefined_variables);
 		let mut obj = JsonObj::new();
 		obj.str("block_name", &warning.block_name)
 			.str("file", file)

@@ -1,4 +1,3 @@
-
 use crate::config::CodeBlockFilter;
 use crate::lexer::TagParseOutcome;
 use crate::lexer::find_comment_open;
@@ -16,7 +15,10 @@ pub fn parse_source_with_diagnostics(
 	filter: &CodeBlockFilter,
 ) -> (Vec<Block>, Vec<ParseDiagnostic>) {
 	let Some(first_open) = find_comment_open(content.as_bytes()) else {
-		crate::mdt_debug!("parsing source file with diagnostics content_len={}", content.len());
+		crate::mdt_debug!(
+			"parsing source file with diagnostics content_len={}",
+			content.len()
+		);
 		return (Vec::new(), Vec::new());
 	};
 	parse_source_with_diagnostics_from(content, filter, first_open)
@@ -30,7 +32,10 @@ pub(crate) fn parse_source_with_diagnostics_from(
 	filter: &CodeBlockFilter,
 	first_open: usize,
 ) -> (Vec<Block>, Vec<ParseDiagnostic>) {
-	crate::mdt_debug!("parsing source file with diagnostics content_len={}", content.len());
+	crate::mdt_debug!(
+		"parsing source file with diagnostics content_len={}",
+		content.len()
+	);
 
 	let code_block_ranges = if filter.is_enabled() {
 		find_fenced_code_block_ranges(content, filter)
@@ -228,9 +233,7 @@ fn find_fenced_code_block_ranges(content: &str, filter: &CodeBlockFilter) -> Vec
 				// CommonMark §4.5: backtick fence info strings cannot contain
 				// backticks, preventing JS template literals and inline code
 				// spans from falsely opening a fence.
-				if fl >= 3
-					&& (first != b'`' || memchr::memchr(b'`', &sbytes[fl..]).is_none())
-				{
+				if fl >= 3 && (first != b'`' || memchr::memchr(b'`', &sbytes[fl..]).is_none()) {
 					let info_string = stripped[fl..].trim();
 					fence_byte = first;
 					fence_len = fl;

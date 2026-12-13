@@ -166,7 +166,7 @@ impl RemoteStateCache {
 			existing.1 = entry;
 		} else {
 			self.entries.push((key, entry));
-			self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+			crate::sort::sort_slice_by(&mut self.entries, |a, b| a.0.cmp(&b.0));
 		}
 	}
 }
@@ -908,7 +908,10 @@ fn validate_git_subpath(
 		return Err(remote_err(
 			namespace,
 			source_display,
-			&format!("subpath `{}` does not exist in repository", subpath.display()),
+			&format!(
+				"subpath `{}` does not exist in repository",
+				subpath.display()
+			),
 		));
 	};
 	if !(meta.is_dir() || (meta.is_file() && is_template_file(&candidate))) {
@@ -926,7 +929,10 @@ fn validate_git_subpath(
 			return Err(remote_err(
 				namespace,
 				source_display,
-				&format!("subpath `{}` escapes the repository root", subpath.display()),
+				&format!(
+					"subpath `{}` escapes the repository root",
+					subpath.display()
+				),
 			));
 		}
 	}
@@ -952,7 +958,12 @@ fn checkout_git_tmp(
 
 	if let Some(rev) = target_rev {
 		std::fs::create_dir_all(tmp_dir)?;
-		run_git(None, &["init", "--quiet", &tmp_str], namespace, source_display)?;
+		run_git(
+			None,
+			&["init", "--quiet", &tmp_str],
+			namespace,
+			source_display,
+		)?;
 		run_git(
 			Some(&tmp_str),
 			&["remote", "add", "origin", "--", repo_spec],
