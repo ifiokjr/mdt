@@ -29,7 +29,7 @@ You can expect an initial response within 72 hours. Security fixes for confirmed
 The following areas are in scope for security considerations:
 
 - **File I/O** -- `mdt` reads and writes files on disk during scanning and updating. Path traversal or unintended file access is considered a security concern.
-- **Template rendering** -- Provider content is rendered through `minijinja`. Template injection that could lead to unintended behavior is in scope.
+- **Template rendering** -- Provider content is rendered through mdt's built-in Jinja-compatible template engine (`mdt_core::template`). Template injection that could lead to unintended behavior is in scope.
 - **Data parsing** -- `mdt` parses JSON, TOML, YAML, and KDL data sources. Malformed or adversarial input to these parsers is in scope.
 
 ## Security Posture

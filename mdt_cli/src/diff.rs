@@ -15,117 +15,47 @@ pub(crate) struct DiffLine<'a> {
 	pub value: &'a str,
 }
 
-/// Compute a minimal line-level edit script from `old` to `new` using Myers'
-/// O(ND) shortest-edit-script algorithm with common prefix/suffix trimming.
-pub(crate) fn diff_lines<'a>(old: &'a str, new: &'a str) -> Vec<DiffLine<'a>> {
-	let old_lines: Vec<&'a str> = if old.is_empty() {
+fn split_lines(text: &str) -> Vec<&str> {
+	if text.is_empty() {
 		Vec::new()
 	} else {
-		old.split_inclusive('\n').collect()
-	};
-	let new_lines: Vec<&'a str> = if new.is_empty() {
-		Vec::new()
-	} else {
-		new.split_inclusive('\n').collect()
-	};
+		text.split_inclusive('\n').collect()
+	}
+}
 
-	let n_total = old_lines.len();
-	let m_total = new_lines.len();
+fn push_lines<'a>(out: &mut Vec<DiffLine<'a>>, lines: &[&'a str], tag: ChangeTag) {
+	for &value in lines {
+		out.push(DiffLine { tag, value });
+	}
+}
+
+/// Compute a minimal line-level edit script from `old` to `new` using Myers'
+/// O(ND) shortest-edit-script algorithm with common prefix trimming.
+#[inline(never)]
+pub(crate) fn diff_lines<'a>(old: &'a str, new: &'a str) -> Vec<DiffLine<'a>> {
+	let old_lines = split_lines(old);
+	let new_lines = split_lines(new);
 
 	// Fast-path common prefix; leave the suffix to Myers so earlier equal lines
 	// (such as blank padding lines) match first, matching `similar`.
 	let mut prefix = 0;
-	while prefix < n_total && prefix < m_total && old_lines[prefix] == new_lines[prefix] {
+	while prefix < old_lines.len()
+		&& prefix < new_lines.len()
+		&& old_lines[prefix] == new_lines[prefix]
+	{
 		prefix += 1;
 	}
 
 	let old_rest = &old_lines[prefix..];
 	let new_rest = &new_lines[prefix..];
 
-	let mut out = Vec::with_capacity(n_total.max(m_total) + 8);
-	for &line in &old_lines[..prefix] {
-		out.push(DiffLine {
-			tag: ChangeTag::Equal,
-			value: line,
-		});
-	}
+	let mut out = Vec::with_capacity(old_lines.len().max(new_lines.len()) + 8);
+	push_lines(&mut out, &old_lines[..prefix], ChangeTag::Equal);
 
 	if old_rest.is_empty() {
-		for &line in new_rest {
-			out.push(DiffLine {
-				tag: ChangeTag::Insert,
-				value: line,
-			});
-		}
+		push_lines(&mut out, new_rest, ChangeTag::Insert);
 	} else if new_rest.is_empty() {
-		for &line in old_rest {
-			out.push(DiffLine {
-				tag: ChangeTag::Delete,
-				value: line,
-			});
-		}
-	} else if old_rest.len() == 1 {
-		let target = old_rest[0];
-		if let Some(pos) = new_rest.iter().position(|&line| line == target) {
-			for &line in &new_rest[..pos] {
-				out.push(DiffLine {
-					tag: ChangeTag::Insert,
-					value: line,
-				});
-			}
-			out.push(DiffLine {
-				tag: ChangeTag::Equal,
-				value: target,
-			});
-			for &line in &new_rest[pos + 1..] {
-				out.push(DiffLine {
-					tag: ChangeTag::Insert,
-					value: line,
-				});
-			}
-		} else {
-			out.push(DiffLine {
-				tag: ChangeTag::Delete,
-				value: target,
-			});
-			for &line in new_rest {
-				out.push(DiffLine {
-					tag: ChangeTag::Insert,
-					value: line,
-				});
-			}
-		}
-	} else if new_rest.len() == 1 {
-		let target = new_rest[0];
-		if let Some(pos) = old_rest.iter().position(|&line| line == target) {
-			for &line in &old_rest[..pos] {
-				out.push(DiffLine {
-					tag: ChangeTag::Delete,
-					value: line,
-				});
-			}
-			out.push(DiffLine {
-				tag: ChangeTag::Equal,
-				value: target,
-			});
-			for &line in &old_rest[pos + 1..] {
-				out.push(DiffLine {
-					tag: ChangeTag::Delete,
-					value: line,
-				});
-			}
-		} else {
-			for &line in old_rest {
-				out.push(DiffLine {
-					tag: ChangeTag::Delete,
-					value: line,
-				});
-			}
-			out.push(DiffLine {
-				tag: ChangeTag::Insert,
-				value: target,
-			});
-		}
+		push_lines(&mut out, old_rest, ChangeTag::Delete);
 	} else {
 		myers_diff(old_rest, new_rest, &mut out);
 	}
@@ -181,18 +111,8 @@ fn myers_diff<'a>(old: &[&'a str], new: &[&'a str], out: &mut Vec<DiffLine<'a>>)
 
 	let Some(final_dist) = found_dist else {
 		// Fallback for huge completely unrelated blocks: delete all then insert all.
-		for &line in old {
-			out.push(DiffLine {
-				tag: ChangeTag::Delete,
-				value: line,
-			});
-		}
-		for &line in new {
-			out.push(DiffLine {
-				tag: ChangeTag::Insert,
-				value: line,
-			});
-		}
+		push_lines(out, old, ChangeTag::Delete);
+		push_lines(out, new, ChangeTag::Insert);
 		return;
 	};
 
@@ -283,7 +203,13 @@ fn normalize_delete_before_insert(ops: &mut [DiffLine<'_>]) {
 		for read in 0..run.len() {
 			if run[read].tag == ChangeTag::Delete {
 				if read != write {
-					run[write..=read].rotate_right(1);
+					let item = run[read];
+					let mut j = read;
+					while j > write {
+						run[j] = run[j - 1];
+						j -= 1;
+					}
+					run[write] = item;
 				}
 				write += 1;
 			}

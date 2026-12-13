@@ -510,13 +510,13 @@ The server's project root is the `--path` directory; without it, the server find
 
 ## Environment variables
 
-| Variable                | Effect                                                                                                                                   |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `NO_COLOR`              | Any value disables colored output.                                                                                                       |
-| `CLICOLOR`              | `0` disables colored output.                                                                                                             |
-| `CLICOLOR_FORCE`        | Any value other than `0` forces colored output, even when `NO_COLOR` is set or output is not a terminal. `--no-color` still wins.        |
-| `MDT_CACHE_VERIFY_HASH` | Any value adds content hashes to cache fingerprints (normally file size, modification time, and on Unix change time) for stricter reuse. |
-| `MDT_LOG`               | A tracing filter for debug logs on stderr, for example `MDT_LOG=debug` or `MDT_LOG=mdt_core=trace`.                                      |
+| Variable                | Effect                                                                                                                                                  |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NO_COLOR`              | Any value disables colored output.                                                                                                                      |
+| `CLICOLOR`              | `0` disables colored output.                                                                                                                            |
+| `CLICOLOR_FORCE`        | Any value other than `0` forces colored output, even when `NO_COLOR` is set or output is not a terminal. `--no-color` still wins.                       |
+| `MDT_CACHE_VERIFY_HASH` | Any value adds content hashes to cache fingerprints (normally file size, modification time, and on Unix change time) for stricter reuse.                |
+| `MDT_LOG`               | A log filter (`level`, `target`, or `target=level`, comma-separated) for debug logs on stderr, for example `MDT_LOG=debug` or `MDT_LOG=mdt_core=trace`. |
 
 ## Files
 

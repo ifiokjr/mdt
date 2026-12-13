@@ -225,7 +225,7 @@ mdt::unclosed_block
 
 ## Template variables
 
-When `[data]` is configured in `mdt.toml`, provider content is rendered with [minijinja](https://docs.rs/minijinja) before transformers run:
+When `[data]` is configured in `mdt.toml`, provider content is rendered with mdt's built-in Jinja-compatible template engine before transformers run:
 
 ```text
 {{ package.version }}

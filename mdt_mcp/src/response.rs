@@ -16,19 +16,20 @@ use mdt_core::CheckResult;
 use mdt_core::MdtError;
 use mdt_core::RenderError;
 use mdt_core::TemplateWarning;
-use mdt_core::doctor::sorted_render_errors;
 use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ValidationOptions;
 use mdt_core::project::relative_display_path;
+use mdt_core::sort::sort_indices;
+use mdt_core::sort::sort_strings;
 use serde_json::Map;
 use serde_json::Value;
 
 use crate::protocol::CallToolResult;
 
-/// Lightweight builder for `serde_json::Value::Object` with non-generic typed
-/// setters, avoiding `serde::Serialize` derives and `serde_json::json!`
-/// monomorphization bloat.
+/// Lightweight builder for `serde_json::Value::Object` with non-generic
+/// in-place setters, avoiding `serde::Serialize` derives, `serde_json::json!`
+/// monomorphization, and by-value `Map` copies across chained calls.
 pub(crate) struct JsonObj(Map<String, Value>);
 
 impl JsonObj {
@@ -36,122 +37,176 @@ impl JsonObj {
 		Self(Map::new())
 	}
 
-	pub(crate) fn with_capacity(cap: usize) -> Self {
-		Self(Map::with_capacity(cap))
+	/// Parse a JSON object string into a mutable builder (falls back to an
+	/// empty object if the input is not a JSON object).
+	#[inline(never)]
+	pub(crate) fn from_json_str(raw: &str) -> Self {
+		match serde_json::from_str::<Value>(raw) {
+			Ok(Value::Object(map)) => Self(map),
+			_ => Self::new(),
+		}
+	}
+
+	/// Start a standard MCP tool response carrying `ok`, `action`, and
+	/// `summary`.
+	#[inline(never)]
+	pub(crate) fn tool_response(ok: bool, action: &'static str, summary: String) -> Self {
+		let mut obj = Self::new();
+		obj.bool("ok", ok)
+			.str("action", action)
+			.string("summary", summary);
+		obj
 	}
 
 	#[inline(never)]
-	fn insert_val(&mut self, key: &'static str, value: Value) {
+	pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
+		self.0.remove(key)
+	}
+
+	#[inline(never)]
+	pub(crate) fn set(&mut self, key: &'static str, value: Value) -> &mut Self {
 		self.0.insert(key.to_string(), value);
-	}
-
-	pub(crate) fn set(mut self, key: &'static str, value: Value) -> Self {
-		self.insert_val(key, value);
 		self
 	}
 
-	pub(crate) fn str(mut self, key: &'static str, value: &str) -> Self {
-		self.insert_val(key, Value::String(value.to_string()));
-		self
+	#[inline(never)]
+	pub(crate) fn str(&mut self, key: &'static str, value: &str) -> &mut Self {
+		self.set(key, Value::String(value.to_string()))
 	}
 
-	pub(crate) fn string(mut self, key: &'static str, value: String) -> Self {
-		self.insert_val(key, Value::String(value));
-		self
+	#[inline(never)]
+	pub(crate) fn string(&mut self, key: &'static str, value: String) -> &mut Self {
+		self.set(key, Value::String(value))
 	}
 
-	pub(crate) fn opt_str(mut self, key: &'static str, value: Option<&str>) -> Self {
+	#[inline(never)]
+	pub(crate) fn opt_str(&mut self, key: &'static str, value: Option<&str>) -> &mut Self {
 		if let Some(v) = value {
-			self.insert_val(key, Value::String(v.to_string()));
+			self.str(key, v);
 		}
 		self
 	}
 
-	pub(crate) fn opt_string(mut self, key: &'static str, value: Option<String>) -> Self {
+	#[inline(never)]
+	pub(crate) fn opt_string(&mut self, key: &'static str, value: Option<String>) -> &mut Self {
 		if let Some(v) = value {
-			self.insert_val(key, Value::String(v));
+			self.string(key, v);
 		}
 		self
 	}
 
-	pub(crate) fn null_or_str(mut self, key: &'static str, value: Option<&str>) -> Self {
+	#[inline(never)]
+	pub(crate) fn null_or_str(&mut self, key: &'static str, value: Option<&str>) -> &mut Self {
 		let val = value.map_or(Value::Null, |v| Value::String(v.to_string()));
-		self.insert_val(key, val);
-		self
+		self.set(key, val)
 	}
 
-	pub(crate) fn null_or_string(mut self, key: &'static str, value: Option<String>) -> Self {
-		self.insert_val(key, value.map_or(Value::Null, Value::String));
-		self
+	#[inline(never)]
+	pub(crate) fn null_or_string(&mut self, key: &'static str, value: Option<String>) -> &mut Self {
+		self.set(key, value.map_or(Value::Null, Value::String))
 	}
 
-	pub(crate) fn bool(mut self, key: &'static str, value: bool) -> Self {
-		self.insert_val(key, Value::Bool(value));
-		self
+	#[inline(never)]
+	pub(crate) fn bool(&mut self, key: &'static str, value: bool) -> &mut Self {
+		self.set(key, Value::Bool(value))
 	}
 
-	pub(crate) fn opt_bool(mut self, key: &'static str, value: Option<bool>) -> Self {
-		if let Some(v) = value {
-			self.insert_val(key, Value::Bool(v));
-		}
-		self
+	#[inline(never)]
+	pub(crate) fn usize(&mut self, key: &'static str, value: usize) -> &mut Self {
+		self.set(key, Value::from(value))
 	}
 
-	pub(crate) fn usize(mut self, key: &'static str, value: usize) -> Self {
-		self.insert_val(key, Value::from(value));
-		self
+	#[inline(never)]
+	pub(crate) fn null_or_usize(&mut self, key: &'static str, value: Option<usize>) -> &mut Self {
+		self.set(key, value.map_or(Value::Null, Value::from))
 	}
 
-	pub(crate) fn null_or_usize(mut self, key: &'static str, value: Option<usize>) -> Self {
-		self.insert_val(key, value.map_or(Value::Null, Value::from));
-		self
+	#[inline(never)]
+	pub(crate) fn strings(&mut self, key: &'static str, values: Vec<String>) -> &mut Self {
+		self.set(key, strings_value(values))
 	}
 
-	pub(crate) fn null_or_u32(mut self, key: &'static str, value: Option<u32>) -> Self {
-		self.insert_val(key, value.map_or(Value::Null, Value::from));
-		self
+	#[inline(never)]
+	pub(crate) fn string_slice(&mut self, key: &'static str, values: &[String]) -> &mut Self {
+		self.set(key, string_slice_value(values))
 	}
 
-	pub(crate) fn u64(mut self, key: &'static str, value: u64) -> Self {
-		self.insert_val(key, Value::from(value));
-		self
+	#[inline(never)]
+	pub(crate) fn str_slice(&mut self, key: &'static str, values: &[&str]) -> &mut Self {
+		self.set(key, str_slice_value(values))
 	}
 
-	pub(crate) fn strings(mut self, key: &'static str, values: Vec<String>) -> Self {
-		self.insert_val(key, strings_value(values));
-		self
+	#[inline(never)]
+	pub(crate) fn values(&mut self, key: &'static str, values: Vec<Value>) -> &mut Self {
+		self.set(key, Value::Array(values))
 	}
 
-	pub(crate) fn values(mut self, key: &'static str, values: Vec<Value>) -> Self {
-		self.insert_val(key, Value::Array(values));
-		self
+	#[inline(never)]
+	pub(crate) fn location(&mut self, file: &str, line: usize, column: usize) -> &mut Self {
+		self.str("file", file)
+			.usize("line", line)
+			.usize("column", column)
+	}
+
+	#[inline(never)]
+	pub(crate) fn rel_location(
+		&mut self,
+		file: &Path,
+		root: &Path,
+		line: usize,
+		column: usize,
+	) -> &mut Self {
+		self.string("file", relative_display_path(file, root))
+			.usize("line", line)
+			.usize("column", column)
+	}
+
+	#[inline(never)]
+	pub(crate) fn block_location(
+		&mut self,
+		block_name: &str,
+		file: &str,
+		line: usize,
+		column: usize,
+	) -> &mut Self {
+		self.str("block_name", block_name)
+			.location(file, line, column)
 	}
 
 	pub(crate) fn build(self) -> Value {
 		Value::Object(self.0)
 	}
-}
 
-/// Return `0..len` sorted by `cmp`, sharing a single `slice::sort_by`
-/// monomorphization across all MCP tool collections.
-#[inline(never)]
-pub(crate) fn sort_indices(
-	len: usize,
-	cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
-) -> Vec<usize> {
-	let mut indices: Vec<usize> = (0..len).collect();
-	indices.sort_by(|&a, &b| cmp(a, b));
-	indices
+	pub(crate) fn finish_tool(self) -> CallToolResult {
+		CallToolResult::success(self.build())
+	}
 }
 
 #[inline(never)]
 pub(crate) fn strings_value(values: Vec<String>) -> Value {
-	Value::Array(values.into_iter().map(Value::String).collect())
+	let mut out = Vec::with_capacity(values.len());
+	for value in values {
+		out.push(Value::String(value));
+	}
+	Value::Array(out)
 }
 
 #[inline(never)]
 pub(crate) fn string_slice_value(values: &[String]) -> Value {
-	Value::Array(values.iter().cloned().map(Value::String).collect())
+	let mut out = Vec::with_capacity(values.len());
+	for value in values {
+		out.push(Value::String(value.clone()));
+	}
+	Value::Array(out)
+}
+
+#[inline(never)]
+pub(crate) fn str_slice_value(values: &[&str]) -> Value {
+	let mut out = Vec::with_capacity(values.len());
+	for &value in values {
+		out.push(Value::String(value.to_string()));
+	}
+	Value::Array(out)
 }
 
 /// A failure that stopped a tool from performing its action.
@@ -168,34 +223,38 @@ pub(crate) struct ToolError {
 
 impl ToolError {
 	pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
+		Self::new_inner(code, message.into())
+	}
+
+	#[inline(never)]
+	fn new_inner(code: &str, message: String) -> Self {
 		Self {
 			code: code.to_string(),
-			message: message.into(),
+			message,
 			help: None,
 			details: Map::new(),
 		}
 	}
 
 	/// Add a top-level field to the error payload.
+	#[inline(never)]
 	pub(crate) fn with_detail(mut self, key: &'static str, value: Value) -> Self {
 		self.details.insert(key.to_string(), value);
 		self
 	}
 
 	/// The `isError` tool result reporting this failure for `action`.
+	#[inline(never)]
 	pub(crate) fn into_result(self, action: &'static str) -> CallToolResult {
-		let error_obj = JsonObj::with_capacity(3)
+		let mut error_obj = JsonObj::new();
+		error_obj
 			.string("code", self.code)
 			.str("message", &self.message)
-			.opt_string("help", self.help)
-			.build();
-		let mut payload = Map::with_capacity(4 + self.details.len());
-		payload.insert("ok".to_string(), Value::Bool(false));
-		payload.insert("action".to_string(), Value::String(action.to_string()));
-		payload.insert("summary".to_string(), Value::String(self.message));
-		payload.insert("error".to_string(), error_obj);
-		payload.extend(self.details);
-		CallToolResult::error(Value::Object(payload))
+			.opt_string("help", self.help);
+		let mut payload = JsonObj::tool_response(false, action, self.message);
+		payload.set("error", error_obj.build());
+		payload.0.extend(self.details);
+		CallToolResult::error(payload.build())
 	}
 }
 
@@ -210,25 +269,20 @@ impl From<MdtError> for ToolError {
 	}
 }
 
-/// A successful tool result whose text and structured content are `payload`.
-pub(crate) fn json_result(payload: Value) -> CallToolResult {
-	CallToolResult::success(payload)
-}
-
 /// The project's diagnostics that `options` does not silence, in source
 /// order, together with the count of error-severity diagnostics.
+#[inline(never)]
 pub(crate) fn diagnostics_json(
 	ctx: &ProjectContext,
 	root: &Path,
 	options: &ValidationOptions,
 ) -> (Vec<Value>, usize) {
-	let entries: Vec<_> = ctx
-		.project
-		.diagnostics
-		.iter()
-		.filter(|diagnostic| !diagnostic.is_ignored(options))
-		.map(|diagnostic| (relative_display_path(&diagnostic.file, root), diagnostic))
-		.collect();
+	let mut entries = Vec::new();
+	for diagnostic in &ctx.project.diagnostics {
+		if !diagnostic.is_ignored(options) {
+			entries.push((relative_display_path(&diagnostic.file, root), diagnostic));
+		}
+	}
 	let order = sort_indices(entries.len(), &mut |a, b| {
 		(&entries[a].0, entries[a].1.line, entries[a].1.column).cmp(&(
 			&entries[b].0,
@@ -238,28 +292,24 @@ pub(crate) fn diagnostics_json(
 	});
 
 	let mut errors = 0usize;
-	let values = order
-		.into_iter()
-		.map(|idx| {
-			let (file, diagnostic) = &entries[idx];
-			let code = diagnostic.kind.code();
-			let severity = if diagnostic.is_error(options) {
-				errors += 1;
-				"error"
-			} else {
-				"warning"
-			};
-			JsonObj::with_capacity(7)
-				.str("kind", code.trim_start_matches("mdt::"))
-				.str("code", code)
-				.str("severity", severity)
-				.str("file", file)
-				.usize("line", diagnostic.line)
-				.usize("column", diagnostic.column)
-				.string("message", diagnostic.message())
-				.build()
-		})
-		.collect();
+	let mut values = Vec::with_capacity(order.len());
+	for idx in order {
+		let (file, diagnostic) = &entries[idx];
+		let code = diagnostic.kind.code();
+		let severity = if diagnostic.is_error(options) {
+			errors += 1;
+			"error"
+		} else {
+			"warning"
+		};
+		let mut obj = JsonObj::new();
+		obj.str("kind", code.trim_start_matches("mdt::"))
+			.str("code", code)
+			.str("severity", severity)
+			.location(file, diagnostic.line, diagnostic.column)
+			.string("message", diagnostic.message());
+		values.push(obj.build());
+	}
 
 	(values, errors)
 }
@@ -300,6 +350,7 @@ pub(crate) struct ConsumerStatuses {
 type StatusesByPosition = HashMap<(usize, usize), (ConsumerStatus, Option<String>)>;
 
 impl ConsumerStatuses {
+	#[inline(never)]
 	pub(crate) fn new(result: &CheckResult) -> Self {
 		let mut statuses = Self {
 			by_file: HashMap::new(),
@@ -365,30 +416,33 @@ impl ConsumerStatuses {
 }
 
 /// Build the base JSON object for a consumer or inline block.
+#[inline(never)]
 pub(crate) fn consumer_info_obj(
 	consumer: &ConsumerEntry,
 	root: &Path,
 	status: ConsumerStatus,
 	render_error: Option<&str>,
 ) -> JsonObj {
-	let transformers: Vec<String> = consumer
-		.block
-		.transformers
-		.iter()
-		.map(|transformer| transformer.r#type.to_string())
-		.collect();
+	let mut transformers = Vec::with_capacity(consumer.block.transformers.len());
+	for transformer in &consumer.block.transformers {
+		transformers.push(transformer.r#type.to_string());
+	}
 
-	JsonObj::with_capacity(12)
-		.str("type", block_kind(consumer.block.r#type))
+	let mut obj = JsonObj::new();
+	obj.str("type", block_kind(consumer.block.r#type))
 		.str("name", &consumer.block.name)
-		.string("file", relative_display_path(&consumer.file, root))
-		.usize("line", consumer.block.opening.start.line)
-		.usize("column", consumer.block.opening.start.column)
+		.rel_location(
+			&consumer.file,
+			root,
+			consumer.block.opening.start.line,
+			consumer.block.opening.start.column,
+		)
 		.strings("transformers", transformers)
-		.set("arguments", string_slice_value(&consumer.block.arguments))
+		.string_slice("arguments", &consumer.block.arguments)
 		.str("status", status.as_str())
 		.bool("is_stale", status == ConsumerStatus::Stale)
-		.opt_str("render_error", render_error)
+		.opt_str("render_error", render_error);
+	obj
 }
 
 fn block_kind(block_type: BlockType) -> &'static str {
@@ -402,6 +456,7 @@ fn block_kind(block_type: BlockType) -> &'static str {
 }
 
 /// Sort consumers into source order: by file, then position.
+#[inline(never)]
 pub(crate) fn sort_by_location<'a>(consumers: &[&'a ConsumerEntry]) -> Vec<&'a ConsumerEntry> {
 	let order = sort_indices(consumers.len(), &mut |a, b| {
 		let a_start = &consumers[a].block.opening.start;
@@ -412,76 +467,69 @@ pub(crate) fn sort_by_location<'a>(consumers: &[&'a ConsumerEntry]) -> Vec<&'a C
 			b_start.column,
 		))
 	});
-	order.into_iter().map(|idx| consumers[idx]).collect()
+	let mut out = Vec::with_capacity(order.len());
+	for idx in order {
+		out.push(consumers[idx]);
+	}
+	out
 }
 
-fn render_error_to_json(error: &RenderError, file: &str) -> Value {
-	JsonObj::with_capacity(5)
-		.str("block_name", &error.block_name)
-		.str("file", file)
-		.usize("line", error.line)
-		.usize("column", error.column)
-		.str("message", &error.message)
-		.build()
-}
-
-/// Render errors from a [`CheckResult`], ordered via
-/// [`mdt_core::doctor::sorted_render_errors`].
-pub(crate) fn check_render_errors_json(result: &CheckResult, root: &Path) -> Vec<Value> {
-	sorted_render_errors(result, root)
-		.into_iter()
-		.map(|error| render_error_to_json(error, &relative_display_path(&error.file, root)))
-		.collect()
-}
-
-/// Render errors from a slice (e.g. [`mdt_core::UpdateResult::render_errors`]),
-/// sorted into stable file and position order.
-pub(crate) fn slice_render_errors_json(errors: &[RenderError], root: &Path) -> Vec<Value> {
-	let entries: Vec<_> = errors
-		.iter()
-		.map(|error| (relative_display_path(&error.file, root), error))
-		.collect();
+/// Render errors sorted into stable file, position, and block-name order.
+#[inline(never)]
+pub(crate) fn render_errors_json(errors: &[RenderError], root: &Path) -> Vec<Value> {
+	let mut entries = Vec::with_capacity(errors.len());
+	for error in errors {
+		entries.push((relative_display_path(&error.file, root), error));
+	}
 	let order = sort_indices(entries.len(), &mut |a, b| {
-		entries[a]
-			.0
-			.cmp(&entries[b].0)
-			.then_with(|| entries[a].1.line.cmp(&entries[b].1.line))
-			.then_with(|| entries[a].1.column.cmp(&entries[b].1.column))
-			.then_with(|| entries[a].1.block_name.cmp(&entries[b].1.block_name))
+		(
+			&entries[a].0,
+			entries[a].1.line,
+			entries[a].1.column,
+			&entries[a].1.block_name,
+		)
+			.cmp(&(
+				&entries[b].0,
+				entries[b].1.line,
+				entries[b].1.column,
+				&entries[b].1.block_name,
+			))
 	});
-	order
-		.into_iter()
-		.map(|idx| {
-			let (file, error) = &entries[idx];
-			render_error_to_json(error, file)
-		})
-		.collect()
+	let mut out = Vec::with_capacity(order.len());
+	for idx in order {
+		let (file, error) = &entries[idx];
+		let mut obj = JsonObj::new();
+		obj.block_location(&error.block_name, file, error.line, error.column)
+			.str("message", &error.message);
+		out.push(obj.build());
+	}
+	out
 }
 
 /// Undefined template variable warnings, sorted by file and block name.
+#[inline(never)]
 pub(crate) fn template_warnings_json(warnings: &[TemplateWarning], root: &Path) -> Vec<Value> {
-	let entries: Vec<_> = warnings
-		.iter()
-		.map(|warning| (relative_display_path(&warning.provider_file, root), warning))
-		.collect();
+	let mut entries = Vec::with_capacity(warnings.len());
+	for warning in warnings {
+		entries.push((relative_display_path(&warning.provider_file, root), warning));
+	}
 	let order = sort_indices(entries.len(), &mut |a, b| {
 		(&entries[a].0, &entries[a].1.block_name).cmp(&(&entries[b].0, &entries[b].1.block_name))
 	});
 
-	order
-		.into_iter()
-		.map(|idx| {
-			let (file, warning) = &entries[idx];
-			let mut undefined_variables = warning.undefined_variables.clone();
-			undefined_variables.sort();
-			JsonObj::with_capacity(4)
-				.str("block_name", &warning.block_name)
-				.str("file", file)
-				.strings("undefined_variables", undefined_variables)
-				.bool("template_rendered", warning.template_rendered)
-				.build()
-		})
-		.collect()
+	let mut out = Vec::with_capacity(order.len());
+	for idx in order {
+		let (file, warning) = &entries[idx];
+		let mut undefined_variables = warning.undefined_variables.clone();
+		sort_strings(&mut undefined_variables);
+		let mut obj = JsonObj::new();
+		obj.str("block_name", &warning.block_name)
+			.str("file", file)
+			.strings("undefined_variables", undefined_variables)
+			.bool("template_rendered", warning.template_rendered);
+		out.push(obj.build());
+	}
+	out
 }
 
 /// The engine's explanation of a render failure, without the "template

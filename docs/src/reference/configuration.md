@@ -218,10 +218,10 @@ release = { command = "cat VERSION", format = "text", watch = ["VERSION"] }
 
 ### Rendering rules
 
-- Provider content is rendered with minijinja only when `[data]` is configured. Without `[data]`, `{{ ... }}` is copied as written, and mdt warns when a used provider contains namespaced variables such as `{{ pkg.version }}`. A sub-project that reuses shared providers needs its own `[data]`; its paths may point outside it (`"../package.json"`).
+- Provider content is rendered with the template engine only when `[data]` is configured. Without `[data]`, `{{ ... }}` is copied as written, and mdt warns when a used provider contains namespaced variables such as `{{ pkg.version }}`. A sub-project that reuses shared providers needs its own `[data]`; its paths may point outside it (`"../package.json"`).
 - With `[data]`, every provider is a template. Wrap literal `{{` or `{%` text, such as GitHub Actions `${{ secrets.TOKEN }}`, in `{% raw %}...{% endraw %}`.
 - Undefined variables render as empty text, and `mdt check`/`mdt update` warn about them.
-- Only minijinja's built-in filters are available. See [Data Interpolation](../guide/data-interpolation.md).
+- Only the built-in filters are available. See [Data Interpolation](../guide/data-interpolation.md).
 
 ## `[exclude]`
 
@@ -304,7 +304,7 @@ legal = { url = "https://example.com/license.t.md", sha256 = "e3b0c44298fc1c149a
 Rules and behavior:
 
 - **Namespace keys**: must match `ident ('.' ident)*` (`[A-Za-z_][A-Za-z0-9_-]*` segments separated by `.`).
-- **Templating & variable precedence**: providers in any namespace (local or remote) render with minijinja using project `[data]` (filtered by `data` if set), overlaid with namespace `vars`, overlaid with consumer block arguments (`[data]` < `vars` < block args). Transformers apply as usual.
+- **Templating & variable precedence**: providers in any namespace (local or remote) render with the built-in template engine using project `[data]` (filtered by `data` if set), overlaid with namespace `vars`, overlaid with consumer block arguments (`[data]` < `vars` < block args). Transformers apply as usual.
 - **No accidental collisions or double-scanning**: a local path cannot appear in two namespaces or in both `[templates] paths` and `[templates.namespaces]`. If nested local mounts overlap (e.g. `.templates/cli` and `.templates/cli/sub`), the longest path prefix owns each file.
 - **Read-only external & remote libraries**: providers outside the project root or from remote Git/URL sources are never reported as unused, and any consumer blocks inside them are ignored.
 - **Caching & lockfile (`mdt.lock`)**: remote sources are fetched via system `git` or `curl` and cached under `.mdt/cache/templates/`. Run `mdt fetch` to populate/update `mdt.lock`, `mdt fetch --frozen` in CI to verify pinned commits/checksums without drifting, `mdt --offline ...` to run strictly from cache, and `mdt update --refresh` to refresh floating Git refs or remote URLs.

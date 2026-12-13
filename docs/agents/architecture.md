@@ -12,7 +12,7 @@
 
 1. Source blocks define reusable content in `*.t.md` files.
 2. Target blocks reference source content and are updated by `mdt update`.
-3. Provider content can interpolate project data with `minijinja`.
+3. Provider content can interpolate project data with the built-in Jinja-compatible template engine (`mdt_core/src/template.rs`).
 4. Consumers can appear in markdown files and source-code comments.
 5. Transformers modify injected content during rendering.
 

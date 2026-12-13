@@ -68,7 +68,7 @@ mdt reads the first of `mdt.toml`, `.mdt.toml`, or `.config/mdt.toml` in the pro
 # [format]
 # tables = true
 
-# [data] maps namespaces to data that providers can use as minijinja
+# [data] maps namespaces to data that providers can use as template
 # variables, for example `{{ package.version }}`. Entry forms:
 #   "file.json"                            -> parser chosen by extension
 #   { path = "file", format = "json" }     -> explicit parser
@@ -322,7 +322,7 @@ after = 0
 [format]
 preset = "dprint-markdown"
 
-# [data] maps namespaces to data that providers can use as minijinja
+# [data] maps namespaces to data that providers can use as template
 # variables, for example `{{ cargo.workspace.package.version }}`. Entry forms:
 #   "file.json"                            -> parser chosen by extension
 #   { path = "file", format = "json" }     -> explicit parser

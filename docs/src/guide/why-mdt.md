@@ -60,7 +60,7 @@ General-purpose template engines are powerful but solve a different problem.
 | Learning curve                | Template language + config    | HTML comment tags                  |
 | Invisible in rendered docs    | N/A — generates output        | Yes — tags are HTML comments       |
 
-Template engines generate files. mdt synchronizes regions within files. If your docs are already written and you want to keep specific sections in sync, mdt fits without restructuring. (mdt does use a template engine, minijinja, but only to render data into provider content when `[data]` is configured.)
+Template engines generate files. mdt synchronizes regions within files. If your docs are already written and you want to keep specific sections in sync, mdt fits without restructuring. (mdt does include a small built-in Jinja-compatible template engine, but only to render data into provider content when `[data]` is configured.)
 
 ## When mdt is the right choice
 

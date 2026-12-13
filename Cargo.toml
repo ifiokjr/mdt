@@ -19,13 +19,11 @@ assert_cmd = { default-features = false, version = "^2" }
 insta = { default-features = false, version = "^1" }
 insta-cmd = { default-features = false, version = "0.7.0" }
 memchr = { default-features = false, version = "^2" }
-minijinja = { default-features = false, version = "^3" }
 predicates = { default-features = false, version = "^3" }
 rstest = { default-features = false, version = "^0.28" }
 serde_json = { default-features = false, version = "^1" }
 similar-asserts = { default-features = false, version = "2.0.0" }
 tempfile = { default-features = false, version = "^3" }
-unicode-width = { default-features = false, version = "^0.2" }
 
 # Internal crates
 mdt_core = { path = "./mdt_core", version = "0.9.10" }
