@@ -10,7 +10,6 @@
 //! branch, with zero formatting or heap allocation.
 
 use std::cell::RefCell;
-use std::cmp::Reverse;
 use std::fmt;
 use std::fmt::Write as _;
 use std::io;
@@ -291,7 +290,7 @@ impl Filter {
 		}
 
 		// Sort longest prefix first so the most specific target directive wins.
-		targets.sort_by_key(|dir| Reverse(dir.target.len()));
+		crate::sort::sort_slice_by(&mut targets, |a, b| b.target.len().cmp(&a.target.len()));
 
 		let max_level = targets
 			.iter()

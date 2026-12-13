@@ -104,7 +104,7 @@ org = { git = "https://github.com/acme/templates.git", tag = "v1.0.0", path = ".
 legal = { url = "https://example.com/license.t.md", sha256 = "..." }
 ```
 
-- Providers render with minijinja once `[data]` (or namespace `vars` or block arguments) exists: `{{ pkg.version }}`, `{% if %}`, `{% for %}`, filters like `upper`/`replace`/`join`. Literal `{{ }}` in providers (GitHub Actions `${{ secrets.X }}`, Handlebars) must be wrapped in `{% raw %}...{% endraw %}`. Text sources drop one trailing newline. Prefer data over hardcoded versions — they never go stale.
+- Providers render with the built-in Jinja-compatible engine once `[data]` (or namespace `vars` or block arguments) exists: `{{ pkg.version }}`, `{% if %}`, `{% for %}`, filters like `upper`/`replace`/`join`. Literal `{{ }}` in providers (GitHub Actions `${{ secrets.X }}`, Handlebars) must be wrapped in `{% raw %}...{% endraw %}`. Text sources drop one trailing newline. Prefer data over hardcoded versions — they never go stale.
 - `[templates.namespaces]` supports local paths/files, Git repos (`git`, `rev`/`tag`/`branch`, `path`), and HTTP(S) URLs (`url`, `sha256`), each with optional scoped `vars` (`[data]` < `vars` < block args) and optional `data` allowlist. Remote sources cache in `.mdt/cache/templates/` and pin in `mdt.lock` (`mdt fetch [--frozen]`, `mdt --offline`, `mdt update --refresh`).
 - Wildcards (`cli.*`, `*`) work in `[exclude] blocks`, `mdt update --block`, and MCP `mdt_update`; filter listings with `mdt list --namespace cli`.
 

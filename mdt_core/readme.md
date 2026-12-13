@@ -44,7 +44,7 @@ Markdown / source file
 
 ## Data Interpolation
 
-When `mdt.toml` has a `[data]` section, provider content is rendered with [`minijinja`](https://docs.rs/minijinja) using values from project files and commands:
+When `mdt.toml` has a `[data]` section, provider content is rendered with mdt's built-in Jinja-compatible template engine using values from project files and commands:
 
 ```toml
 [data]

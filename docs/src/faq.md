@@ -49,7 +49,7 @@ See [Troubleshooting: Formatter loops](./troubleshooting.md#formatter-loops).
 
 ## Can I use conditional logic in templates?
 
-Yes, once `[data]` is configured. Provider content is then rendered with [minijinja](https://docs.rs/minijinja), which supports conditionals, loops, and filters. Without `[data]` (and without block arguments), `{{ ... }}` and `{% ... %}` stay literal text, and mdt warns when a used provider references a namespaced variable such as `{{ pkg.version }}`.
+Yes, once `[data]` is configured. Provider content is then rendered with mdt's built-in Jinja-compatible template engine, which supports conditionals, loops, and filters. Without `[data]` (and without block arguments), `{{ ... }}` and `{% ... %}` stay literal text, and mdt warns when a used provider references a namespaced variable such as `{{ pkg.version }}`.
 
 ```toml
 [data]
@@ -78,7 +78,7 @@ A loop:
 <!-- {/keywords} -->
 ```
 
-The `-%}` trims the newline after a tag so the output has no stray blank lines. minijinja's built-in filters work too, for example `{{ package.name | upper }}`. See [Data Interpolation](./guide/data-interpolation.md).
+The `-%}` trims the newline after a tag so the output has no stray blank lines. The built-in filters work too, for example `{{ package.name | upper }}`. See [Data Interpolation](./guide/data-interpolation.md).
 
 ## Can blocks be nested?
 

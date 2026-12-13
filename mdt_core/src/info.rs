@@ -4,18 +4,23 @@
 //! resolved paths, block counts, configured `[data]` namespaces, template
 //! directories and files, diagnostic totals, and index cache telemetry.
 
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::BlockType;
+use crate::DataSource;
 use crate::MdtConfig;
 use crate::MdtError;
+use crate::config::TemplateNamespaceSource;
 use crate::doctor::display_path;
+use crate::doctor::json_object;
+use crate::doctor::push_json_kv_str;
 use crate::doctor::push_json_str;
 use crate::doctor::ratio_percent_string;
+use crate::project::Project;
+use crate::project::ProjectCacheInspection;
 use crate::project::ValidationOptions;
 use crate::project::relative_display_path;
 use crate::project::scan_project_with_config_detailed;
@@ -26,19 +31,22 @@ use crate::remote::load_remote_cache_snapshot;
 /// Normalize a directory path as a hint string with forward slashes and a
 /// trailing `/`.
 pub fn normalize_dir_hint(path: &Path) -> String {
-	let normalized = display_path(path);
-	let trimmed = normalized.trim_end_matches('/');
-	if trimmed.is_empty() {
+	let mut normalized = display_path(path);
+	let trimmed_len = normalized.trim_end_matches('/').len();
+	if trimmed_len == 0 {
 		"./".to_string()
 	} else {
-		format!("{trimmed}/")
+		normalized.truncate(trimmed_len);
+		normalized.push('/');
+		normalized
 	}
 }
 
 /// Canonical template directory hints (`.templates/`, `templates/`,
 /// `docs/templates/`, `shared/templates/`) merged with any configured template directories.
 pub fn template_directory_hints(template_dirs: &[PathBuf]) -> Vec<String> {
-	let mut hints = BTreeSet::from([
+	let mut hints = Vec::with_capacity(4 + template_dirs.len());
+	hints.extend([
 		".templates/".to_string(),
 		"templates/".to_string(),
 		"docs/templates/".to_string(),
@@ -46,10 +54,12 @@ pub fn template_directory_hints(template_dirs: &[PathBuf]) -> Vec<String> {
 	]);
 
 	for dir in template_dirs {
-		hints.insert(normalize_dir_hint(dir));
+		hints.push(normalize_dir_hint(dir));
 	}
 
-	hints.into_iter().collect()
+	crate::sort::sort_strings(&mut hints);
+	hints.dedup();
+	hints
 }
 
 /// Project root and resolved config path section of [`InfoReport`].
@@ -174,255 +184,212 @@ impl InfoReport {
 	/// `mdt info --format json` schema (with `cache.artifact` and
 	/// `cache.compatibility` flattened into `cache`).
 	pub fn to_json_value(&self) -> serde_json::Value {
-		let mut project = serde_json::Map::with_capacity(2);
-		project.insert(
-			"root".to_string(),
-			serde_json::Value::String(self.project.root.clone()),
-		);
-		project.insert(
-			"resolved_config".to_string(),
-			serde_json::Value::String(self.project.resolved_config.clone()),
-		);
+		let project = json_object(&mut [
+			("root", serde_json::Value::String(self.project.root.clone())),
+			(
+				"resolved_config",
+				serde_json::Value::String(self.project.resolved_config.clone()),
+			),
+		]);
 
-		let mut blocks = serde_json::Map::with_capacity(4);
-		blocks.insert(
-			"providers".to_string(),
-			serde_json::Value::from(self.blocks.providers),
-		);
-		blocks.insert(
-			"consumers".to_string(),
-			serde_json::Value::from(self.blocks.consumers),
-		);
-		blocks.insert(
-			"orphan_consumers".to_string(),
-			serde_json::Value::from(self.blocks.orphan_consumers),
-		);
-		blocks.insert(
-			"unused_providers".to_string(),
-			serde_json::Value::from(self.blocks.unused_providers),
-		);
+		let blocks = json_object(&mut [
+			("providers", serde_json::Value::from(self.blocks.providers)),
+			("consumers", serde_json::Value::from(self.blocks.consumers)),
+			(
+				"orphan_consumers",
+				serde_json::Value::from(self.blocks.orphan_consumers),
+			),
+			(
+				"unused_providers",
+				serde_json::Value::from(self.blocks.unused_providers),
+			),
+		]);
 
 		let data_namespaces = self
 			.data
 			.namespaces
 			.iter()
 			.map(|source| {
-				let mut m = serde_json::Map::with_capacity(5);
-				m.insert(
-					"namespace".to_string(),
-					serde_json::Value::String(source.namespace.clone()),
-				);
-				m.insert(
-					"location".to_string(),
-					serde_json::Value::String(source.location.clone()),
-				);
-				m.insert(
-					"kind".to_string(),
-					serde_json::Value::String(source.kind.clone()),
-				);
-				m.insert(
-					"format".to_string(),
-					serde_json::Value::String(source.format.clone()),
-				);
-				m.insert(
-					"explicit_format".to_string(),
-					serde_json::Value::Bool(source.explicit_format),
-				);
-				serde_json::Value::Object(m)
+				json_object(&mut [
+					(
+						"namespace",
+						serde_json::Value::String(source.namespace.clone()),
+					),
+					(
+						"location",
+						serde_json::Value::String(source.location.clone()),
+					),
+					("kind", serde_json::Value::String(source.kind.clone())),
+					("format", serde_json::Value::String(source.format.clone())),
+					(
+						"explicit_format",
+						serde_json::Value::Bool(source.explicit_format),
+					),
+				])
 			})
 			.collect();
-		let mut data = serde_json::Map::with_capacity(2);
-		data.insert(
-			"namespace_count".to_string(),
-			serde_json::Value::from(self.data.namespace_count),
-		);
-		data.insert(
-			"namespaces".to_string(),
-			serde_json::Value::Array(data_namespaces),
-		);
+		let data = json_object(&mut [
+			(
+				"namespace_count",
+				serde_json::Value::from(self.data.namespace_count),
+			),
+			("namespaces", serde_json::Value::Array(data_namespaces)),
+		]);
 
-		let mut templates = serde_json::Map::with_capacity(5);
-		templates.insert(
-			"file_count".to_string(),
-			serde_json::Value::from(self.templates.file_count),
-		);
-		templates.insert(
-			"configured_dirs".to_string(),
-			string_vec_to_json(&self.templates.configured_dirs),
-		);
-		templates.insert(
-			"canonical_hints".to_string(),
-			string_vec_to_json(&self.templates.canonical_hints),
-		);
-		templates.insert(
-			"discovered_files".to_string(),
-			string_vec_to_json(&self.templates.discovered_files),
-		);
+		let mut templates = json_object(&mut [
+			(
+				"file_count",
+				serde_json::Value::from(self.templates.file_count),
+			),
+			(
+				"configured_dirs",
+				string_vec_to_json(&self.templates.configured_dirs),
+			),
+			(
+				"canonical_hints",
+				string_vec_to_json(&self.templates.canonical_hints),
+			),
+			(
+				"discovered_files",
+				string_vec_to_json(&self.templates.discovered_files),
+			),
+		]);
 		if !self.templates.namespaces.is_empty() {
 			let ns_values = self
 				.templates
 				.namespaces
 				.iter()
 				.map(|ns| {
-					let mut m = serde_json::Map::with_capacity(6);
-					m.insert(
-						"namespace".to_string(),
-						serde_json::Value::String(ns.namespace.clone()),
-					);
-					m.insert(
-						"kind".to_string(),
-						serde_json::Value::String(ns.kind.clone()),
-					);
-					m.insert(
-						"location".to_string(),
-						serde_json::Value::String(ns.location.clone()),
-					);
-					if let Some(cached) = ns.cached {
-						m.insert("cached".to_string(), serde_json::Value::Bool(cached));
+					let mut val = json_object(&mut [
+						("namespace", serde_json::Value::String(ns.namespace.clone())),
+						("kind", serde_json::Value::String(ns.kind.clone())),
+						("location", serde_json::Value::String(ns.location.clone())),
+					]);
+					if let serde_json::Value::Object(m) = &mut val {
+						if let Some(cached) = ns.cached {
+							m.insert("cached".to_string(), serde_json::Value::Bool(cached));
+						}
+						if let Some(rev) = &ns.resolved_rev {
+							m.insert(
+								"resolved_rev".to_string(),
+								serde_json::Value::String(rev.clone()),
+							);
+						}
+						if let Some(sha) = &ns.sha256 {
+							m.insert("sha256".to_string(), serde_json::Value::String(sha.clone()));
+						}
 					}
-					if let Some(rev) = &ns.resolved_rev {
-						m.insert(
-							"resolved_rev".to_string(),
-							serde_json::Value::String(rev.clone()),
-						);
-					}
-					if let Some(sha) = &ns.sha256 {
-						m.insert("sha256".to_string(), serde_json::Value::String(sha.clone()));
-					}
-					serde_json::Value::Object(m)
+					val
 				})
 				.collect();
-			templates.insert(
-				"namespaces".to_string(),
-				serde_json::Value::Array(ns_values),
-			);
+			if let serde_json::Value::Object(m) = &mut templates {
+				m.insert(
+					"namespaces".to_string(),
+					serde_json::Value::Array(ns_values),
+				);
+			}
 		}
 
-		let mut diagnostics = serde_json::Map::with_capacity(5);
-		diagnostics.insert(
-			"total".to_string(),
-			serde_json::Value::from(self.diagnostics.total),
-		);
-		diagnostics.insert(
-			"errors".to_string(),
-			serde_json::Value::from(self.diagnostics.errors),
-		);
-		diagnostics.insert(
-			"warnings".to_string(),
-			serde_json::Value::from(self.diagnostics.warnings),
-		);
-		diagnostics.insert(
-			"missing_provider_count".to_string(),
-			serde_json::Value::from(self.diagnostics.missing_provider_count),
-		);
-		diagnostics.insert(
-			"missing_provider_names".to_string(),
-			string_vec_to_json(&self.diagnostics.missing_provider_names),
-		);
+		let diagnostics = json_object(&mut [
+			("total", serde_json::Value::from(self.diagnostics.total)),
+			("errors", serde_json::Value::from(self.diagnostics.errors)),
+			(
+				"warnings",
+				serde_json::Value::from(self.diagnostics.warnings),
+			),
+			(
+				"missing_provider_count",
+				serde_json::Value::from(self.diagnostics.missing_provider_count),
+			),
+			(
+				"missing_provider_names",
+				string_vec_to_json(&self.diagnostics.missing_provider_names),
+			),
+		]);
 
 		let last_scan = match &self.cache.last_scan {
 			Some(scan) => {
-				let mut m = serde_json::Map::with_capacity(5);
-				m.insert(
-					"timestamp_unix_ms".to_string(),
-					serde_json::Value::from(scan.timestamp_unix_ms),
-				);
-				m.insert(
-					"full_project_hit".to_string(),
-					serde_json::Value::Bool(scan.full_project_hit),
-				);
-				m.insert(
-					"reused_files".to_string(),
-					serde_json::Value::from(scan.reused_files),
-				);
-				m.insert(
-					"reparsed_files".to_string(),
-					serde_json::Value::from(scan.reparsed_files),
-				);
-				m.insert(
-					"total_files".to_string(),
-					serde_json::Value::from(scan.total_files),
-				);
-				serde_json::Value::Object(m)
+				json_object(&mut [
+					(
+						"timestamp_unix_ms",
+						serde_json::Value::from(scan.timestamp_unix_ms),
+					),
+					(
+						"full_project_hit",
+						serde_json::Value::Bool(scan.full_project_hit),
+					),
+					("reused_files", serde_json::Value::from(scan.reused_files)),
+					(
+						"reparsed_files",
+						serde_json::Value::from(scan.reparsed_files),
+					),
+					("total_files", serde_json::Value::from(scan.total_files)),
+				])
 			}
 			None => serde_json::Value::Null,
 		};
 
-		let mut cache = serde_json::Map::with_capacity(15);
-		cache.insert(
-			"path".to_string(),
-			serde_json::Value::String(self.cache.path.clone()),
-		);
-		cache.insert(
-			"exists".to_string(),
-			serde_json::Value::Bool(self.cache.artifact.exists),
-		);
-		cache.insert(
-			"readable".to_string(),
-			serde_json::Value::Bool(self.cache.artifact.readable),
-		);
-		cache.insert(
-			"valid".to_string(),
-			serde_json::Value::Bool(self.cache.artifact.valid),
-		);
-		cache.insert(
-			"schema_version".to_string(),
-			self.cache
-				.schema_version
-				.map_or(serde_json::Value::Null, serde_json::Value::from),
-		);
-		cache.insert(
-			"schema_supported".to_string(),
-			serde_json::Value::Bool(self.cache.compatibility.schema_supported),
-		);
-		cache.insert(
-			"project_key_matches".to_string(),
-			serde_json::Value::Bool(self.cache.compatibility.project_key_matches),
-		);
-		cache.insert(
-			"hash_verification_enabled".to_string(),
-			serde_json::Value::Bool(self.cache.compatibility.hash_verification_enabled),
-		);
-		cache.insert(
-			"scan_count".to_string(),
-			serde_json::Value::from(self.cache.scan_count),
-		);
-		cache.insert(
-			"full_project_hit_count".to_string(),
-			serde_json::Value::from(self.cache.full_project_hit_count),
-		);
-		cache.insert(
-			"full_project_hit_rate".to_string(),
-			serde_json::Value::String(self.cache.full_project_hit_rate.clone()),
-		);
-		cache.insert(
-			"reused_file_count_total".to_string(),
-			serde_json::Value::from(self.cache.reused_file_count_total),
-		);
-		cache.insert(
-			"reparsed_file_count_total".to_string(),
-			serde_json::Value::from(self.cache.reparsed_file_count_total),
-		);
-		cache.insert(
-			"file_reuse_rate".to_string(),
-			serde_json::Value::String(self.cache.file_reuse_rate.clone()),
-		);
-		cache.insert("last_scan".to_string(), last_scan);
+		let cache = json_object(&mut [
+			("path", serde_json::Value::String(self.cache.path.clone())),
+			(
+				"exists",
+				serde_json::Value::Bool(self.cache.artifact.exists),
+			),
+			(
+				"readable",
+				serde_json::Value::Bool(self.cache.artifact.readable),
+			),
+			("valid", serde_json::Value::Bool(self.cache.artifact.valid)),
+			(
+				"schema_version",
+				self.cache
+					.schema_version
+					.map_or(serde_json::Value::Null, serde_json::Value::from),
+			),
+			(
+				"schema_supported",
+				serde_json::Value::Bool(self.cache.compatibility.schema_supported),
+			),
+			(
+				"project_key_matches",
+				serde_json::Value::Bool(self.cache.compatibility.project_key_matches),
+			),
+			(
+				"hash_verification_enabled",
+				serde_json::Value::Bool(self.cache.compatibility.hash_verification_enabled),
+			),
+			("scan_count", serde_json::Value::from(self.cache.scan_count)),
+			(
+				"full_project_hit_count",
+				serde_json::Value::from(self.cache.full_project_hit_count),
+			),
+			(
+				"full_project_hit_rate",
+				serde_json::Value::String(self.cache.full_project_hit_rate.clone()),
+			),
+			(
+				"reused_file_count_total",
+				serde_json::Value::from(self.cache.reused_file_count_total),
+			),
+			(
+				"reparsed_file_count_total",
+				serde_json::Value::from(self.cache.reparsed_file_count_total),
+			),
+			(
+				"file_reuse_rate",
+				serde_json::Value::String(self.cache.file_reuse_rate.clone()),
+			),
+			("last_scan", last_scan),
+		]);
 
-		let mut root = serde_json::Map::with_capacity(6);
-		root.insert("project".to_string(), serde_json::Value::Object(project));
-		root.insert("blocks".to_string(), serde_json::Value::Object(blocks));
-		root.insert("data".to_string(), serde_json::Value::Object(data));
-		root.insert(
-			"templates".to_string(),
-			serde_json::Value::Object(templates),
-		);
-		root.insert(
-			"diagnostics".to_string(),
-			serde_json::Value::Object(diagnostics),
-		);
-		root.insert("cache".to_string(), serde_json::Value::Object(cache));
-		serde_json::Value::Object(root)
+		json_object(&mut [
+			("project", project),
+			("blocks", blocks),
+			("data", data),
+			("templates", templates),
+			("diagnostics", diagnostics),
+			("cache", cache),
+		])
 	}
 
 	/// Render this report as 2-space pretty-printed JSON in canonical struct
@@ -432,10 +399,16 @@ impl InfoReport {
 		let mut out = String::with_capacity(1024);
 
 		// project
-		out.push_str("{\n  \"project\": {\n    \"root\": ");
-		push_json_str(&mut out, &self.project.root);
-		out.push_str(",\n    \"resolved_config\": ");
-		push_json_str(&mut out, &self.project.resolved_config);
+		push_json_kv_str(
+			&mut out,
+			"{\n  \"project\": {\n    \"root\": ",
+			&self.project.root,
+		);
+		push_json_kv_str(
+			&mut out,
+			",\n    \"resolved_config\": ",
+			&self.project.resolved_config,
+		);
 		out.push_str("\n  },");
 
 		// blocks
@@ -462,14 +435,14 @@ impl InfoReport {
 				if idx > 0 {
 					out.push(',');
 				}
-				out.push_str("\n      {\n        \"namespace\": ");
-				push_json_str(&mut out, &source.namespace);
-				out.push_str(",\n        \"location\": ");
-				push_json_str(&mut out, &source.location);
-				out.push_str(",\n        \"kind\": ");
-				push_json_str(&mut out, &source.kind);
-				out.push_str(",\n        \"format\": ");
-				push_json_str(&mut out, &source.format);
+				push_json_kv_str(
+					&mut out,
+					"\n      {\n        \"namespace\": ",
+					&source.namespace,
+				);
+				push_json_kv_str(&mut out, ",\n        \"location\": ", &source.location);
+				push_json_kv_str(&mut out, ",\n        \"kind\": ", &source.kind);
+				push_json_kv_str(&mut out, ",\n        \"format\": ", &source.format);
 				out.push_str(",\n        \"explicit_format\": ");
 				out.push_str(if source.explicit_format {
 					"true"
@@ -498,23 +471,22 @@ impl InfoReport {
 				if idx > 0 {
 					out.push(',');
 				}
-				out.push_str("\n      {\n        \"namespace\": ");
-				push_json_str(&mut out, &ns.namespace);
-				out.push_str(",\n        \"kind\": ");
-				push_json_str(&mut out, &ns.kind);
-				out.push_str(",\n        \"location\": ");
-				push_json_str(&mut out, &ns.location);
+				push_json_kv_str(
+					&mut out,
+					"\n      {\n        \"namespace\": ",
+					&ns.namespace,
+				);
+				push_json_kv_str(&mut out, ",\n        \"kind\": ", &ns.kind);
+				push_json_kv_str(&mut out, ",\n        \"location\": ", &ns.location);
 				if let Some(cached) = ns.cached {
 					out.push_str(",\n        \"cached\": ");
 					out.push_str(if cached { "true" } else { "false" });
 				}
 				if let Some(rev) = &ns.resolved_rev {
-					out.push_str(",\n        \"resolved_rev\": ");
-					push_json_str(&mut out, rev);
+					push_json_kv_str(&mut out, ",\n        \"resolved_rev\": ", rev);
 				}
 				if let Some(sha) = &ns.sha256 {
-					out.push_str(",\n        \"sha256\": ");
-					push_json_str(&mut out, sha);
+					push_json_kv_str(&mut out, ",\n        \"sha256\": ", sha);
 				}
 				out.push_str("\n      }");
 			}
@@ -536,8 +508,11 @@ impl InfoReport {
 		out.push_str("\n  },");
 
 		// cache
-		out.push_str("\n  \"cache\": {\n    \"path\": ");
-		push_json_str(&mut out, &self.cache.path);
+		push_json_kv_str(
+			&mut out,
+			"\n  \"cache\": {\n    \"path\": ",
+			&self.cache.path,
+		);
 		let _ = write!(
 			out,
 			",\n    \"exists\": {},\n    \"readable\": {},\n    \"valid\": {},\n    \
@@ -616,50 +591,41 @@ fn push_json_string_array(out: &mut String, items: &[String]) {
 	out.push_str("\n    ]");
 }
 
-fn resolve_data_source_info(
-	namespace: String,
-	source: &crate::DataSource,
-) -> InfoDataSourceSection {
+fn resolve_data_source_info(namespace: String, source: &DataSource) -> InfoDataSourceSection {
+	let (location, kind, inferred_path) = match source {
+		DataSource::Path(path) => (display_path(path), "file".to_string(), Some(path.as_path())),
+		DataSource::Typed(typed) => {
+			(
+				display_path(&typed.path),
+				"file".to_string(),
+				Some(typed.path.as_path()),
+			)
+		}
+		DataSource::Script(script) => {
+			let kind = if script.watch.is_empty() {
+				"script".to_string()
+			} else {
+				format!("script (watch: {})", script.watch.len())
+			};
+			(format!("script: {}", script.command), kind, None)
+		}
+	};
+
 	let (format, explicit_format) = if let Some(explicit) = source
 		.format()
 		.map(str::trim)
 		.filter(|value| !value.is_empty())
 	{
 		(explicit.to_ascii_lowercase(), true)
-	} else {
-		let inferred = match source {
-			crate::DataSource::Path(path) => {
-				path.extension()
-					.and_then(|ext| ext.to_str())
-					.unwrap_or("unknown")
-					.to_ascii_lowercase()
-			}
-			crate::DataSource::Typed(typed) => {
-				typed
-					.path
-					.extension()
-					.and_then(|ext| ext.to_str())
-					.unwrap_or("unknown")
-					.to_ascii_lowercase()
-			}
-			crate::DataSource::Script(_) => "text".to_string(),
-		};
+	} else if let Some(path) = inferred_path {
+		let inferred = path
+			.extension()
+			.and_then(|ext| ext.to_str())
+			.unwrap_or("unknown")
+			.to_ascii_lowercase();
 		(inferred, false)
-	};
-
-	let (location, kind) = match source {
-		crate::DataSource::Path(path) => (display_path(path), "file".to_string()),
-		crate::DataSource::Typed(typed) => (display_path(&typed.path), "file".to_string()),
-		crate::DataSource::Script(script) => {
-			(
-				format!("script: {}", script.command),
-				if script.watch.is_empty() {
-					"script".to_string()
-				} else {
-					format!("script (watch: {})", script.watch.len())
-				},
-			)
-		}
+	} else {
+		("text".to_string(), false)
 	};
 
 	InfoDataSourceSection {
@@ -668,6 +634,199 @@ fn resolve_data_source_info(
 		kind,
 		format,
 		explicit_format,
+	}
+}
+
+fn summarize_blocks_and_diagnostics(
+	project: &Project,
+	options: &ValidationOptions,
+) -> (InfoBlocksSection, InfoDiagnosticsSection) {
+	// Single pass over consumers to compute orphan count, unused provider
+	// count, and deduplicated sorted missing provider names.
+	let mut orphan_consumer_count = 0usize;
+	let mut referenced_providers: HashSet<&str> = HashSet::with_capacity(project.providers.len());
+	let mut missing_provider_names: Vec<&str> = Vec::new();
+
+	for consumer in &project.consumers {
+		if consumer.block.r#type != BlockType::Consumer {
+			continue;
+		}
+		let name = consumer.block.name.as_str();
+		if project.providers.contains_key(name) {
+			referenced_providers.insert(name);
+		} else {
+			orphan_consumer_count += 1;
+			missing_provider_names.push(name);
+		}
+	}
+
+	let unused_provider_count = project
+		.providers
+		.len()
+		.saturating_sub(referenced_providers.len());
+	crate::sort::sort_strs(&mut missing_provider_names);
+	missing_provider_names.dedup();
+	let missing_providers: Vec<String> = missing_provider_names
+		.into_iter()
+		.map(str::to_string)
+		.collect();
+
+	let mut diagnostic_total = 0usize;
+	let mut diagnostic_errors = 0usize;
+	let mut diagnostic_warnings = 0usize;
+	for diag in &project.diagnostics {
+		if diag.is_ignored(options) {
+			continue;
+		}
+		diagnostic_total += 1;
+		if diag.is_error(options) {
+			diagnostic_errors += 1;
+		} else {
+			diagnostic_warnings += 1;
+		}
+	}
+
+	(
+		InfoBlocksSection {
+			providers: project.providers.len(),
+			consumers: project.consumers.len(),
+			orphan_consumers: orphan_consumer_count,
+			unused_providers: unused_provider_count,
+		},
+		InfoDiagnosticsSection {
+			total: diagnostic_total,
+			errors: diagnostic_errors,
+			warnings: diagnostic_warnings,
+			missing_provider_count: missing_providers.len(),
+			missing_provider_names: missing_providers,
+		},
+	)
+}
+
+fn summarize_config_sections(
+	root: &Path,
+	config: Option<&MdtConfig>,
+) -> (
+	InfoDataSection,
+	Vec<String>,
+	Vec<String>,
+	Vec<InfoTemplateNamespaceSection>,
+) {
+	let Some(cfg) = config else {
+		return (
+			InfoDataSection {
+				namespace_count: 0,
+				namespaces: Vec::new(),
+			},
+			Vec::new(),
+			template_directory_hints(&[]),
+			Vec::new(),
+		);
+	};
+
+	// `cfg.data` is a `BTreeMap`, so entries are already sorted by namespace.
+	let data_sources: Vec<InfoDataSourceSection> = cfg
+		.data
+		.iter()
+		.map(|(ns, src)| resolve_data_source_info(ns.clone(), src))
+		.collect();
+
+	let mut configured_dirs: Vec<String> = cfg.templates.paths.iter().map(display_path).collect();
+	crate::sort::sort_strings(&mut configured_dirs);
+
+	let template_hints = template_directory_hints(&cfg.templates.paths);
+
+	let remote_snapshot = cfg
+		.templates
+		.namespaces
+		.values()
+		.any(TemplateNamespaceSource::is_remote)
+		.then(|| load_remote_cache_snapshot(root));
+	let template_namespaces: Vec<InfoTemplateNamespaceSection> = cfg
+		.templates
+		.namespaces
+		.iter()
+		.map(|(ns, src)| {
+			let (cached, resolved_rev, sha256) = match (src.is_remote(), remote_snapshot.as_ref()) {
+				(true, Some(snap)) => {
+					let status = inspect_remote_namespace_with_snapshot(snap, ns, src);
+					(Some(status.cached), status.resolved_rev, status.sha256)
+				}
+				_ => (None, None, None),
+			};
+			InfoTemplateNamespaceSection {
+				namespace: ns.clone(),
+				kind: src.kind_label().to_string(),
+				location: src.display_location(),
+				cached,
+				resolved_rev,
+				sha256,
+			}
+		})
+		.collect();
+
+	(
+		InfoDataSection {
+			namespace_count: data_sources.len(),
+			namespaces: data_sources,
+		},
+		configured_dirs,
+		template_hints,
+		template_namespaces,
+	)
+}
+
+fn summarize_cache_section(cache: &ProjectCacheInspection) -> InfoCacheSection {
+	let (
+		scan_count,
+		full_project_hit_count,
+		reused_file_count_total,
+		reparsed_file_count_total,
+		last_scan,
+	) = match &cache.telemetry {
+		Some(telemetry) => {
+			(
+				telemetry.scan_count,
+				telemetry.full_project_hit_count,
+				telemetry.reused_file_count_total,
+				telemetry.reparsed_file_count_total,
+				telemetry.last_scan.as_ref().map(|last| {
+					InfoCacheLastScanSection {
+						timestamp_unix_ms: last.timestamp_unix_ms,
+						full_project_hit: last.full_project_hit,
+						reused_files: last.reused_files,
+						reparsed_files: last.reparsed_files,
+						total_files: last.total_files,
+					}
+				}),
+			)
+		}
+		None => (0, 0, 0, 0, None),
+	};
+
+	InfoCacheSection {
+		path: display_path(&cache.path),
+		artifact: InfoCacheArtifactStateSection {
+			exists: cache.artifact.exists,
+			readable: cache.artifact.readable,
+			valid: cache.artifact.valid,
+		},
+		schema_version: cache.schema_version,
+		compatibility: InfoCacheCompatibilityStateSection {
+			schema_supported: cache.compatibility.schema_supported,
+			project_key_matches: cache.compatibility.project_key_matches,
+			hash_verification_enabled: cache.compatibility.hash_verification_enabled,
+		},
+		scan_count,
+		full_project_hit_count,
+		full_project_hit_rate: ratio_percent_string(full_project_hit_count, scan_count),
+		reused_file_count_total,
+		reparsed_file_count_total,
+		file_reuse_rate: ratio_percent_string(
+			reused_file_count_total,
+			reused_file_count_total.saturating_add(reparsed_file_count_total),
+		),
+		last_scan,
 	}
 }
 
@@ -703,205 +862,38 @@ pub fn info_report_with_remote_options(
 		scan_project_with_config_detailed(root, remote_options, false, true)?;
 	let project = ctx.project;
 
-	// Single pass over consumers to compute orphan count, unused provider
-	// count, and deduplicated sorted missing provider names.
-	let mut orphan_consumer_count = 0usize;
-	let mut referenced_providers: HashSet<&str> = HashSet::with_capacity(project.providers.len());
-	let mut missing_provider_set: BTreeSet<&str> = BTreeSet::new();
+	let (blocks, diagnostics) = summarize_blocks_and_diagnostics(&project, options);
 
-	for consumer in &project.consumers {
-		if consumer.block.r#type != BlockType::Consumer {
-			continue;
-		}
-		let name = consumer.block.name.as_str();
-		if project.providers.contains_key(name) {
-			referenced_providers.insert(name);
-		} else {
-			orphan_consumer_count += 1;
-			missing_provider_set.insert(name);
-		}
-	}
-
-	let unused_provider_count = project
+	let mut discovered_template_files: Vec<String> = project
 		.providers
-		.len()
-		.saturating_sub(referenced_providers.len());
-	let missing_providers: Vec<String> = missing_provider_set
-		.into_iter()
-		.map(str::to_string)
+		.values()
+		.map(|provider| relative_display_path(&provider.file, root))
 		.collect();
+	crate::sort::sort_strings(&mut discovered_template_files);
+	discovered_template_files.dedup();
 
-	let mut diagnostic_total = 0usize;
-	let mut diagnostic_errors = 0usize;
-	let mut diagnostic_warnings = 0usize;
+	let (data, configured_dirs, canonical_hints, template_namespaces) =
+		summarize_config_sections(root, loaded_config.as_ref());
 
-	for diag in &project.diagnostics {
-		if diag.is_ignored(options) {
-			continue;
-		}
-		diagnostic_total += 1;
-		if diag.is_error(options) {
-			diagnostic_errors += 1;
-		} else {
-			diagnostic_warnings += 1;
-		}
-	}
-
-	let mut template_files: BTreeSet<String> = BTreeSet::new();
-	for provider in project.providers.values() {
-		template_files.insert(relative_display_path(&provider.file, root));
-	}
-	let discovered_template_files: Vec<String> = template_files.into_iter().collect();
-
-	let (data_sources, configured_template_dirs, template_hints, template_namespaces) =
-		if let Some(cfg) = &loaded_config {
-			let mut data_sources: Vec<InfoDataSourceSection> = cfg
-				.data
-				.iter()
-				.map(|(ns, src)| resolve_data_source_info(ns.clone(), src))
-				.collect();
-			data_sources.sort_by(|a, b| a.namespace.cmp(&b.namespace));
-
-			let mut configured_dirs: Vec<String> =
-				cfg.templates.paths.iter().map(display_path).collect();
-			configured_dirs.sort();
-
-			let template_hints = template_directory_hints(&cfg.templates.paths);
-
-			let remote_snapshot = cfg
-				.templates
-				.namespaces
-				.values()
-				.any(crate::config::TemplateNamespaceSource::is_remote)
-				.then(|| load_remote_cache_snapshot(root));
-			let template_namespaces: Vec<InfoTemplateNamespaceSection> = cfg
-				.templates
-				.namespaces
-				.iter()
-				.map(|(ns, src)| {
-					let (cached, resolved_rev, sha256) = if src.is_remote() {
-						let status = remote_snapshot
-							.as_ref()
-							.map(|snap| inspect_remote_namespace_with_snapshot(snap, ns, src));
-						(
-							status.as_ref().map(|s| s.cached),
-							status.as_ref().and_then(|s| s.resolved_rev.clone()),
-							status.as_ref().and_then(|s| s.sha256.clone()),
-						)
-					} else {
-						(None, None, None)
-					};
-					InfoTemplateNamespaceSection {
-						namespace: ns.clone(),
-						kind: src.kind_label().to_string(),
-						location: src.display_location(),
-						cached,
-						resolved_rev,
-						sha256,
-					}
-				})
-				.collect();
-
-			(
-				data_sources,
-				configured_dirs,
-				template_hints,
-				template_namespaces,
-			)
-		} else {
-			(
-				Vec::new(),
-				Vec::new(),
-				template_directory_hints(&[]),
-				Vec::new(),
-			)
-		};
-
-	let resolved_config_display = config_path
+	let resolved_config = config_path
 		.as_ref()
 		.map_or_else(|| "none".to_string(), display_path);
-
-	let (
-		scan_count,
-		full_project_hit_count,
-		reused_file_count_total,
-		reparsed_file_count_total,
-		last_scan,
-	) = match &cache_inspection.telemetry {
-		Some(telemetry) => {
-			(
-				telemetry.scan_count,
-				telemetry.full_project_hit_count,
-				telemetry.reused_file_count_total,
-				telemetry.reparsed_file_count_total,
-				telemetry.last_scan.as_ref().map(|last| {
-					InfoCacheLastScanSection {
-						timestamp_unix_ms: last.timestamp_unix_ms,
-						full_project_hit: last.full_project_hit,
-						reused_files: last.reused_files,
-						reparsed_files: last.reparsed_files,
-						total_files: last.total_files,
-					}
-				}),
-			)
-		}
-		None => (0, 0, 0, 0, None),
-	};
-	let full_project_hit_rate = ratio_percent_string(full_project_hit_count, scan_count);
-	let file_reuse_rate = ratio_percent_string(
-		reused_file_count_total,
-		reused_file_count_total.saturating_add(reparsed_file_count_total),
-	);
 
 	Ok(InfoReport {
 		project: InfoProjectSection {
 			root: display_path(root),
-			resolved_config: resolved_config_display,
+			resolved_config,
 		},
-		blocks: InfoBlocksSection {
-			providers: project.providers.len(),
-			consumers: project.consumers.len(),
-			orphan_consumers: orphan_consumer_count,
-			unused_providers: unused_provider_count,
-		},
-		data: InfoDataSection {
-			namespace_count: data_sources.len(),
-			namespaces: data_sources,
-		},
+		blocks,
+		data,
 		templates: InfoTemplatesSection {
 			file_count: discovered_template_files.len(),
-			configured_dirs: configured_template_dirs,
-			canonical_hints: template_hints,
+			configured_dirs,
+			canonical_hints,
 			discovered_files: discovered_template_files,
 			namespaces: template_namespaces,
 		},
-		diagnostics: InfoDiagnosticsSection {
-			total: diagnostic_total,
-			errors: diagnostic_errors,
-			warnings: diagnostic_warnings,
-			missing_provider_count: missing_providers.len(),
-			missing_provider_names: missing_providers,
-		},
-		cache: InfoCacheSection {
-			path: display_path(&cache_inspection.path),
-			artifact: InfoCacheArtifactStateSection {
-				exists: cache_inspection.artifact.exists,
-				readable: cache_inspection.artifact.readable,
-				valid: cache_inspection.artifact.valid,
-			},
-			schema_version: cache_inspection.schema_version,
-			compatibility: InfoCacheCompatibilityStateSection {
-				schema_supported: cache_inspection.compatibility.schema_supported,
-				project_key_matches: cache_inspection.compatibility.project_key_matches,
-				hash_verification_enabled: cache_inspection.compatibility.hash_verification_enabled,
-			},
-			scan_count,
-			full_project_hit_count,
-			full_project_hit_rate,
-			reused_file_count_total,
-			reparsed_file_count_total,
-			file_reuse_rate,
-			last_scan,
-		},
+		diagnostics,
+		cache: summarize_cache_section(&cache_inspection),
 	})
 }

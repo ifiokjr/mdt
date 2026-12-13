@@ -6,6 +6,7 @@
 //! consumer sync, and cache health. Rendering the report — styled text or
 //! JSON — stays with the CLI; this module builds the data.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -14,10 +15,13 @@ use std::path::PathBuf;
 
 use crate::BlockType;
 use crate::MdtConfig;
+use crate::MdtError;
 use crate::OrphanConsumer;
 use crate::check_project;
 use crate::project::ConsumerEntry;
 use crate::project::DiagnosticKind;
+use crate::project::Project;
+use crate::project::ProjectCacheInspection;
 use crate::project::ProjectContext;
 use crate::project::ProviderEntry;
 use crate::project::ScanOptions;
@@ -65,6 +69,22 @@ pub(crate) fn push_json_str(out: &mut String, s: &str) {
 		}
 	}
 	out.push('"');
+}
+
+/// Append a pre-formatted JSON key prefix followed by a JSON-escaped string value.
+pub(crate) fn push_json_kv_str(out: &mut String, prefix: &str, value: &str) {
+	out.push_str(prefix);
+	push_json_str(out, value);
+}
+
+/// Build a [`serde_json::Value::Object`] from `(key, value)` pairs without
+/// repeating `String::from` / `Map::insert` boilerplate at every call site.
+pub(crate) fn json_object(entries: &mut [(&str, serde_json::Value)]) -> serde_json::Value {
+	let mut map = serde_json::Map::with_capacity(entries.len());
+	for (key, value) in entries {
+		map.insert((*key).to_string(), std::mem::take(value));
+	}
+	serde_json::Value::Object(map)
 }
 
 /// The outcome of a doctor check.
@@ -117,27 +137,18 @@ pub struct DoctorCheck {
 impl DoctorCheck {
 	/// Convert this check into a JSON object matching the `mdt doctor --format json` schema.
 	pub fn to_json_value(&self) -> serde_json::Value {
-		let mut map = serde_json::Map::with_capacity(5);
-		map.insert(
-			"id".to_string(),
-			serde_json::Value::String(self.id.to_string()),
-		);
-		map.insert(
-			"title".to_string(),
-			serde_json::Value::String(self.title.to_string()),
-		);
-		map.insert("status".to_string(), self.status.to_json_value());
-		map.insert(
-			"message".to_string(),
-			serde_json::Value::String(self.message.clone()),
-		);
-		map.insert(
-			"hint".to_string(),
-			self.hint.as_ref().map_or(serde_json::Value::Null, |h| {
-				serde_json::Value::String(h.clone())
-			}),
-		);
-		serde_json::Value::Object(map)
+		json_object(&mut [
+			("id", serde_json::Value::String(self.id.to_string())),
+			("title", serde_json::Value::String(self.title.to_string())),
+			("status", self.status.to_json_value()),
+			("message", serde_json::Value::String(self.message.clone())),
+			(
+				"hint",
+				self.hint.as_ref().map_or(serde_json::Value::Null, |h| {
+					serde_json::Value::String(h.clone())
+				}),
+			),
+		])
 	}
 }
 
@@ -153,12 +164,12 @@ pub struct DoctorSummary {
 impl DoctorSummary {
 	/// Convert this summary into a JSON object matching the `mdt doctor --format json` schema.
 	pub fn to_json_value(&self) -> serde_json::Value {
-		let mut map = serde_json::Map::with_capacity(4);
-		map.insert("pass".to_string(), serde_json::Value::from(self.pass));
-		map.insert("warn".to_string(), serde_json::Value::from(self.warn));
-		map.insert("fail".to_string(), serde_json::Value::from(self.fail));
-		map.insert("skip".to_string(), serde_json::Value::from(self.skip));
-		serde_json::Value::Object(map)
+		json_object(&mut [
+			("pass", serde_json::Value::from(self.pass)),
+			("warn", serde_json::Value::from(self.warn)),
+			("fail", serde_json::Value::from(self.fail)),
+			("skip", serde_json::Value::from(self.skip)),
+		])
 	}
 }
 
@@ -173,14 +184,16 @@ pub struct DoctorReport {
 impl DoctorReport {
 	/// Convert this report into a JSON value matching the `mdt doctor --format json` schema.
 	pub fn to_json_value(&self) -> serde_json::Value {
-		let mut map = serde_json::Map::with_capacity(3);
-		map.insert("ok".to_string(), serde_json::Value::Bool(self.ok));
-		map.insert("summary".to_string(), self.summary.to_json_value());
-		map.insert(
-			"checks".to_string(),
-			serde_json::Value::Array(self.checks.iter().map(DoctorCheck::to_json_value).collect()),
-		);
-		serde_json::Value::Object(map)
+		json_object(&mut [
+			("ok", serde_json::Value::Bool(self.ok)),
+			("summary", self.summary.to_json_value()),
+			(
+				"checks",
+				serde_json::Value::Array(
+					self.checks.iter().map(DoctorCheck::to_json_value).collect(),
+				),
+			),
+		])
 	}
 
 	/// Render this report as 2-space pretty-printed JSON in canonical struct
@@ -205,14 +218,10 @@ impl DoctorReport {
 			if idx > 0 {
 				out.push(',');
 			}
-			out.push_str("\n    {\n      \"id\": ");
-			push_json_str(&mut out, check.id);
-			out.push_str(",\n      \"title\": ");
-			push_json_str(&mut out, check.title);
-			out.push_str(",\n      \"status\": ");
-			push_json_str(&mut out, check.status.as_str());
-			out.push_str(",\n      \"message\": ");
-			push_json_str(&mut out, &check.message);
+			push_json_kv_str(&mut out, "\n    {\n      \"id\": ", check.id);
+			push_json_kv_str(&mut out, ",\n      \"title\": ", check.title);
+			push_json_kv_str(&mut out, ",\n      \"status\": ", check.status.as_str());
+			push_json_kv_str(&mut out, ",\n      \"message\": ", &check.message);
 			out.push_str(",\n      \"hint\": ");
 			match &check.hint {
 				Some(hint) => push_json_str(&mut out, hint),
@@ -255,6 +264,24 @@ fn push_doctor_check(
 	});
 }
 
+fn push_check(
+	checks: &mut Vec<DoctorCheck>,
+	id: &'static str,
+	title: &'static str,
+	status: DoctorStatus,
+	message: Cow<'_, str>,
+	hint: Option<&str>,
+) {
+	push_doctor_check(
+		checks,
+		id,
+		title,
+		status,
+		message.into_owned(),
+		hint.map(str::to_string),
+	);
+}
+
 /// True when `path` starts with the canonical `.templates` directory.
 pub fn is_canonical_template_dir(path: &Path) -> bool {
 	path.components()
@@ -270,20 +297,57 @@ pub fn ratio_percent_string(numerator: u64, denominator: u64) -> String {
 	}
 
 	let ratio = (numerator as f64 / denominator as f64) * 100.0;
-	format!("{ratio:.1}%")
+	let tenths = round_tenths_half_even(ratio);
+	format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// `round_half_even(x * 10)` evaluated on the exact binary value of the
+/// finite, non-negative `x`, i.e. exactly the digits `format!("{x:.1}")`
+/// prints, computed with integer math so the exact-precision float
+/// formatter (`float_to_decimal_common_exact`) is never linked.
+fn round_tenths_half_even(x: f64) -> u128 {
+	let bits = x.to_bits();
+	let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+	let fraction = bits & ((1u64 << 52) - 1);
+	let (mantissa, exp) = if exp_bits == 0 {
+		(fraction, -1074)
+	} else {
+		(fraction | (1u64 << 52), exp_bits - 1075)
+	};
+	// `x * 10 == scaled * 2^exp` exactly; `scaled < 2^57`.
+	let scaled = u128::from(mantissa) * 10;
+	if exp >= 0 {
+		// Ratios of `u64` values stay far below `2^128 / 2^57`.
+		return scaled << exp.unsigned_abs().min(70);
+	}
+	let shift = exp.unsigned_abs();
+	if shift > 64 {
+		// `scaled / 2^shift < 2^-7`, which rounds to zero.
+		return 0;
+	}
+	let quotient = scaled >> shift;
+	let remainder = scaled & ((1u128 << shift) - 1);
+	let half = 1u128 << (shift - 1);
+	if remainder > half || (remainder == half && quotient & 1 == 1) {
+		quotient + 1
+	} else {
+		quotient
+	}
+}
+
+fn cache_hash_mode_hint_str(hash_verification_enabled: bool) -> &'static str {
+	if hash_verification_enabled {
+		"unset `MDT_CACHE_VERIFY_HASH` to compare performance if cache reparses look too high"
+	} else {
+		"set `MDT_CACHE_VERIFY_HASH=1` to validate cache keys with content hashes while \
+		 troubleshooting"
+	}
 }
 
 /// The troubleshooting hint about `MDT_CACHE_VERIFY_HASH`, whatever its
 /// current mode.
 pub fn cache_hash_mode_hint(hash_verification_enabled: bool) -> String {
-	if hash_verification_enabled {
-		"unset `MDT_CACHE_VERIFY_HASH` to compare performance if cache reparses look too high"
-			.to_string()
-	} else {
-		"set `MDT_CACHE_VERIFY_HASH=1` to validate cache keys with content hashes while \
-		 troubleshooting"
-			.to_string()
-	}
+	cache_hash_mode_hint_str(hash_verification_enabled).to_string()
 }
 
 /// Consumer blocks whose name matches no provider.
@@ -329,16 +393,23 @@ pub fn sorted_render_errors<'a>(
 	result: &'a crate::CheckResult,
 	root: &Path,
 ) -> Vec<&'a crate::RenderError> {
-	let mut render_errors: Vec<_> = result.render_errors.iter().collect();
-	render_errors.sort_by_cached_key(|&err| {
-		(
-			relative_display_path(&err.file, root),
-			err.line,
-			err.column,
-			err.block_name.as_str(),
-		)
+	let errors = &result.render_errors;
+	// Compute each display path once instead of twice per comparison.
+	let rels: Vec<String> = errors
+		.iter()
+		.map(|error| relative_display_path(&error.file, root))
+		.collect();
+	let order = crate::sort::sort_indices(errors.len(), &mut |a, b| {
+		let (ea, eb) = (&errors[a], &errors[b]);
+		rels[a].cmp(&rels[b]).then_with(|| {
+			(ea.line, ea.column, ea.block_name.as_str()).cmp(&(
+				eb.line,
+				eb.column,
+				eb.block_name.as_str(),
+			))
+		})
 	});
-	render_errors
+	order.into_iter().map(|idx| &errors[idx]).collect()
 }
 
 /// How to fix a diagnostic, shown as miette help text.
@@ -408,7 +479,7 @@ pub fn doctor_report_with_remote_options(
 	options: &ValidationOptions,
 	remote_options: RemoteFetchOptions,
 ) -> DoctorReport {
-	let mut checks = Vec::new();
+	let mut checks = Vec::with_capacity(12);
 
 	let config_path = MdtConfig::resolve_path(root);
 	let (config, config_error) = match &config_path {
@@ -421,156 +492,18 @@ pub fn doctor_report_with_remote_options(
 		None => (None, None),
 	};
 
-	if let Some(path) = &config_path {
-		push_doctor_check(
-			&mut checks,
-			"config_discovery",
-			"Config Discovery",
-			DoctorStatus::Pass,
-			format!("resolved config at {}", display_path(path)),
-			None,
-		);
-	} else {
-		push_doctor_check(
-			&mut checks,
-			"config_discovery",
-			"Config Discovery",
-			DoctorStatus::Warn,
-			"no config file found (using defaults)".to_string(),
-			Some(
-				"create `mdt.toml`, `.mdt.toml`, or `.config/mdt.toml` to define data and scan \
-				 rules"
-					.to_string(),
-			),
-		);
-	}
-
-	if let Some(error) = &config_error {
-		push_doctor_check(
-			&mut checks,
-			"config_parse",
-			"Config Parse",
-			DoctorStatus::Fail,
-			format!("failed to parse config: {error}"),
-			Some("fix TOML syntax and section structure in the discovered config file".to_string()),
-		);
-	}
-
-	let loaded_data: Result<HashMap<String, serde_json::Value>, String> = match &config {
-		Some(config) if config.data.is_empty() => {
-			push_doctor_check(
-				&mut checks,
-				"data_sources",
-				"Data Sources",
-				DoctorStatus::Pass,
-				"no data namespaces configured".to_string(),
-				None,
-			);
-			Ok(HashMap::new())
-		}
-
-		Some(config) => {
-			match config.load_data(root) {
-				Ok(loaded_data) => {
-					push_doctor_check(
-						&mut checks,
-						"data_sources",
-						"Data Sources",
-						DoctorStatus::Pass,
-						format!("loaded {} namespace(s) successfully", loaded_data.len()),
-						None,
-					);
-					Ok(loaded_data)
-				}
-				Err(error) => {
-					let err_text = error.to_string();
-					push_doctor_check(
-						&mut checks,
-						"data_sources",
-						"Data Sources",
-						DoctorStatus::Fail,
-						format!("failed to load configured data sources: {err_text}"),
-						Some(
-							"verify data file paths, script commands, formats, and parse validity \
-							 for each [data] namespace"
-								.to_string(),
-						),
-					);
-					Err(err_text)
-				}
-			}
-		}
-		None => {
-			push_doctor_check(
-				&mut checks,
-				"data_sources",
-				"Data Sources",
-				DoctorStatus::Skip,
-				"skipped because no valid config was loaded".to_string(),
-				Some("add a config file to enable explicit data source validation".to_string()),
-			);
-			Ok(HashMap::new())
-		}
-	};
+	let loaded_data = add_config_and_data_checks(
+		&mut checks,
+		root,
+		config_path.as_deref(),
+		config.as_ref(),
+		config_error.as_ref(),
+	);
 
 	let template_paths: &[PathBuf] = config
 		.as_ref()
 		.map_or(&[], |cfg| cfg.templates.paths.as_slice());
-
-	if template_paths
-		.iter()
-		.any(|path| is_canonical_template_dir(path))
-	{
-		push_doctor_check(
-			&mut checks,
-			"template_layout",
-			"Template Layout",
-			DoctorStatus::Pass,
-			"using canonical `.templates/` layout".to_string(),
-			None,
-		);
-	} else if root.join(".templates").is_dir() {
-		push_doctor_check(
-			&mut checks,
-			"template_layout",
-			"Template Layout",
-			DoctorStatus::Pass,
-			"found `.templates/` directory".to_string(),
-			None,
-		);
-	} else if !template_paths.is_empty() {
-		let configured = template_paths
-			.iter()
-			.map(display_path)
-			.collect::<Vec<_>>()
-			.join(", ");
-		push_doctor_check(
-			&mut checks,
-			"template_layout",
-			"Template Layout",
-			DoctorStatus::Warn,
-			format!("configured template directories: {configured}"),
-			Some("prefer `.templates/` as the canonical location for template files".to_string()),
-		);
-	} else if root.join("templates").is_dir() {
-		push_doctor_check(
-			&mut checks,
-			"template_layout",
-			"Template Layout",
-			DoctorStatus::Warn,
-			"using legacy `templates/` directory".to_string(),
-			Some("consider moving templates to `.templates/` for consistency".to_string()),
-		);
-	} else {
-		push_doctor_check(
-			&mut checks,
-			"template_layout",
-			"Template Layout",
-			DoctorStatus::Pass,
-			"using default template discovery (`*.t.md`)".to_string(),
-			None,
-		);
-	}
+	add_template_layout_check(&mut checks, root, template_paths);
 
 	let mut scan_options = ScanOptions::from_config(config.as_ref());
 	scan_options.remote_options = remote_options;
@@ -590,62 +523,7 @@ pub fn doctor_report_with_remote_options(
 	let sync_check_result = match scan_result {
 		Ok(project) => {
 			if let Some(cfg) = config.as_ref() {
-				let remote_namespaces: Vec<_> = cfg
-					.templates
-					.namespaces
-					.iter()
-					.filter(|(_, src)| src.is_remote())
-					.collect();
-				if !remote_namespaces.is_empty() {
-					let locked = crate::remote::load_lockfile(root).ok().flatten();
-					let unlocked: Vec<&str> = remote_namespaces
-						.iter()
-						.filter_map(|(ns, src)| {
-							let pinned_in_config = match src {
-								crate::config::TemplateNamespaceSource::Git(g) => g.rev.is_some(),
-								crate::config::TemplateNamespaceSource::Url(u) => {
-									u.sha256.is_some()
-								}
-								_ => true,
-							};
-							let pinned_in_lock = locked
-								.as_ref()
-								.is_some_and(|l| l.namespaces.contains_key(ns.as_str()));
-							(!pinned_in_config && !pinned_in_lock).then_some(ns.as_str())
-						})
-						.collect();
-					if unlocked.is_empty() {
-						push_doctor_check(
-							&mut checks,
-							"remote_templates",
-							"Remote Templates",
-							DoctorStatus::Pass,
-							format!(
-								"{} remote template namespace(s) cached and pinned",
-								remote_namespaces.len()
-							),
-							None,
-						);
-					} else {
-						push_doctor_check(
-							&mut checks,
-							"remote_templates",
-							"Remote Templates",
-							DoctorStatus::Warn,
-							format!(
-								"{} remote template namespace(s) cached, {} unpinned: {}",
-								remote_namespaces.len(),
-								unlocked.len(),
-								unlocked.join(", ")
-							),
-							Some(
-								"run `mdt fetch` to pin resolved commits/checksums in `mdt.lock`, \
-								 or set `rev`/`sha256` in mdt.toml"
-									.to_string(),
-							),
-						);
-					}
-				}
+				add_remote_templates_check(&mut checks, root, cfg);
 			}
 
 			match (config_error, loaded_data) {
@@ -673,217 +551,17 @@ pub fn doctor_report_with_remote_options(
 			}
 		}
 		Err(error) => {
-			let err_text = error.to_string();
-			match error {
-				crate::MdtError::DuplicateProvider {
-					name,
-					first_file,
-					second_file,
-				} => {
-					push_doctor_check(
-						&mut checks,
-						"duplicate_providers",
-						"Duplicate Providers",
-						DoctorStatus::Fail,
-						format!(
-							"provider `{name}` is declared in `{first_file}` and `{second_file}`"
-						),
-						Some(
-							"rename one provider to a unique name or mount its directory under \
-							 `[templates.namespaces]` in mdt.toml"
-								.to_string(),
-						),
-					);
-				}
-				other => {
-					push_doctor_check(
-						&mut checks,
-						"project_scan",
-						"Project Scan",
-						DoctorStatus::Fail,
-						format!("project scan failed: {other}"),
-						Some("fix scan/config errors first, then rerun `mdt doctor`".to_string()),
-					);
-				}
-			}
-
-			for (id, title) in [
-				("orphan_consumers", "Orphan Consumers"),
-				("unused_providers", "Unused Providers"),
-				("parser_diagnostics", "Parser Diagnostics"),
-			] {
-				push_doctor_check(
-					&mut checks,
-					id,
-					title,
-					DoctorStatus::Skip,
-					"skipped because project scan did not complete".to_string(),
-					None,
-				);
-			}
-
-			match config_error {
-				Some(err) => Err(err.to_string()),
-				None => Err(err_text),
-			}
+			let err_text = add_scan_failure_checks(&mut checks, error);
+			Err(config_error.map_or(err_text, |err| err.to_string()))
 		}
 	};
 
 	add_sync_check(&mut checks, root, sync_check_result);
 
 	let cache = cache_inspection.unwrap_or_else(|| inspect_project_cache(root, &scan_options));
-
-	if !cache.artifact.exists {
-		push_doctor_check(
-			&mut checks,
-			"cache_artifact",
-			"Cache Artifact",
-			DoctorStatus::Warn,
-			format!("cache artifact not found at {}", display_path(&cache.path)),
-			Some(
-				"run `mdt check` or `mdt info` to trigger a scan and write the cache artifact"
-					.to_string(),
-			),
-		);
-	} else if !cache.artifact.readable {
-		push_doctor_check(
-			&mut checks,
-			"cache_artifact",
-			"Cache Artifact",
-			DoctorStatus::Fail,
-			format!(
-				"cache artifact exists but is not readable: {}",
-				display_path(&cache.path)
-			),
-			Some("verify filesystem permissions for `.mdt/cache/`".to_string()),
-		);
-	} else if !cache.artifact.valid {
-		let schema = cache
-			.schema_version
-			.map_or_else(|| "unknown".to_string(), |version| version.to_string());
-		push_doctor_check(
-			&mut checks,
-			"cache_artifact",
-			"Cache Artifact",
-			DoctorStatus::Fail,
-			format!("cache artifact is invalid for current schema (found version {schema})"),
-			Some(
-				"remove `.mdt/cache/index-v2.json` and rerun `mdt check` to rebuild clean cache \
-				 metadata"
-					.to_string(),
-			),
-		);
-	} else if !cache.compatibility.project_key_matches {
-		push_doctor_check(
-			&mut checks,
-			"cache_artifact",
-			"Cache Artifact",
-			DoctorStatus::Warn,
-			"cache artifact is readable but keyed for different scan options".to_string(),
-			Some(
-				"this is normal after config changes; rerun scans with stable options to rebuild \
-				 cache history"
-					.to_string(),
-			),
-		);
-	} else {
-		push_doctor_check(
-			&mut checks,
-			"cache_artifact",
-			"Cache Artifact",
-			DoctorStatus::Pass,
-			format!(
-				"cache artifact is readable and valid at {}",
-				display_path(&cache.path)
-			),
-			None,
-		);
-	}
-
-	let hash_mode_message = if cache.compatibility.hash_verification_enabled {
-		"content-hash verification enabled (`MDT_CACHE_VERIFY_HASH` set)".to_string()
-	} else {
-		"content-hash verification disabled (mtime + size fingerprints only)".to_string()
-	};
-
-	push_doctor_check(
-		&mut checks,
-		"cache_hash_mode",
-		"Cache Hash Mode",
-		DoctorStatus::Pass,
-		hash_mode_message,
-		Some(cache_hash_mode_hint(
-			cache.compatibility.hash_verification_enabled,
-		)),
-	);
-
-	if let Some(telemetry) = &cache.telemetry {
-		let total_files = telemetry
-			.reused_file_count_total
-			.saturating_add(telemetry.reparsed_file_count_total);
-
-		if telemetry.scan_count < 3 || total_files == 0 {
-			push_doctor_check(
-				&mut checks,
-				"cache_efficiency",
-				"Cache Efficiency",
-				DoctorStatus::Skip,
-				"insufficient history for trend analysis (need at least 3 scans)".to_string(),
-				None,
-			);
-		} else {
-			let reparse_rate =
-				ratio_percent_string(telemetry.reparsed_file_count_total, total_files);
-
-			if telemetry.reparsed_file_count_total
-				> telemetry.reused_file_count_total.saturating_mul(3)
-			{
-				push_doctor_check(
-					&mut checks,
-					"cache_efficiency",
-					"Cache Efficiency",
-					DoctorStatus::Warn,
-					format!(
-						"high reparse trend: {} reparsed vs {} reused ({reparse_rate} reparsed)",
-						telemetry.reparsed_file_count_total, telemetry.reused_file_count_total
-					),
-					Some(cache_hash_mode_hint(
-						cache.compatibility.hash_verification_enabled,
-					)),
-				);
-			} else {
-				let reuse_rate =
-					ratio_percent_string(telemetry.reused_file_count_total, total_files);
-				push_doctor_check(
-					&mut checks,
-					"cache_efficiency",
-					"Cache Efficiency",
-					DoctorStatus::Pass,
-					format!(
-						"healthy cache trend: {} reused vs {} reparsed ({reuse_rate} reused)",
-						telemetry.reused_file_count_total, telemetry.reparsed_file_count_total
-					),
-					None,
-				);
-			}
-		}
-	} else {
-		push_doctor_check(
-			&mut checks,
-			"cache_efficiency",
-			"Cache Efficiency",
-			DoctorStatus::Skip,
-			"cache telemetry unavailable".to_string(),
-			Some(
-				"ensure cache artifact is valid, then run `mdt info` or `mdt check` a few times \
-				 to gather telemetry"
-					.to_string(),
-			),
-		);
-	}
+	add_cache_checks(&mut checks, &cache);
 
 	let mut summary = DoctorSummary::default();
-
 	for check in &checks {
 		match check.status {
 			DoctorStatus::Pass => summary.pass += 1,
@@ -900,6 +578,435 @@ pub fn doctor_report_with_remote_options(
 	}
 }
 
+fn add_config_and_data_checks(
+	checks: &mut Vec<DoctorCheck>,
+	root: &Path,
+	config_path: Option<&Path>,
+	config: Option<&MdtConfig>,
+	config_error: Option<&MdtError>,
+) -> Result<HashMap<String, serde_json::Value>, String> {
+	let (status, message, hint) = match config_path {
+		Some(path) => {
+			(
+				DoctorStatus::Pass,
+				Cow::Owned(format!("resolved config at {}", display_path(path))),
+				None,
+			)
+		}
+		None => {
+			(
+				DoctorStatus::Warn,
+				Cow::Borrowed("no config file found (using defaults)"),
+				Some(
+					"create `mdt.toml`, `.mdt.toml`, or `.config/mdt.toml` to define data and \
+					 scan rules",
+				),
+			)
+		}
+	};
+	push_check(
+		checks,
+		"config_discovery",
+		"Config Discovery",
+		status,
+		message,
+		hint,
+	);
+
+	if let Some(error) = config_error {
+		push_check(
+			checks,
+			"config_parse",
+			"Config Parse",
+			DoctorStatus::Fail,
+			Cow::Owned(format!("failed to parse config: {error}")),
+			Some("fix TOML syntax and section structure in the discovered config file"),
+		);
+	}
+
+	let (status, message, hint, result) = match config {
+		Some(config) if config.data.is_empty() => {
+			(
+				DoctorStatus::Pass,
+				Cow::Borrowed("no data namespaces configured"),
+				None,
+				Ok(HashMap::new()),
+			)
+		}
+		Some(config) => {
+			match config.load_data(root) {
+				Ok(loaded_data) => {
+					let count = loaded_data.len();
+					(
+						DoctorStatus::Pass,
+						Cow::Owned(format!("loaded {count} namespace(s) successfully")),
+						None,
+						Ok(loaded_data),
+					)
+				}
+				Err(error) => {
+					let err_text = error.to_string();
+					(
+						DoctorStatus::Fail,
+						Cow::Owned(format!(
+							"failed to load configured data sources: {err_text}"
+						)),
+						Some(
+							"verify data file paths, script commands, formats, and parse validity \
+							 for each [data] namespace",
+						),
+						Err(err_text),
+					)
+				}
+			}
+		}
+		None => {
+			(
+				DoctorStatus::Skip,
+				Cow::Borrowed("skipped because no valid config was loaded"),
+				Some("add a config file to enable explicit data source validation"),
+				Ok(HashMap::new()),
+			)
+		}
+	};
+	push_check(
+		checks,
+		"data_sources",
+		"Data Sources",
+		status,
+		message,
+		hint,
+	);
+	result
+}
+
+fn add_template_layout_check(
+	checks: &mut Vec<DoctorCheck>,
+	root: &Path,
+	template_paths: &[PathBuf],
+) {
+	let (status, message, hint) = if template_paths
+		.iter()
+		.any(|path| is_canonical_template_dir(path))
+	{
+		(
+			DoctorStatus::Pass,
+			Cow::Borrowed("using canonical `.templates/` layout"),
+			None,
+		)
+	} else if root.join(".templates").is_dir() {
+		(
+			DoctorStatus::Pass,
+			Cow::Borrowed("found `.templates/` directory"),
+			None,
+		)
+	} else if !template_paths.is_empty() {
+		let configured = template_paths
+			.iter()
+			.map(display_path)
+			.collect::<Vec<_>>()
+			.join(", ");
+		(
+			DoctorStatus::Warn,
+			Cow::Owned(format!("configured template directories: {configured}")),
+			Some("prefer `.templates/` as the canonical location for template files"),
+		)
+	} else if root.join("templates").is_dir() {
+		(
+			DoctorStatus::Warn,
+			Cow::Borrowed("using legacy `templates/` directory"),
+			Some("consider moving templates to `.templates/` for consistency"),
+		)
+	} else {
+		(
+			DoctorStatus::Pass,
+			Cow::Borrowed("using default template discovery (`*.t.md`)"),
+			None,
+		)
+	};
+	push_check(
+		checks,
+		"template_layout",
+		"Template Layout",
+		status,
+		message,
+		hint,
+	);
+}
+
+fn add_remote_templates_check(checks: &mut Vec<DoctorCheck>, root: &Path, cfg: &MdtConfig) {
+	let remote_namespaces: Vec<_> = cfg
+		.templates
+		.namespaces
+		.iter()
+		.filter(|(_, src)| src.is_remote())
+		.collect();
+	if remote_namespaces.is_empty() {
+		return;
+	}
+
+	let locked = crate::remote::load_lockfile(root).ok().flatten();
+	let unlocked: Vec<&str> = remote_namespaces
+		.iter()
+		.filter_map(|(ns, src)| {
+			let pinned_in_config = match src {
+				crate::config::TemplateNamespaceSource::Git(g) => g.rev.is_some(),
+				crate::config::TemplateNamespaceSource::Url(u) => u.sha256.is_some(),
+				_ => true,
+			};
+			let pinned_in_lock = locked
+				.as_ref()
+				.is_some_and(|l| l.namespaces.contains_key(ns.as_str()));
+			(!pinned_in_config && !pinned_in_lock).then_some(ns.as_str())
+		})
+		.collect();
+
+	let (status, message, hint) = if unlocked.is_empty() {
+		(
+			DoctorStatus::Pass,
+			Cow::Owned(format!(
+				"{} remote template namespace(s) cached and pinned",
+				remote_namespaces.len()
+			)),
+			None,
+		)
+	} else {
+		(
+			DoctorStatus::Warn,
+			Cow::Owned(format!(
+				"{} remote template namespace(s) cached, {} unpinned: {}",
+				remote_namespaces.len(),
+				unlocked.len(),
+				unlocked.join(", ")
+			)),
+			Some(
+				"run `mdt fetch` to pin resolved commits/checksums in `mdt.lock`, or set \
+				 `rev`/`sha256` in mdt.toml",
+			),
+		)
+	};
+	push_check(
+		checks,
+		"remote_templates",
+		"Remote Templates",
+		status,
+		message,
+		hint,
+	);
+}
+
+#[cold]
+#[inline(never)]
+fn add_scan_failure_checks(checks: &mut Vec<DoctorCheck>, error: MdtError) -> String {
+	let err_text = error.to_string();
+	let (id, title, message, hint) = match error {
+		MdtError::DuplicateProvider {
+			name,
+			first_file,
+			second_file,
+		} => {
+			(
+				"duplicate_providers",
+				"Duplicate Providers",
+				format!("provider `{name}` is declared in `{first_file}` and `{second_file}`"),
+				"rename one provider to a unique name or mount its directory under \
+				 `[templates.namespaces]` in mdt.toml",
+			)
+		}
+		other => {
+			(
+				"project_scan",
+				"Project Scan",
+				format!("project scan failed: {other}"),
+				"fix scan/config errors first, then rerun `mdt doctor`",
+			)
+		}
+	};
+	push_check(
+		checks,
+		id,
+		title,
+		DoctorStatus::Fail,
+		Cow::Owned(message),
+		Some(hint),
+	);
+
+	for (skip_id, skip_title) in [
+		("orphan_consumers", "Orphan Consumers"),
+		("unused_providers", "Unused Providers"),
+		("parser_diagnostics", "Parser Diagnostics"),
+	] {
+		push_check(
+			checks,
+			skip_id,
+			skip_title,
+			DoctorStatus::Skip,
+			Cow::Borrowed("skipped because project scan did not complete"),
+			None,
+		);
+	}
+
+	err_text
+}
+
+fn add_cache_checks(checks: &mut Vec<DoctorCheck>, cache: &ProjectCacheInspection) {
+	let (status, message, hint) = if !cache.artifact.exists {
+		(
+			DoctorStatus::Warn,
+			Cow::Owned(format!(
+				"cache artifact not found at {}",
+				display_path(&cache.path)
+			)),
+			Some("run `mdt check` or `mdt info` to trigger a scan and write the cache artifact"),
+		)
+	} else if !cache.artifact.readable {
+		(
+			DoctorStatus::Fail,
+			Cow::Owned(format!(
+				"cache artifact exists but is not readable: {}",
+				display_path(&cache.path)
+			)),
+			Some("verify filesystem permissions for `.mdt/cache/`"),
+		)
+	} else if !cache.artifact.valid {
+		let msg = match cache.schema_version {
+			Some(version) => {
+				Cow::Owned(format!(
+					"cache artifact is invalid for current schema (found version {version})"
+				))
+			}
+			None => {
+				Cow::Borrowed(
+					"cache artifact is invalid for current schema (found version unknown)",
+				)
+			}
+		};
+		(
+			DoctorStatus::Fail,
+			msg,
+			Some(
+				"remove `.mdt/cache/index-v2.json` and rerun `mdt check` to rebuild clean cache \
+				 metadata",
+			),
+		)
+	} else if !cache.compatibility.project_key_matches {
+		(
+			DoctorStatus::Warn,
+			Cow::Borrowed("cache artifact is readable but keyed for different scan options"),
+			Some(
+				"this is normal after config changes; rerun scans with stable options to rebuild \
+				 cache history",
+			),
+		)
+	} else {
+		(
+			DoctorStatus::Pass,
+			Cow::Owned(format!(
+				"cache artifact is readable and valid at {}",
+				display_path(&cache.path)
+			)),
+			None,
+		)
+	};
+	push_check(
+		checks,
+		"cache_artifact",
+		"Cache Artifact",
+		status,
+		message,
+		hint,
+	);
+
+	let hash_hint = cache_hash_mode_hint_str(cache.compatibility.hash_verification_enabled);
+	let hash_mode_message = if cache.compatibility.hash_verification_enabled {
+		"content-hash verification enabled (`MDT_CACHE_VERIFY_HASH` set)"
+	} else {
+		"content-hash verification disabled (mtime + size fingerprints only)"
+	};
+	push_check(
+		checks,
+		"cache_hash_mode",
+		"Cache Hash Mode",
+		DoctorStatus::Pass,
+		Cow::Borrowed(hash_mode_message),
+		Some(hash_hint),
+	);
+
+	let (status, message, hint) = match &cache.telemetry {
+		None => {
+			(
+				DoctorStatus::Skip,
+				Cow::Borrowed("cache telemetry unavailable"),
+				Some(
+					"ensure cache artifact is valid, then run `mdt info` or `mdt check` a few \
+					 times to gather telemetry",
+				),
+			)
+		}
+		Some(telemetry) => {
+			let total_files = telemetry
+				.reused_file_count_total
+				.saturating_add(telemetry.reparsed_file_count_total);
+			if telemetry.scan_count < 3 || total_files == 0 {
+				(
+					DoctorStatus::Skip,
+					Cow::Borrowed(
+						"insufficient history for trend analysis (need at least 3 scans)",
+					),
+					None,
+				)
+			} else if telemetry.reparsed_file_count_total
+				> telemetry.reused_file_count_total.saturating_mul(3)
+			{
+				let reparse_rate =
+					ratio_percent_string(telemetry.reparsed_file_count_total, total_files);
+				(
+					DoctorStatus::Warn,
+					Cow::Owned(format!(
+						"high reparse trend: {} reparsed vs {} reused ({reparse_rate} reparsed)",
+						telemetry.reparsed_file_count_total, telemetry.reused_file_count_total
+					)),
+					Some(hash_hint),
+				)
+			} else {
+				let reuse_rate =
+					ratio_percent_string(telemetry.reused_file_count_total, total_files);
+				(
+					DoctorStatus::Pass,
+					Cow::Owned(format!(
+						"healthy cache trend: {} reused vs {} reparsed ({reuse_rate} reused)",
+						telemetry.reused_file_count_total, telemetry.reparsed_file_count_total
+					)),
+					None,
+				)
+			}
+		}
+	};
+	push_check(
+		checks,
+		"cache_efficiency",
+		"Cache Efficiency",
+		status,
+		message,
+		hint,
+	);
+}
+
+type OrphanSummaryItem<'a> = (&'a Path, usize, usize, &'a str, Option<&'a [String]>);
+
+/// Keep up to 5 smallest orphans in stable `(file, line)` order without
+/// allocating or sorting the full orphan list.
+fn push_top_orphan<'a>(top: &mut Vec<OrphanSummaryItem<'a>>, entry: OrphanSummaryItem<'a>) {
+	let pos = top
+		.iter()
+		.take_while(|item| (item.0, item.1) <= (entry.0, entry.1))
+		.count();
+	if pos < 5 {
+		top.insert(pos, entry);
+		top.truncate(5);
+	}
+}
+
 /// Checks that only need the scanned blocks: provider uniqueness, orphan
 /// consumers, unused providers, and parser diagnostics.
 ///
@@ -907,22 +1014,23 @@ pub fn doctor_report_with_remote_options(
 /// counts (and orphan consumers when `precomputed_orphans` is `None`).
 fn add_block_checks(
 	checks: &mut Vec<DoctorCheck>,
-	project: &crate::project::Project,
+	project: &Project,
 	root: &Path,
 	options: &ValidationOptions,
 	precomputed_orphans: Option<&[OrphanConsumer]>,
 ) {
-	push_doctor_check(
+	push_check(
 		checks,
 		"duplicate_providers",
 		"Duplicate Providers",
 		DoctorStatus::Pass,
-		"provider names are unique".to_string(),
+		Cow::Borrowed("provider names are unique"),
 		None,
 	);
 
 	let mut referenced_providers: HashSet<&str> = HashSet::with_capacity(project.providers.len());
-	let mut scanned_orphans: Vec<&ConsumerEntry> = Vec::new();
+	let mut orphan_total = 0usize;
+	let mut top_orphans: Vec<OrphanSummaryItem<'_>> = Vec::new();
 	for consumer in &project.consumers {
 		if consumer.block.r#type != BlockType::Consumer {
 			continue;
@@ -931,79 +1039,71 @@ fn add_block_checks(
 		if project.providers.contains_key(name) {
 			referenced_providers.insert(name);
 		} else if precomputed_orphans.is_none() {
-			scanned_orphans.push(consumer);
+			orphan_total += 1;
+			let start = &consumer.block.opening.start;
+			push_top_orphan(
+				&mut top_orphans,
+				(
+					consumer.file.as_path(),
+					start.line,
+					start.column,
+					name,
+					None,
+				),
+			);
 		}
 	}
 
-	let (orphan_total, described): (usize, Vec<String>) = if let Some(orphans) = precomputed_orphans
-	{
-		if orphans.is_empty() {
-			(0, Vec::new())
-		} else {
-			let mut sorted: Vec<&OrphanConsumer> = orphans.iter().collect();
-			sorted.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-			let described = sorted
-				.iter()
-				.take(5)
-				.map(|orphan| {
-					let location = format!(
-						"{}:{}:{}",
-						relative_display_path(&orphan.file, root),
-						orphan.line,
-						orphan.column
-					);
-					orphan_description(&orphan.block_name, &location, &orphan.suggestions)
-				})
-				.collect();
-			(sorted.len(), described)
+	if let Some(orphans) = precomputed_orphans {
+		orphan_total = orphans.len();
+		for orphan in orphans {
+			push_top_orphan(
+				&mut top_orphans,
+				(
+					orphan.file.as_path(),
+					orphan.line,
+					orphan.column,
+					orphan.block_name.as_str(),
+					Some(orphan.suggestions.as_slice()),
+				),
+			);
 		}
-	} else if scanned_orphans.is_empty() {
-		(0, Vec::new())
-	} else {
-		scanned_orphans.sort_by(|a, b| {
-			(&a.file, a.block.opening.start.line).cmp(&(&b.file, b.block.opening.start.line))
-		});
-		let described = scanned_orphans
-			.iter()
-			.take(5)
-			.map(|consumer| {
-				let suggestions: Vec<String> = suggest_similar_provider_names(
-					&consumer.block.name,
-					project.providers.keys().map(String::as_str),
-				)
-				.into_iter()
-				.map(str::to_string)
-				.collect();
-				let location = format!(
-					"{}:{}:{}",
-					relative_display_path(&consumer.file, root),
-					consumer.block.opening.start.line,
-					consumer.block.opening.start.column
-				);
-				orphan_description(&consumer.block.name, &location, &suggestions)
-			})
-			.collect();
-		(scanned_orphans.len(), described)
-	};
+	}
 
-	if orphan_total == 0 {
-		push_doctor_check(
-			checks,
-			"orphan_consumers",
-			"Orphan Consumers",
+	let (status, message, hint) = if orphan_total == 0 {
+		(
 			DoctorStatus::Pass,
-			"every consumer block has a provider".to_string(),
+			Cow::Borrowed("every consumer block has a provider"),
 			None,
-		);
+		)
 	} else {
+		let described: Vec<String> = top_orphans
+			.into_iter()
+			.map(
+				|(file, line, column, block_name, precomputed_suggestions)| {
+					let location = format!("{}:{line}:{column}", relative_display_path(file, root));
+					if let Some(suggestions) = precomputed_suggestions {
+						orphan_description(block_name, &location, suggestions)
+					} else {
+						let suggestions: Vec<String> = suggest_similar_provider_names(
+							block_name,
+							project.providers.keys().map(String::as_str),
+						)
+						.into_iter()
+						.map(str::to_string)
+						.collect();
+						orphan_description(block_name, &location, &suggestions)
+					}
+				},
+			)
+			.collect();
 		let more = orphan_total.saturating_sub(described.len());
-		let mut message = format!(
+		let mut msg = format!(
 			"{orphan_total} consumer block(s) have no provider: {}",
 			described.join("; ")
 		);
-
 		if more > 0 {
-			message = format!("{message}; and {more} more");
+			let _ = write!(msg, "; and {more} more");
 		}
 		let hint = if project.providers.is_empty() {
 			"no providers were found at all: mdt only reads providers from `*.t.md` files, so \
@@ -1011,96 +1111,100 @@ fn add_block_checks(
 		} else {
 			"rename the consumers to match a provider, or define the providers in `*.t.md` files"
 		};
-
-		push_doctor_check(
-			checks,
-			"orphan_consumers",
-			"Orphan Consumers",
-			DoctorStatus::Fail,
-			message,
-			Some(hint.to_string()),
-		);
-	}
+		(DoctorStatus::Fail, Cow::Owned(msg), Some(hint))
+	};
+	push_check(
+		checks,
+		"orphan_consumers",
+		"Orphan Consumers",
+		status,
+		message,
+		hint,
+	);
 
 	let unused_provider_count = project
 		.providers
 		.len()
 		.saturating_sub(referenced_providers.len());
 
-	if unused_provider_count == 0 {
-		push_doctor_check(
-			checks,
-			"unused_providers",
-			"Unused Providers",
+	let (status, message, hint) = if unused_provider_count == 0 {
+		(
 			DoctorStatus::Pass,
-			"all providers have at least one consumer".to_string(),
+			Cow::Borrowed("all providers have at least one consumer"),
 			None,
-		);
+		)
 	} else {
-		push_doctor_check(
-			checks,
-			"unused_providers",
-			"Unused Providers",
+		(
 			DoctorStatus::Warn,
-			format!("found {unused_provider_count} unused provider block(s)"),
-			Some(
-				"reuse existing providers from consumer blocks or remove dead templates"
-					.to_string(),
-			),
-		);
+			Cow::Owned(format!(
+				"found {unused_provider_count} unused provider block(s)"
+			)),
+			Some("reuse existing providers from consumer blocks or remove dead templates"),
+		)
+	};
+	push_check(
+		checks,
+		"unused_providers",
+		"Unused Providers",
+		status,
+		message,
+		hint,
+	);
+
+	// Unused providers have their own check above. Find counts and the first
+	// error (or first warning if there are no errors) in one pass.
+	let mut errors = 0usize;
+	let mut warnings = 0usize;
+	let mut first_error = None;
+	let mut first_warning = None;
+	for diag in &project.diagnostics {
+		if matches!(diag.kind, DiagnosticKind::UnusedProvider { .. }) || diag.is_ignored(options) {
+			continue;
+		}
+		if diag.is_error(options) {
+			errors += 1;
+			if first_error.is_none() {
+				first_error = Some(diag);
+			}
+		} else {
+			warnings += 1;
+			if first_warning.is_none() {
+				first_warning = Some(diag);
+			}
+		}
 	}
 
-	// Unused providers have their own check above.
-	let mut diagnostics: Vec<&crate::project::ProjectDiagnostic> = project
-		.diagnostics
-		.iter()
-		.filter(|diag| !matches!(diag.kind, DiagnosticKind::UnusedProvider { .. }))
-		.filter(|diag| !diag.is_ignored(options))
-		.collect();
-	diagnostics.sort_by_key(|diag| !diag.is_error(options));
-	let errors = diagnostics
-		.iter()
-		.filter(|diag| diag.is_error(options))
-		.count();
-	let warnings = diagnostics.len() - errors;
-	let Some(first) = diagnostics.first() else {
-		push_doctor_check(
+	let Some(first) = first_error.or(first_warning) else {
+		push_check(
 			checks,
 			"parser_diagnostics",
 			"Parser Diagnostics",
 			DoctorStatus::Pass,
-			"no parser diagnostics found".to_string(),
+			Cow::Borrowed("no parser diagnostics found"),
 			None,
 		);
-
 		return;
 	};
-	let first_description = format!(
-		"{}:{}:{} {}",
-		relative_display_path(&first.file, root),
-		first.line,
-		first.column,
-		first.message()
-	);
 
 	let status = if errors > 0 {
 		DoctorStatus::Fail
 	} else {
 		DoctorStatus::Warn
 	};
-
 	let help = diagnostic_help(&first.kind);
 	push_doctor_check(
 		checks,
 		"parser_diagnostics",
 		"Parser Diagnostics",
 		status,
-		format!("{errors} error(s), {warnings} warning(s); first: {first_description}"),
-		Some(if help.is_empty() {
-			"run `mdt check` to see every diagnostic with its location".to_string()
-		} else {
-			format!("{help}. Run `mdt check` to see every diagnostic")
-		}),
+		format!(
+			"{errors} error(s), {warnings} warning(s); first: {}:{}:{} {}",
+			relative_display_path(&first.file, root),
+			first.line,
+			first.column,
+			first.message()
+		),
+		Some(format!("{help}. Run `mdt check` to see every diagnostic")),
 	);
 }
 
@@ -1110,59 +1214,56 @@ fn add_sync_check(
 	root: &Path,
 	result: Result<crate::CheckResult, String>,
 ) {
-	let result = match result {
-		Ok(result) => result,
+	let (status, message, hint) = match result {
 		Err(error) => {
-			push_doctor_check(
-				checks,
-				"consumer_sync",
-				"Consumer Sync",
+			(
 				DoctorStatus::Skip,
-				format!("skipped because the project could not be rendered: {error}"),
+				Cow::Owned(format!(
+					"skipped because the project could not be rendered: {error}"
+				)),
 				None,
-			);
-			return;
+			)
+		}
+		Ok(result) => {
+			if let Some(error) = sorted_render_errors(&result, root).first() {
+				(
+					DoctorStatus::Fail,
+					Cow::Owned(format!(
+						"{} render error(s); first: block `{}` at {}:{}:{}: {}",
+						result.render_errors.len(),
+						error.block_name,
+						relative_display_path(&error.file, root),
+						error.line,
+						error.column,
+						error.message
+					)),
+					Some("fix the provider template, then run `mdt update`"),
+				)
+			} else if !result.stale.is_empty() || !result.stale_files.is_empty() {
+				(
+					DoctorStatus::Warn,
+					Cow::Owned(format!(
+						"{} stale consumer block(s), {} stale formatted file(s)",
+						result.stale.len(),
+						result.stale_files.len()
+					)),
+					Some("run `mdt update`, then `mdt check`"),
+				)
+			} else {
+				(
+					DoctorStatus::Pass,
+					Cow::Borrowed("every linked consumer renders and is up to date"),
+					None,
+				)
+			}
 		}
 	};
-
-	if let Some(error) = sorted_render_errors(&result, root).first() {
-		push_doctor_check(
-			checks,
-			"consumer_sync",
-			"Consumer Sync",
-			DoctorStatus::Fail,
-			format!(
-				"{} render error(s); first: block `{}` at {}:{}:{}: {}",
-				result.render_errors.len(),
-				error.block_name,
-				relative_display_path(&error.file, root),
-				error.line,
-				error.column,
-				error.message
-			),
-			Some("fix the provider template, then run `mdt update`".to_string()),
-		);
-	} else if !result.stale.is_empty() || !result.stale_files.is_empty() {
-		push_doctor_check(
-			checks,
-			"consumer_sync",
-			"Consumer Sync",
-			DoctorStatus::Warn,
-			format!(
-				"{} stale consumer block(s), {} stale formatted file(s)",
-				result.stale.len(),
-				result.stale_files.len()
-			),
-			Some("run `mdt update`, then `mdt check`".to_string()),
-		);
-	} else {
-		push_doctor_check(
-			checks,
-			"consumer_sync",
-			"Consumer Sync",
-			DoctorStatus::Pass,
-			"every linked consumer renders and is up to date".to_string(),
-			None,
-		);
-	}
+	push_check(
+		checks,
+		"consumer_sync",
+		"Consumer Sync",
+		status,
+		message,
+		hint,
+	);
 }

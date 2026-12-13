@@ -46,7 +46,7 @@ npm install acme-http
 
 ### Inline blocks
 
-Inline blocks render their first argument as a minijinja template with the `[data]` context — no provider needed.
+Inline blocks render their first argument as a Jinja template with the `[data]` context — no provider needed.
 
 ```markdown
 Install version <!-- {~version:"{{ pkg.version }}"} -->0.0.0<!-- {/version} --> today.
@@ -166,7 +166,7 @@ version = { command = "cat VERSION", format = "text", watch = ["VERSION"] } # sc
 - **Text** sources are one string with one trailing newline removed (like shell `$(...)`).
 - TOML and KDL integers stay integers (`8080`). Repeated KDL nodes with the same name become an array.
 - **Scripts** run from the project root with `sh -c`. With `watch`, output is cached in `.mdt/cache/data-v1.json` until a watched file changes — only while every `watch` entry is an existing file (a typo, glob, or directory disables caching). Without `watch`, the script runs on every command.
-- Providers render with [minijinja](https://docs.rs/minijinja) when `[data]`, namespace `vars`, or block arguments are present: variables, `{% if %}`, `{% for %}`, and built-in filters (`upper`, `lower`, `title`, `trim`, `replace`, `join`, `length`, `default`, ...). There is no `truncate`.
+- Providers render with mdt's built-in Jinja-compatible template engine when `[data]`, namespace `vars`, or block arguments are present: variables, `{% if %}`, `{% for %}`, and built-in filters (`upper`, `lower`, `title`, `trim`, `replace`, `join`, `length`, `default`, ...). There is no `truncate`.
 - Variable precedence inside namespaced providers: project `[data]` (filtered by optional `data` allowlist) < namespace `vars` < consumer block arguments.
 - Once template rendering is active, literal `{{ ... }}` and `{% ... %}` in providers are template syntax. Wrap literal examples in `{% raw %}...{% endraw %}` (for example GitHub Actions `${{ secrets.TOKEN }}`).
 - Undefined variables render as empty strings; `check` and `update` warn about undefined namespaces.

@@ -51,6 +51,7 @@
 //! `mdt assist <generic|claude|cursor|copilot|pi>` prints the exact setup for each client.
 //! <!-- {/mdtMcpOverview} -->
 
+use std::path::Path;
 use std::path::PathBuf;
 
 use mdt_core::project::ValidationOptions;
@@ -121,26 +122,21 @@ impl MdtMcpServer {
 	/// JSON object matching the `initialize` response `result`.
 	#[must_use]
 	pub fn server_info(&self, protocol_version: Option<&str>) -> Value {
-		JsonObj::with_capacity(4)
-			.str(
-				"protocolVersion",
-				protocol_version.unwrap_or(protocol::DEFAULT_PROTOCOL_VERSION),
-			)
-			.set(
-				"capabilities",
-				JsonObj::with_capacity(1)
-					.set("tools", JsonObj::new().build())
-					.build(),
-			)
-			.set(
-				"serverInfo",
-				JsonObj::with_capacity(2)
-					.str("name", "mdt")
-					.str("version", env!("CARGO_PKG_VERSION"))
-					.build(),
-			)
-			.str("instructions", SERVER_INSTRUCTIONS)
-			.build()
+		let mut capabilities = JsonObj::new();
+		capabilities.set("tools", JsonObj::new().build());
+		let mut server_info = JsonObj::new();
+		server_info
+			.str("name", "mdt")
+			.str("version", env!("CARGO_PKG_VERSION"));
+		let mut obj = JsonObj::new();
+		obj.str(
+			"protocolVersion",
+			protocol_version.unwrap_or(protocol::DEFAULT_PROTOCOL_VERSION),
+		)
+		.set("capabilities", capabilities.build())
+		.set("serverInfo", server_info.build())
+		.str("instructions", SERVER_INSTRUCTIONS);
+		obj.build()
 	}
 
 	/// Dispatch a tool call by name with JSON object arguments.
@@ -158,49 +154,47 @@ impl MdtMcpServer {
 	/// Confine `path` to the server root, then run `operation` with the
 	/// resolved project root. A [`ToolError`] becomes an `isError` result for
 	/// `action`.
-	fn run_tool<F>(
+	#[inline(never)]
+	fn run_tool(
 		&self,
 		action: &'static str,
 		path: Option<&str>,
 		requirement: RootRequirement,
-		operation: F,
-	) -> CallToolResult
-	where
-		F: FnOnce(PathBuf) -> Result<CallToolResult, ToolError>,
-	{
-		let root = match confine_root(&self.base_root, path, requirement) {
-			Ok(root) => root,
-			Err(error) => return error.into_result(action),
-		};
-
-		match operation(root) {
+		operation: &mut dyn FnMut(&Path) -> Result<CallToolResult, ToolError>,
+	) -> CallToolResult {
+		match confine_root(&self.base_root, path, requirement).and_then(|root| operation(&root)) {
 			Ok(result) => result,
 			Err(error) => error.into_result(action),
 		}
 	}
 
-	#[inline(never)]
 	pub(crate) fn check(&self, path: Option<&str>, options: &ValidationOptions) -> CallToolResult {
-		self.run_tool("check", path, RootRequirement::ExistingDirectory, |root| {
-			tools::check(&root, options)
-		})
+		self.run_tool(
+			"check",
+			path,
+			RootRequirement::ExistingDirectory,
+			&mut |root| tools::check(root, options),
+		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn doctor(&self, path: Option<&str>, options: &ValidationOptions) -> CallToolResult {
-		self.run_tool("doctor", path, RootRequirement::ExistingDirectory, |root| {
-			Ok(tools::doctor(&root, options))
-		})
+		self.run_tool(
+			"doctor",
+			path,
+			RootRequirement::ExistingDirectory,
+			&mut |root| Ok(tools::doctor(root, options)),
+		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn info(&self, path: Option<&str>) -> CallToolResult {
-		self.run_tool("info", path, RootRequirement::ExistingDirectory, |root| {
-			tools::info(&root, &ValidationOptions::default())
-		})
+		self.run_tool(
+			"info",
+			path,
+			RootRequirement::ExistingDirectory,
+			&mut |root| tools::info(root, &ValidationOptions::default()),
+		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn update(
 		&self,
 		path: Option<&str>,
@@ -208,24 +202,28 @@ impl MdtMcpServer {
 		dry_run: bool,
 		block_names: &[String],
 	) -> CallToolResult {
-		self.run_tool("update", path, RootRequirement::ExistingDirectory, |root| {
-			tools::update(&root, options, dry_run, block_names)
-		})
+		self.run_tool(
+			"update",
+			path,
+			RootRequirement::ExistingDirectory,
+			&mut |root| tools::update(root, options, dry_run, block_names),
+		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn list(
 		&self,
 		path: Option<&str>,
 		options: &ValidationOptions,
 		include_content: bool,
 	) -> CallToolResult {
-		self.run_tool("list", path, RootRequirement::ExistingDirectory, |root| {
-			tools::list(&root, options, include_content)
-		})
+		self.run_tool(
+			"list",
+			path,
+			RootRequirement::ExistingDirectory,
+			&mut |root| tools::list(root, options, include_content),
+		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn find_reuse(
 		&self,
 		path: Option<&str>,
@@ -233,51 +231,41 @@ impl MdtMcpServer {
 		content_query: Option<&str>,
 		limit: usize,
 	) -> CallToolResult {
-		let block_name = non_blank(block_name);
-		let content_query = non_blank(content_query);
-		let limit = limit.clamp(1, 20);
+		let query = tools::ReuseQuery {
+			block_name: non_blank(block_name),
+			content: non_blank(content_query),
+			limit: limit.clamp(1, 20),
+		};
 		self.run_tool(
 			"find_reuse",
 			path,
 			RootRequirement::ExistingDirectory,
-			|root| {
-				tools::find_reuse(
-					&root,
-					&tools::ReuseQuery {
-						block_name,
-						content: content_query,
-						limit,
-					},
-				)
-			},
+			&mut |root| tools::find_reuse(root, &query),
 		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn get_block(&self, path: Option<&str>, block_name: &str) -> CallToolResult {
 		self.run_tool(
 			"get_block",
 			path,
 			RootRequirement::ExistingDirectory,
-			|root| tools::get_block(&root, block_name),
+			&mut |root| tools::get_block(root, block_name),
 		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn preview(&self, path: Option<&str>, block_name: &str) -> CallToolResult {
 		self.run_tool(
 			"preview",
 			path,
 			RootRequirement::ExistingDirectory,
-			|root| tools::preview(&root, block_name),
+			&mut |root| tools::preview(root, block_name),
 		)
 	}
 
-	#[inline(never)]
 	pub(crate) fn init(&self, path: Option<&str>) -> CallToolResult {
 		let base_root = &self.base_root;
-		self.run_tool("init", path, RootRequirement::Creatable, |root| {
-			tools::init(base_root, &root)
+		self.run_tool("init", path, RootRequirement::Creatable, &mut |root| {
+			tools::init(base_root, root)
 		})
 	}
 }

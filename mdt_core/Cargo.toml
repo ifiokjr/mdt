@@ -14,9 +14,7 @@ description = "Core engine for mdt — lexer, parser, scanner, and template engi
 
 [dependencies]
 memchr = { workspace = true, default-features = true }
-minijinja = { workspace = true, default-features = false }
 serde_json = { workspace = true, default-features = true }
-unicode-width = { workspace = true, default-features = false }
 
 [dev-dependencies]
 insta = { workspace = true, default-features = true }

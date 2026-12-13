@@ -28,8 +28,9 @@ const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
 // JSON object builder
 // ---------------------------------------------------------------------------
 
-/// Non-generic helper for building `serde_json::Value::Object` maps without
-/// invoking `serde::Serialize` or `serde_json::to_value`.
+/// Non-generic helper for building `serde_json::Value::Object` maps in place
+/// without invoking `serde::Serialize`, `serde_json::to_value`, or by-value
+/// `Map` copies across chained calls.
 pub(crate) struct JsonObj(Map<String, Value>);
 
 impl JsonObj {
@@ -38,15 +39,46 @@ impl JsonObj {
 	}
 
 	#[inline(never)]
-	pub(crate) fn field(mut self, key: &str, value: Value) -> Self {
+	pub(crate) fn field(&mut self, key: &'static str, value: Value) -> &mut Self {
 		self.0.insert(key.to_string(), value);
 		self
 	}
 
 	#[inline(never)]
-	pub(crate) fn opt_field(mut self, key: &str, value: Option<Value>) -> Self {
+	pub(crate) fn str(&mut self, key: &'static str, value: &str) -> &mut Self {
+		self.field(key, Value::String(value.to_string()))
+	}
+
+	#[inline(never)]
+	pub(crate) fn string(&mut self, key: &'static str, value: String) -> &mut Self {
+		self.field(key, Value::String(value))
+	}
+
+	#[inline(never)]
+	pub(crate) fn u32(&mut self, key: &'static str, value: u32) -> &mut Self {
+		self.field(key, Value::from(value))
+	}
+
+	#[inline(never)]
+	pub(crate) fn opt_field(&mut self, key: &'static str, value: Option<Value>) -> &mut Self {
 		if let Some(v) = value {
-			self.0.insert(key.to_string(), v);
+			self.field(key, v);
+		}
+		self
+	}
+
+	#[inline(never)]
+	pub(crate) fn opt_string(&mut self, key: &'static str, value: Option<String>) -> &mut Self {
+		if let Some(v) = value {
+			self.string(key, v);
+		}
+		self
+	}
+
+	#[inline(never)]
+	pub(crate) fn opt_u32(&mut self, key: &'static str, value: Option<u32>) -> &mut Self {
+		if let Some(v) = value {
+			self.u32(key, v);
 		}
 		self
 	}
@@ -54,6 +86,14 @@ impl JsonObj {
 	pub(crate) fn build(self) -> Value {
 		Value::Object(self.0)
 	}
+}
+
+fn map_json_vec<T>(items: Vec<T>, into_json: fn(T) -> Value) -> Value {
+	let mut out = Vec::with_capacity(items.len());
+	for item in items {
+		out.push(into_json(item));
+	}
+	Value::Array(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -270,11 +310,11 @@ pub struct Position {
 
 impl Position {
 	#[must_use]
+	#[inline(never)]
 	pub fn to_json(self) -> Value {
-		JsonObj::new()
-			.field("line", Value::from(self.line))
-			.field("character", Value::from(self.character))
-			.build()
+		let mut obj = JsonObj::new();
+		obj.u32("line", self.line).u32("character", self.character);
+		obj.build()
 	}
 }
 
@@ -286,11 +326,12 @@ pub struct Range {
 
 impl Range {
 	#[must_use]
+	#[inline(never)]
 	pub fn to_json(self) -> Value {
-		JsonObj::new()
-			.field("start", self.start.to_json())
-			.field("end", self.end.to_json())
-			.build()
+		let mut obj = JsonObj::new();
+		obj.field("start", self.start.to_json())
+			.field("end", self.end.to_json());
+		obj.build()
 	}
 }
 
@@ -302,11 +343,12 @@ pub struct Location {
 
 impl Location {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("uri", Value::String(self.uri.0))
-			.field("range", self.range.to_json())
-			.build()
+		let mut obj = JsonObj::new();
+		obj.string("uri", self.uri.0)
+			.field("range", self.range.to_json());
+		obj.build()
 	}
 }
 
@@ -318,11 +360,12 @@ pub struct TextEdit {
 
 impl TextEdit {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("range", self.range.to_json())
-			.field("newText", Value::String(self.new_text))
-			.build()
+		let mut obj = JsonObj::new();
+		obj.field("range", self.range.to_json())
+			.string("newText", self.new_text);
+		obj.build()
 	}
 }
 
@@ -333,18 +376,18 @@ pub struct WorkspaceEdit {
 
 impl WorkspaceEdit {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
 		let changes = self.changes.map(|map| {
 			let mut obj = Map::new();
 			for (uri, edits) in map {
-				obj.insert(
-					uri.0,
-					Value::Array(edits.into_iter().map(TextEdit::into_json).collect()),
-				);
+				obj.insert(uri.0, map_json_vec(edits, TextEdit::into_json));
 			}
 			Value::Object(obj)
 		});
-		JsonObj::new().opt_field("changes", changes).build()
+		let mut out = JsonObj::new();
+		out.opt_field("changes", changes);
+		out.build()
 	}
 }
 
@@ -369,14 +412,15 @@ pub struct Diagnostic {
 
 impl Diagnostic {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("range", self.range.to_json())
-			.opt_field("severity", self.severity.map(|s| Value::from(s.0)))
-			.opt_field("source", self.source.map(Value::String))
-			.field("message", Value::String(self.message))
-			.opt_field("data", self.data)
-			.build()
+		let mut obj = JsonObj::new();
+		obj.field("range", self.range.to_json())
+			.opt_u32("severity", self.severity.map(|s| s.0))
+			.opt_string("source", self.source)
+			.string("message", self.message)
+			.opt_field("data", self.data);
+		obj.build()
 	}
 }
 
@@ -404,11 +448,12 @@ pub struct MarkupContent {
 
 impl MarkupContent {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("kind", Value::String(self.kind.as_str().to_string()))
-			.field("value", Value::String(self.value))
-			.build()
+		let mut obj = JsonObj::new();
+		obj.str("kind", self.kind.as_str())
+			.string("value", self.value);
+		obj.build()
 	}
 }
 
@@ -420,11 +465,12 @@ pub struct Hover {
 
 impl Hover {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("contents", self.contents.into_json())
-			.opt_field("range", self.range.map(Range::to_json))
-			.build()
+		let mut obj = JsonObj::new();
+		obj.field("contents", self.contents.into_json())
+			.opt_field("range", self.range.map(Range::to_json));
+		obj.build()
 	}
 }
 
@@ -448,18 +494,19 @@ pub struct CompletionItem {
 
 impl CompletionItem {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("label", Value::String(self.label))
-			.opt_field("kind", self.kind.map(|k| Value::from(k.0)))
-			.opt_field("detail", self.detail.map(Value::String))
+		let mut obj = JsonObj::new();
+		obj.string("label", self.label)
+			.opt_u32("kind", self.kind.map(|k| k.0))
+			.opt_string("detail", self.detail)
 			.opt_field(
 				"documentation",
 				self.documentation.map(MarkupContent::into_json),
 			)
-			.opt_field("sortText", self.sort_text.map(Value::String))
-			.opt_field("textEdit", self.text_edit.map(TextEdit::into_json))
-			.build()
+			.opt_string("sortText", self.sort_text)
+			.opt_field("textEdit", self.text_edit.map(TextEdit::into_json));
+		obj.build()
 	}
 }
 
@@ -471,10 +518,11 @@ pub enum GotoDefinitionResponse {
 
 impl GotoDefinitionResponse {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
 		match self {
 			Self::Scalar(loc) => loc.into_json(),
-			Self::Array(locs) => Value::Array(locs.into_iter().map(Location::into_json).collect()),
+			Self::Array(locs) => map_json_vec(locs, Location::into_json),
 		}
 	}
 }
@@ -497,13 +545,14 @@ pub struct DocumentSymbol {
 
 impl DocumentSymbol {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("name", Value::String(self.name))
-			.field("kind", Value::from(self.kind.0))
+		let mut obj = JsonObj::new();
+		obj.string("name", self.name)
+			.u32("kind", self.kind.0)
 			.field("range", self.range.to_json())
-			.field("selectionRange", self.selection_range.to_json())
-			.build()
+			.field("selectionRange", self.selection_range.to_json());
+		obj.build()
 	}
 }
 
@@ -524,17 +573,18 @@ pub struct CodeAction {
 
 impl CodeAction {
 	#[must_use]
+	#[inline(never)]
 	pub fn into_json(self) -> Value {
-		JsonObj::new()
-			.field("title", Value::String(self.title))
-			.opt_field("kind", self.kind.map(|k| Value::String(k.0.into_owned())))
+		let mut obj = JsonObj::new();
+		obj.string("title", self.title)
+			.opt_string("kind", self.kind.map(|k| k.0.into_owned()))
 			.opt_field(
 				"diagnostics",
 				self.diagnostics
-					.map(|ds| Value::Array(ds.into_iter().map(Diagnostic::into_json).collect())),
+					.map(|ds| map_json_vec(ds, Diagnostic::into_json)),
 			)
-			.opt_field("edit", self.edit.map(WorkspaceEdit::into_json))
-			.build()
+			.opt_field("edit", self.edit.map(WorkspaceEdit::into_json));
+		obj.build()
 	}
 }
 
@@ -613,18 +663,20 @@ impl Client {
 	}
 
 	pub fn log_message(&self, typ: MessageType, message: impl Into<String>) {
+		self.log_message_inner(typ, message.into());
+	}
+
+	#[inline(never)]
+	fn log_message_inner(&self, typ: MessageType, message: String) {
 		if self.writer.is_none() {
 			return;
 		}
-		self.send_notification(
-			"window/logMessage",
-			JsonObj::new()
-				.field("type", Value::from(typ.0))
-				.field("message", Value::String(message.into()))
-				.build(),
-		);
+		let mut params = JsonObj::new();
+		params.u32("type", typ.0).string("message", message);
+		self.send_notification("window/logMessage", params.build());
 	}
 
+	#[inline(never)]
 	pub fn publish_diagnostics(
 		&self,
 		uri: Uri,
@@ -634,27 +686,25 @@ impl Client {
 		if self.writer.is_none() {
 			return;
 		}
-		let params = JsonObj::new()
-			.field("uri", Value::String(uri.0))
+		let mut params = JsonObj::new();
+		params
+			.string("uri", uri.0)
 			.field(
 				"diagnostics",
-				Value::Array(diagnostics.into_iter().map(Diagnostic::into_json).collect()),
+				map_json_vec(diagnostics, Diagnostic::into_json),
 			)
-			.opt_field("version", version.map(Value::from))
-			.build();
-		self.send_notification("textDocument/publishDiagnostics", params);
+			.opt_field("version", version.map(Value::from));
+		self.send_notification("textDocument/publishDiagnostics", params.build());
 	}
 
-	fn send_notification(&self, method: &str, params: Value) {
+	#[inline(never)]
+	fn send_notification(&self, method: &'static str, params: Value) {
 		let Some(ref writer) = self.writer else {
 			return;
 		};
-		let msg = JsonObj::new()
-			.field("jsonrpc", Value::String("2.0".to_string()))
-			.field("method", Value::String(method.to_string()))
-			.field("params", params)
-			.build();
-		write_lsp_frame(writer, &msg);
+		let mut msg = rpc_envelope(None);
+		msg.str("method", method).field("params", params);
+		write_lsp_frame(writer, &msg.build());
 	}
 }
 
@@ -701,6 +751,7 @@ fn parse_position(val: &Value) -> Result<Position, &'static str> {
 	})
 }
 
+#[inline(never)]
 fn parse_range(val: &Value) -> Result<Range, &'static str> {
 	let start = val.get("start").ok_or("start")?;
 	let end = val.get("end").ok_or("end")?;
@@ -710,6 +761,7 @@ fn parse_range(val: &Value) -> Result<Range, &'static str> {
 	})
 }
 
+#[inline(never)]
 fn parse_text_doc_uri(val: &Value) -> Result<Uri, &'static str> {
 	let s = val
 		.get("textDocument")
@@ -719,30 +771,36 @@ fn parse_text_doc_uri(val: &Value) -> Result<Uri, &'static str> {
 	Ok(Uri(s.to_string()))
 }
 
+#[inline(never)]
 fn parse_text_doc_position(val: &Value) -> Result<(Uri, Position), &'static str> {
 	let uri = parse_text_doc_uri(val)?;
 	let pos = val.get("position").ok_or("position")?;
 	Ok((uri, parse_position(pos)?))
 }
 
+#[inline(never)]
 fn parse_workspace_folders(val: &Value) -> Vec<WorkspaceFolder> {
 	let Some(folders) = val.get("workspaceFolders").and_then(Value::as_array) else {
 		return Vec::new();
 	};
-	folders
-		.iter()
-		.filter_map(|folder| {
-			let uri = Uri(folder.get("uri")?.as_str()?.to_string());
+	let mut out = Vec::with_capacity(folders.len());
+	for folder in folders {
+		if let Some(uri_str) = folder.get("uri").and_then(Value::as_str) {
 			let name = folder
 				.get("name")
 				.and_then(Value::as_str)
 				.unwrap_or_default()
 				.to_string();
-			Some(WorkspaceFolder { uri, name })
-		})
-		.collect()
+			out.push(WorkspaceFolder {
+				uri: Uri(uri_str.to_string()),
+				name,
+			});
+		}
+	}
+	out
 }
 
+#[inline(never)]
 fn parse_did_open(params: &mut Value) -> Result<(Uri, String), &'static str> {
 	let td = params.get_mut("textDocument").ok_or("textDocument")?;
 	let uri = Uri(take_string(td, "uri")?);
@@ -750,6 +808,7 @@ fn parse_did_open(params: &mut Value) -> Result<(Uri, String), &'static str> {
 	Ok((uri, text))
 }
 
+#[inline(never)]
 fn parse_did_change(
 	params: &mut Value,
 ) -> Result<(Uri, Vec<TextDocumentContentChangeEvent>), &'static str> {
@@ -784,13 +843,18 @@ where
 	R: BufRead,
 	W: Write + Send + 'static,
 {
-	let writer_arc: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(writer)));
+	serve_dyn(&mut reader, Box::new(writer));
+}
+
+#[inline(never)]
+fn serve_dyn(reader: &mut dyn BufRead, writer: Box<dyn Write + Send>) {
+	let writer_arc: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(writer));
 	let client = Client::from_writer(Arc::clone(&writer_arc));
 	let server = MdtLanguageServer::new(client);
 
 	let mut shutdown_requested = false;
 
-	while let Some(body) = read_lsp_frame(&mut reader) {
+	while let Some(body) = read_lsp_frame(reader) {
 		if !handle_message(&server, &writer_arc, &body, &mut shutdown_requested) {
 			break;
 		}
@@ -805,12 +869,16 @@ fn handle_message(
 	body: &[u8],
 	shutdown_requested: &mut bool,
 ) -> bool {
-	let message: Value = match serde_json::from_slice(body) {
+	let parsed: Result<Value, String> = match std::str::from_utf8(body) {
+		Ok(text) => serde_json::from_str(text).map_err(|error| error.to_string()),
+		Err(error) => Err(error.to_string()),
+	};
+	let message = match parsed {
 		Ok(val) => val,
 		Err(error) => {
 			write_lsp_frame(
 				writer,
-				&rpc_error(Value::Null, -32700, format!("parse error: {error}")),
+				&rpc_error(Value::Null, -32700, &format!("parse error: {error}")),
 			);
 			return true;
 		}
@@ -852,18 +920,8 @@ fn handle_message(
 	true
 }
 
-fn dispatch_pos(
-	params: &Value,
-	handler: impl FnOnce(&Uri, Position) -> LspResult<Value>,
-) -> Result<LspResult<Value>, &'static str> {
-	let (uri, pos) = parse_text_doc_position(params)?;
-	Ok(handler(&uri, pos))
-}
-
 fn to_json_array<T>(items: Option<Vec<T>>, into_json: fn(T) -> Value) -> Value {
-	items.map_or(Value::Null, |xs| {
-		Value::Array(xs.into_iter().map(into_json).collect())
-	})
+	items.map_or(Value::Null, |xs| map_json_vec(xs, into_json))
 }
 
 #[inline(never)]
@@ -887,70 +945,77 @@ fn handle_request(
 	}
 
 	let res = match method {
-		"textDocument/hover" => {
-			dispatch_pos(params, |uri, pos| {
-				server
-					.hover(uri, pos)
-					.map(|o| o.map_or(Value::Null, Hover::into_json))
-			})
+		"textDocument/hover"
+		| "textDocument/completion"
+		| "textDocument/definition"
+		| "textDocument/references"
+		| "textDocument/prepareRename"
+		| "textDocument/rename" => {
+			match parse_text_doc_position(params) {
+				Err(field) => Err(field),
+				Ok((uri, pos)) => {
+					match method {
+						"textDocument/hover" => {
+							Ok(server
+								.hover(&uri, pos)
+								.map(|o| o.map_or(Value::Null, Hover::into_json)))
+						}
+						"textDocument/completion" => {
+							Ok(server
+								.completion(&uri, pos)
+								.map(|o| to_json_array(o, CompletionItem::into_json)))
+						}
+						"textDocument/definition" => {
+							Ok(server
+								.goto_definition(&uri, pos)
+								.map(|o| o.map_or(Value::Null, GotoDefinitionResponse::into_json)))
+						}
+						"textDocument/references" => {
+							Ok(server
+								.references(&uri, pos)
+								.map(|o| to_json_array(o, Location::into_json)))
+						}
+						"textDocument/prepareRename" => {
+							Ok(server
+								.prepare_rename(&uri, pos)
+								.map(|o| o.map_or(Value::Null, Range::to_json)))
+						}
+						_ => {
+							match params.get("newName").and_then(Value::as_str) {
+								Some(new_name) => {
+									Ok(server
+										.rename(&uri, pos, new_name)
+										.map(|o| o.map_or(Value::Null, WorkspaceEdit::into_json)))
+								}
+								None => Err("newName"),
+							}
+						}
+					}
+				}
+			}
 		}
-		"textDocument/completion" => {
-			dispatch_pos(params, |uri, pos| {
-				server
-					.completion(uri, pos)
-					.map(|o| to_json_array(o, CompletionItem::into_json))
-			})
+		"textDocument/documentSymbol" | "textDocument/codeAction" => {
+			match parse_text_doc_uri(params) {
+				Err(field) => Err(field),
+				Ok(uri) => {
+					if method == "textDocument/documentSymbol" {
+						Ok(server
+							.document_symbol(&uri)
+							.map(|o| to_json_array(o, DocumentSymbol::into_json)))
+					} else {
+						match params.get("range").ok_or("range").and_then(parse_range) {
+							Ok(range) => {
+								Ok(server
+									.code_action(&uri, range)
+									.map(|o| to_json_array(o, CodeAction::into_json)))
+							}
+							Err(field) => Err(field),
+						}
+					}
+				}
+			}
 		}
-		"textDocument/definition" => {
-			dispatch_pos(params, |uri, pos| {
-				server
-					.goto_definition(uri, pos)
-					.map(|o| o.map_or(Value::Null, GotoDefinitionResponse::into_json))
-			})
-		}
-		"textDocument/documentSymbol" => {
-			parse_text_doc_uri(params).map(|uri| {
-				server
-					.document_symbol(&uri)
-					.map(|o| to_json_array(o, DocumentSymbol::into_json))
-			})
-		}
-		"textDocument/codeAction" => {
-			(|| {
-				let uri = parse_text_doc_uri(params)?;
-				let range = parse_range(params.get("range").ok_or("range")?)?;
-				Ok(server
-					.code_action(&uri, range)
-					.map(|o| to_json_array(o, CodeAction::into_json)))
-			})()
-		}
-		"textDocument/references" => {
-			dispatch_pos(params, |uri, pos| {
-				server
-					.references(uri, pos)
-					.map(|o| to_json_array(o, Location::into_json))
-			})
-		}
-		"textDocument/prepareRename" => {
-			dispatch_pos(params, |uri, pos| {
-				server
-					.prepare_rename(uri, pos)
-					.map(|o| o.map_or(Value::Null, Range::to_json))
-			})
-		}
-		"textDocument/rename" => {
-			(|| {
-				let (uri, pos) = parse_text_doc_position(params)?;
-				let new_name = params
-					.get("newName")
-					.and_then(Value::as_str)
-					.ok_or("newName")?;
-				Ok(server
-					.rename(&uri, pos, new_name)
-					.map(|o| o.map_or(Value::Null, WorkspaceEdit::into_json)))
-			})()
-		}
-		other => return rpc_error(req_id, -32601, format!("method not found: `{other}`")),
+		other => return rpc_error(req_id, -32601, &format!("method not found: `{other}`")),
 	};
 	finish_request(req_id, res)
 }
@@ -983,41 +1048,46 @@ fn handle_notification(server: &MdtLanguageServer, method: &str, params: &mut Va
 	}
 }
 
+#[inline(never)]
 fn finish_request(id: Value, res: Result<LspResult<Value>, &'static str>) -> Value {
 	match res {
 		Err(field) => {
 			rpc_error(
 				id,
 				-32602,
-				format!("invalid params: missing or invalid `{field}`"),
+				&format!("invalid params: missing or invalid `{field}`"),
 			)
 		}
 		Ok(Ok(val)) => rpc_ok(id, val),
-		Ok(Err(err)) => rpc_error(id, err.code, err.message),
+		Ok(Err(err)) => rpc_error(id, err.code, &err.message),
 	}
 }
 
+#[inline(never)]
+fn rpc_envelope(id: Option<Value>) -> JsonObj {
+	let mut obj = JsonObj::new();
+	obj.str("jsonrpc", "2.0").opt_field("id", id);
+	obj
+}
+
+#[inline(never)]
 fn rpc_ok(id: Value, result: Value) -> Value {
-	JsonObj::new()
-		.field("jsonrpc", Value::String("2.0".to_string()))
-		.field("id", id)
-		.field("result", result)
-		.build()
+	let mut obj = rpc_envelope(Some(id));
+	obj.field("result", result);
+	obj.build()
 }
 
-fn rpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
-	let err = JsonObj::new()
-		.field("code", Value::from(code))
-		.field("message", Value::String(message.into()))
-		.build();
-	JsonObj::new()
-		.field("jsonrpc", Value::String("2.0".to_string()))
-		.field("id", id)
-		.field("error", err)
-		.build()
+#[inline(never)]
+fn rpc_error(id: Value, code: i32, message: &str) -> Value {
+	let mut err = JsonObj::new();
+	err.field("code", Value::from(code)).str("message", message);
+	let mut obj = rpc_envelope(Some(id));
+	obj.field("error", err.build());
+	obj.build()
 }
 
-fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
+#[inline(never)]
+fn read_lsp_frame(reader: &mut dyn BufRead) -> Option<Vec<u8>> {
 	let mut content_length: Option<usize> = None;
 	let mut header_line = String::new();
 
@@ -1050,14 +1120,15 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
 	Some(body)
 }
 
+#[inline(never)]
 fn write_lsp_frame(writer: &Mutex<Box<dyn Write + Send>>, value: &Value) {
-	let Ok(payload) = serde_json::to_vec(value) else {
+	let Ok(payload) = serde_json::to_string(value) else {
 		return;
 	};
 	let Ok(mut out) = writer.lock() else {
 		return;
 	};
 	let _ = write!(out, "Content-Length: {}\r\n\r\n", payload.len());
-	let _ = out.write_all(&payload);
+	let _ = out.write_all(payload.as_bytes());
 	let _ = out.flush();
 }

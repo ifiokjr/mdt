@@ -3,6 +3,7 @@
 //! pinning, and pure-Rust SHA-256 verification.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,7 +12,6 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use serde_json::Map;
 use serde_json::Value;
 
 use crate::MdtConfig;
@@ -20,6 +20,7 @@ use crate::MdtResult;
 use crate::config::GitTemplateSource;
 use crate::config::TemplateNamespaceSource;
 use crate::config::UrlTemplateSource;
+use crate::config::map_into_vec;
 use crate::project::is_template_file;
 use crate::project::normalize_lexically;
 
@@ -78,18 +79,16 @@ pub struct FetchReport {
 	pub lockfile_path: Option<String>,
 }
 
+fn push_opt_json_str(out: &mut String, val: Option<&str>) {
+	match val {
+		Some(s) => crate::doctor::push_json_str(out, s),
+		None => out.push_str("null"),
+	}
+}
+
 impl FetchReport {
 	/// Render this report as pretty-printed JSON preserving declaration field order.
 	pub fn to_json_pretty(&self) -> String {
-		use std::fmt::Write as _;
-
-		let push_opt_str = |out: &mut String, val: Option<&str>| {
-			match val {
-				Some(s) => crate::doctor::push_json_str(out, s),
-				None => out.push_str("null"),
-			}
-		};
-
 		let mut out = String::with_capacity(128 + self.namespaces.len() * 192);
 		out.push_str("{\n  \"namespaces\": [");
 		if !self.namespaces.is_empty() {
@@ -105,9 +104,9 @@ impl FetchReport {
 				out.push_str(",\n      \"source\": ");
 				crate::doctor::push_json_str(&mut out, &ns.source);
 				out.push_str(",\n      \"resolved_rev\": ");
-				push_opt_str(&mut out, ns.resolved_rev.as_deref());
+				push_opt_json_str(&mut out, ns.resolved_rev.as_deref());
 				out.push_str(",\n      \"sha256\": ");
-				push_opt_str(&mut out, ns.sha256.as_deref());
+				push_opt_json_str(&mut out, ns.sha256.as_deref());
 				let _ = write!(out, ",\n      \"from_cache\": {}", ns.from_cache);
 				out.push_str(",\n      \"cache_path\": ");
 				crate::doctor::push_json_str(&mut out, &ns.cache_path);
@@ -117,7 +116,7 @@ impl FetchReport {
 		}
 		let _ = write!(out, "],\n  \"lockfile_updated\": {}", self.lockfile_updated);
 		out.push_str(",\n  \"lockfile_path\": ");
-		push_opt_str(&mut out, self.lockfile_path.as_deref());
+		push_opt_json_str(&mut out, self.lockfile_path.as_deref());
 		out.push_str("\n}");
 		out
 	}
@@ -151,7 +150,25 @@ pub struct LockedNamespace {
 
 #[derive(Debug, Clone, Default)]
 struct RemoteStateCache {
-	entries: BTreeMap<String, RemoteStateEntry>,
+	entries: Vec<(String, RemoteStateEntry)>,
+}
+
+impl RemoteStateCache {
+	fn get(&self, key: &str) -> Option<&RemoteStateEntry> {
+		self.entries
+			.iter()
+			.find(|entry| entry.0 == key)
+			.map(|(_, v)| v)
+	}
+
+	fn insert(&mut self, key: String, entry: RemoteStateEntry) {
+		if let Some(existing) = self.entries.iter_mut().find(|entry| entry.0 == key) {
+			existing.1 = entry;
+		} else {
+			self.entries.push((key, entry));
+			crate::sort::sort_slice_by(&mut self.entries, |a, b| a.0.cmp(&b.0));
+		}
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -170,11 +187,13 @@ pub(crate) struct RemoteCacheSnapshot {
 	lock: Option<TemplateLockfile>,
 }
 
-fn remote_err(namespace: &str, location: impl Into<String>, reason: impl Into<String>) -> MdtError {
+#[cold]
+#[inline(never)]
+fn remote_err(namespace: &str, location: &str, reason: &str) -> MdtError {
 	MdtError::RemoteTemplate {
 		namespace: namespace.to_string(),
-		location: location.into(),
-		reason: reason.into(),
+		location: location.to_string(),
+		reason: reason.to_string(),
 	}
 }
 
@@ -217,6 +236,8 @@ pub fn load_lockfile(root: &Path) -> MdtResult<Option<TemplateLockfile>> {
 #[cold]
 #[inline(never)]
 fn parse_lockfile(raw: &str) -> Result<TemplateLockfile, String> {
+	const NS_FIELDS: [&str; 4] = ["kind", "source", "rev", "sha256"];
+
 	let Value::Object(root) = crate::data_parsers::parse_toml_str(raw)? else {
 		return Err("expected top-level table".to_string());
 	};
@@ -224,43 +245,38 @@ fn parse_lockfile(raw: &str) -> Result<TemplateLockfile, String> {
 	let mut version: Option<u32> = None;
 	let mut namespaces = BTreeMap::new();
 
-	for (key, value) in root {
+	for (key, value) in map_into_vec(root) {
 		match key.as_str() {
 			"version" => {
-				let v = value
-					.as_u64()
-					.and_then(|n| u32::try_from(n).ok())
-					.ok_or_else(|| "invalid `version` field".to_string())?;
-				version = Some(v);
+				version = Some(
+					value
+						.as_u64()
+						.and_then(|n| u32::try_from(n).ok())
+						.ok_or_else(|| "invalid `version` field".to_string())?,
+				);
 			}
 			"namespaces" => {
 				let Value::Object(ns_table) = value else {
 					return Err("expected table for `namespaces`".to_string());
 				};
-				for (ns, entry_val) in ns_table {
+				for (ns, entry_val) in map_into_vec(ns_table) {
 					let Value::Object(entry_map) = entry_val else {
 						return Err(format!("expected table for namespace `{ns}`"));
 					};
-					let mut kind = None;
-					let mut source = None;
-					let mut rev = None;
-					let mut sha256 = None;
-					for (field, field_val) in entry_map {
+					let mut vals: [Option<String>; 4] = [None, None, None, None];
+					for (field, field_val) in map_into_vec(entry_map) {
 						let Value::String(s) = field_val else {
 							return Err(format!(
 								"expected string for `{field}` in namespace `{ns}`"
 							));
 						};
-						match field.as_str() {
-							"kind" => kind = Some(s),
-							"source" => source = Some(s),
-							"rev" => rev = Some(s),
-							"sha256" => sha256 = Some(s),
-							other => {
-								return Err(format!("unknown field `{other}` in namespace `{ns}`"));
-							}
-						}
+						let Some(idx) = NS_FIELDS.iter().position(|&name| name == field.as_str())
+						else {
+							return Err(format!("unknown field `{field}` in namespace `{ns}`"));
+						};
+						vals[idx] = Some(s);
 					}
+					let [kind, source, rev, sha256] = vals;
 					let kind = kind.ok_or_else(|| format!("namespace `{ns}` missing `kind`"))?;
 					let source =
 						source.ok_or_else(|| format!("namespace `{ns}` missing `source`"))?;
@@ -306,25 +322,25 @@ pub fn write_lockfile(root: &Path, lock: &TemplateLockfile) -> MdtResult<()> {
 			out.push_str(namespace);
 			out.push_str("]\n");
 		}
-		out.push_str("kind = \"");
-		push_escaped(&mut out, &entry.kind);
-		out.push_str("\"\nsource = \"");
-		push_escaped(&mut out, &entry.source);
-		out.push_str("\"\n");
+		push_toml_kv(&mut out, "kind", &entry.kind);
+		push_toml_kv(&mut out, "source", &entry.source);
 		if let Some(rev) = &entry.rev {
-			out.push_str("rev = \"");
-			push_escaped(&mut out, rev);
-			out.push_str("\"\n");
+			push_toml_kv(&mut out, "rev", rev);
 		}
 		if let Some(sha) = &entry.sha256 {
-			out.push_str("sha256 = \"");
-			push_escaped(&mut out, sha);
-			out.push_str("\"\n");
+			push_toml_kv(&mut out, "sha256", sha);
 		}
 	}
 
 	write_file_atomic(&path, out.as_bytes())?;
 	Ok(())
+}
+
+fn push_toml_kv(out: &mut String, key: &str, value: &str) {
+	out.push_str(key);
+	out.push_str(" = \"");
+	push_escaped(out, value);
+	out.push_str("\"\n");
 }
 
 fn push_escaped(out: &mut String, value: &str) {
@@ -340,55 +356,68 @@ fn push_escaped(out: &mut String, value: &str) {
 	}
 }
 
+fn json_opt_str(val: Value) -> Result<Option<String>, ()> {
+	match val {
+		Value::String(s) => Ok(Some(s)),
+		Value::Null => Ok(None),
+		_ => Err(()),
+	}
+}
+
+fn parse_state_entry(val: Value) -> Option<RemoteStateEntry> {
+	let Value::Array(fields) = val else {
+		return None;
+	};
+	let mut iter = fields.into_iter();
+	let Value::String(config_hash) = iter.next()? else {
+		return None;
+	};
+	let Value::String(local_path) = iter.next()? else {
+		return None;
+	};
+	let resolved_rev = json_opt_str(iter.next()?).ok()?;
+	let sha256 = json_opt_str(iter.next()?).ok()?;
+	if iter.next().is_some() {
+		return None;
+	}
+	Some(RemoteStateEntry {
+		config_hash,
+		local_path: PathBuf::from(local_path),
+		resolved_rev,
+		sha256,
+	})
+}
+
 #[cold]
 #[inline(never)]
 fn load_state_cache(root: &Path) -> RemoteStateCache {
-	let Ok(bytes) = std::fs::read(state_cache_path(root)) else {
+	let Ok(text) = std::fs::read_to_string(state_cache_path(root)) else {
 		return RemoteStateCache::default();
 	};
-	let Ok(Value::Object(mut root_obj)) = serde_json::from_slice::<Value>(&bytes) else {
+	let Ok(Value::Object(root_obj)) = serde_json::from_str::<Value>(&text) else {
 		return RemoteStateCache::default();
 	};
-	if root_obj.get("v").and_then(Value::as_u64) != Some(REMOTE_STATE_VERSION) {
+	let mut version_ok = false;
+	let mut raw_entries = None;
+	for (k, v) in map_into_vec(root_obj) {
+		match k.as_str() {
+			"v" => version_ok = v.as_u64() == Some(REMOTE_STATE_VERSION),
+			"entries" => raw_entries = Some(v),
+			_ => {}
+		}
+	}
+	if !version_ok {
 		return RemoteStateCache::default();
 	}
-	let Some(Value::Object(raw_entries)) = root_obj.remove("entries") else {
+	let Some(Value::Object(entries_map)) = raw_entries else {
 		return RemoteStateCache::default();
 	};
 
-	let mut entries = BTreeMap::new();
-	for (ns, val) in raw_entries {
-		let Value::Array(mut fields) = val else {
-			continue;
-		};
-		if fields.len() != 4 {
-			continue;
+	let mut entries = Vec::new();
+	for (ns, val) in map_into_vec(entries_map) {
+		if let Some(entry) = parse_state_entry(val) {
+			entries.push((ns, entry));
 		}
-		let sha256 = match fields.pop() {
-			Some(Value::String(s)) => Some(s),
-			Some(Value::Null) => None,
-			_ => continue,
-		};
-		let resolved_rev = match fields.pop() {
-			Some(Value::String(s)) => Some(s),
-			Some(Value::Null) => None,
-			_ => continue,
-		};
-		let Some(Value::String(local_path)) = fields.pop() else {
-			continue;
-		};
-		let Some(Value::String(config_hash)) = fields.pop() else {
-			continue;
-		};
-		entries.insert(
-			ns,
-			RemoteStateEntry {
-				config_hash,
-				local_path: PathBuf::from(local_path),
-				resolved_rev,
-				sha256,
-			},
-		);
 	}
 	RemoteStateCache { entries }
 }
@@ -396,27 +425,25 @@ fn load_state_cache(root: &Path) -> RemoteStateCache {
 #[cold]
 #[inline(never)]
 fn save_state_cache(root: &Path, cache: &RemoteStateCache) {
-	let mut entries = Map::with_capacity(cache.entries.len());
-	for (ns, entry) in &cache.entries {
-		entries.insert(
-			ns.clone(),
-			Value::Array(vec![
-				Value::String(entry.config_hash.clone()),
-				Value::String(entry.local_path.to_string_lossy().into_owned()),
-				entry
-					.resolved_rev
-					.clone()
-					.map_or(Value::Null, Value::String),
-				entry.sha256.clone().map_or(Value::Null, Value::String),
-			]),
-		);
+	let mut out = String::with_capacity(64 + cache.entries.len() * 128);
+	let _ = write!(out, "{{\"v\":{REMOTE_STATE_VERSION},\"entries\":{{");
+	for (i, (ns, entry)) in cache.entries.iter().enumerate() {
+		if i > 0 {
+			out.push(',');
+		}
+		crate::doctor::push_json_str(&mut out, ns);
+		out.push_str(":[");
+		crate::doctor::push_json_str(&mut out, &entry.config_hash);
+		out.push(',');
+		crate::doctor::push_json_str(&mut out, &entry.local_path.to_string_lossy());
+		out.push(',');
+		push_opt_json_str(&mut out, entry.resolved_rev.as_deref());
+		out.push(',');
+		push_opt_json_str(&mut out, entry.sha256.as_deref());
+		out.push(']');
 	}
-	let mut obj = Map::with_capacity(2);
-	obj.insert("v".to_string(), Value::from(REMOTE_STATE_VERSION));
-	obj.insert("entries".to_string(), Value::Object(entries));
-	if let Ok(payload) = serde_json::to_vec(&Value::Object(obj)) {
-		let _ = write_file_atomic(&state_cache_path(root), &payload);
-	}
+	out.push_str("}}");
+	let _ = write_file_atomic(&state_cache_path(root), out.as_bytes());
 }
 
 #[cold]
@@ -476,7 +503,6 @@ pub(crate) fn inspect_remote_namespace_with_snapshot(
 	let expected_hash = remote_config_hash(namespace, source);
 	let cached_entry = snapshot
 		.state
-		.entries
 		.get(namespace)
 		.filter(|entry| cache_entry_matches(entry, &expected_hash, locked));
 
@@ -574,7 +600,7 @@ fn materialize_remote_namespaces_inner(
 		if options.frozen && locked.is_none() {
 			return Err(remote_err(
 				namespace,
-				source.display_location(),
+				&source.display_location(),
 				"missing or outdated entry in `mdt.lock` while `--frozen` is set; run `mdt fetch` \
 				 to update `mdt.lock`",
 			));
@@ -595,7 +621,6 @@ fn materialize_remote_namespaces_inner(
 		};
 		if !options.refresh || is_immutably_pinned {
 			if let Some(entry) = state
-				.entries
 				.get(namespace)
 				.filter(|e| cache_entry_matches(e, &config_hash, effective_lock))
 			{
@@ -628,7 +653,7 @@ fn materialize_remote_namespaces_inner(
 		if options.offline {
 			return Err(remote_err(
 				namespace,
-				source.display_location(),
+				&source.display_location(),
 				"remote template is not cached and `--offline` was specified; run `mdt fetch` \
 				 while online first",
 			));
@@ -644,7 +669,7 @@ fn materialize_remote_namespaces_inner(
 			TemplateNamespaceSource::Path(_) | TemplateNamespaceSource::Local(_) => continue,
 		};
 
-		state.entries.insert(
+		state.insert(
 			namespace.clone(),
 			RemoteStateEntry {
 				config_hash,
@@ -691,26 +716,18 @@ fn materialize_remote_namespaces_inner(
 #[cold]
 #[inline(never)]
 pub fn fetch_remote_namespaces(root: &Path, options: RemoteFetchOptions) -> MdtResult<FetchReport> {
-	let Some(config) = MdtConfig::load(root)? else {
+	let Some(config) = MdtConfig::load(root)?.filter(|c| {
+		c.templates
+			.namespaces
+			.values()
+			.any(TemplateNamespaceSource::is_remote)
+	}) else {
 		return Ok(FetchReport {
 			namespaces: Vec::new(),
 			lockfile_updated: false,
 			lockfile_path: None,
 		});
 	};
-
-	if !config
-		.templates
-		.namespaces
-		.values()
-		.any(TemplateNamespaceSource::is_remote)
-	{
-		return Ok(FetchReport {
-			namespaces: Vec::new(),
-			lockfile_updated: false,
-			lockfile_path: None,
-		});
-	}
 
 	let mut existing_lock = load_lockfile(root)?;
 	let materialized = materialize_remote_namespaces_inner(
@@ -826,30 +843,192 @@ fn resolve_git_repo_spec(root: &Path, raw: &str) -> String {
 
 #[cold]
 #[inline(never)]
-fn run_git(args: &[&str], namespace: &str, source_display: &str) -> MdtResult<String> {
-	let output = Command::new("git")
-		.args(args)
-		.env("GIT_TERMINAL_PROMPT", "0")
-		.output()
-		.map_err(|err| {
-			remote_err(
-				namespace,
-				source_display,
-				format!("failed to execute `git`: {err}"),
-			)
-		})?;
+fn run_remote_cmd(
+	program: &str,
+	dir: Option<&str>,
+	args: &[&str],
+	namespace: &str,
+	location: &str,
+) -> MdtResult<Vec<u8>> {
+	let mut cmd = Command::new(program);
+	if program == "git" {
+		cmd.env("GIT_TERMINAL_PROMPT", "0");
+	}
+	if let Some(dir) = dir {
+		cmd.args(["-C", dir]);
+	}
+	cmd.args(args);
+	let output = cmd.output().map_err(|err| {
+		remote_err(
+			namespace,
+			location,
+			&format!("failed to execute `{program}`: {err}"),
+		)
+	})?;
 
 	if !output.status.success() {
-		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-		let reason = if stderr.is_empty() {
-			format!("`git {}` exited with {}", args.join(" "), output.status)
-		} else {
-			stderr
-		};
-		return Err(remote_err(namespace, source_display, reason));
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		let trimmed = stderr.trim();
+		if trimmed.is_empty() {
+			let reason = if program == "git" {
+				format!("`git {}` exited with {}", args.join(" "), output.status)
+			} else {
+				format!("HTTP fetch failed with {}", output.status)
+			};
+			return Err(remote_err(namespace, location, &reason));
+		}
+		return Err(remote_err(namespace, location, trimmed));
 	}
 
-	Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+	Ok(output.stdout)
+}
+
+#[cold]
+#[inline(never)]
+fn run_git(
+	dir: Option<&str>,
+	args: &[&str],
+	namespace: &str,
+	source_display: &str,
+) -> MdtResult<String> {
+	let stdout = run_remote_cmd("git", dir, args, namespace, source_display)?;
+	Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn validate_git_subpath(
+	tmp_dir: &Path,
+	subpath: &Path,
+	namespace: &str,
+	source_display: &str,
+) -> MdtResult<()> {
+	let candidate = tmp_dir.join(subpath);
+	let Ok(meta) = std::fs::metadata(&candidate) else {
+		return Err(remote_err(
+			namespace,
+			source_display,
+			&format!(
+				"subpath `{}` does not exist in repository",
+				subpath.display()
+			),
+		));
+	};
+	if !(meta.is_dir() || (meta.is_file() && is_template_file(&candidate))) {
+		return Err(remote_err(
+			namespace,
+			source_display,
+			&format!(
+				"subpath `{}` must be a directory or `*.t.md` file",
+				subpath.display()
+			),
+		));
+	}
+	if let (Ok(canon_root), Ok(canon_sub)) = (tmp_dir.canonicalize(), candidate.canonicalize()) {
+		if !canon_sub.starts_with(&canon_root) {
+			return Err(remote_err(
+				namespace,
+				source_display,
+				&format!(
+					"subpath `{}` escapes the repository root",
+					subpath.display()
+				),
+			));
+		}
+	}
+	Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn checkout_git_tmp(
+	tmp_dir: &Path,
+	dest_dir: &Path,
+	repo_spec: &str,
+	namespace: &str,
+	git: &GitTemplateSource,
+	locked: Option<&LockedNamespace>,
+) -> MdtResult<String> {
+	let tmp_str = tmp_dir.to_string_lossy().into_owned();
+	let source_display = git.git.as_str();
+	let target_rev = git
+		.rev
+		.as_deref()
+		.or_else(|| locked.and_then(|l| l.rev.as_deref()));
+
+	if let Some(rev) = target_rev {
+		std::fs::create_dir_all(tmp_dir)?;
+		run_git(
+			None,
+			&["init", "--quiet", &tmp_str],
+			namespace,
+			source_display,
+		)?;
+		run_git(
+			Some(&tmp_str),
+			&["remote", "add", "origin", "--", repo_spec],
+			namespace,
+			source_display,
+		)?;
+		// Try shallow direct-SHA fetch first; fall back to full fetch when
+		// servers disallow unadvertised SHA depth-1 fetches.
+		let checkout_target = if run_git(
+			Some(&tmp_str),
+			&["fetch", "--depth", "1", "--quiet", "origin", rev],
+			namespace,
+			source_display,
+		)
+		.is_ok()
+		{
+			"FETCH_HEAD"
+		} else {
+			run_git(
+				Some(&tmp_str),
+				&["fetch", "--quiet", "origin"],
+				namespace,
+				source_display,
+			)?;
+			rev
+		};
+		run_git(
+			Some(&tmp_str),
+			&["checkout", "--quiet", "--detach", checkout_target],
+			namespace,
+			source_display,
+		)?;
+	} else {
+		let mut args = vec!["clone", "--depth", "1"];
+		if let Some(ref_name) = git.tag.as_deref().or(git.branch.as_deref()) {
+			args.extend(["--branch", ref_name, "--single-branch"]);
+		}
+		args.extend(["--quiet", "--", repo_spec, &tmp_str]);
+		run_git(None, &args, namespace, source_display)?;
+	}
+
+	let resolved_rev = run_git(
+		Some(&tmp_str),
+		&["rev-parse", "HEAD"],
+		namespace,
+		source_display,
+	)?;
+
+	// Validate optional subpath inside the checkout and guard against symlink escape.
+	if let Some(subpath) = &git.path {
+		validate_git_subpath(tmp_dir, subpath, namespace, source_display)?;
+	}
+
+	// Drop `.git/` metadata to keep `.mdt/cache/templates/` compact.
+	let git_dir = tmp_dir.join(".git");
+	if git_dir.exists() {
+		remove_dir_all_force(&git_dir);
+	}
+
+	if dest_dir.exists() {
+		remove_dir_all_force(dest_dir);
+	}
+	std::fs::rename(tmp_dir, dest_dir)?;
+
+	Ok(resolved_rev)
 }
 
 #[cold]
@@ -872,144 +1051,8 @@ fn fetch_git_namespace(
 		now_unix_nanos()
 	));
 	let repo_spec = resolve_git_repo_spec(root, git.git.trim());
-	let source_display = git.git.as_str();
 
-	let result = (|| -> MdtResult<String> {
-		let tmp_str = tmp_dir.to_string_lossy().into_owned();
-		let target_rev = git
-			.rev
-			.as_deref()
-			.or_else(|| locked.and_then(|l| l.rev.as_deref()));
-
-		if let Some(rev) = target_rev {
-			std::fs::create_dir_all(&tmp_dir)?;
-			run_git(&["init", "--quiet", &tmp_str], namespace, source_display)?;
-			run_git(
-				&["-C", &tmp_str, "remote", "add", "origin", "--", &repo_spec],
-				namespace,
-				source_display,
-			)?;
-			// Try shallow direct-SHA fetch first; fall back to full fetch when
-			// servers disallow unadvertised SHA depth-1 fetches.
-			let shallow = run_git(
-				&[
-					"-C", &tmp_str, "fetch", "--depth", "1", "--quiet", "origin", rev,
-				],
-				namespace,
-				source_display,
-			);
-			if shallow.is_ok() {
-				run_git(
-					&[
-						"-C",
-						&tmp_str,
-						"checkout",
-						"--quiet",
-						"--detach",
-						"FETCH_HEAD",
-					],
-					namespace,
-					source_display,
-				)?;
-			} else {
-				run_git(
-					&["-C", &tmp_str, "fetch", "--quiet", "origin"],
-					namespace,
-					source_display,
-				)?;
-				run_git(
-					&["-C", &tmp_str, "checkout", "--quiet", "--detach", rev],
-					namespace,
-					source_display,
-				)?;
-			}
-		} else if let Some(ref_name) = git.tag.as_deref().or(git.branch.as_deref()) {
-			run_git(
-				&[
-					"clone",
-					"--depth",
-					"1",
-					"--branch",
-					ref_name,
-					"--single-branch",
-					"--quiet",
-					"--",
-					&repo_spec,
-					&tmp_str,
-				],
-				namespace,
-				source_display,
-			)?;
-		} else {
-			run_git(
-				&[
-					"clone", "--depth", "1", "--quiet", "--", &repo_spec, &tmp_str,
-				],
-				namespace,
-				source_display,
-			)?;
-		}
-
-		let resolved_rev = run_git(
-			&["-C", &tmp_str, "rev-parse", "HEAD"],
-			namespace,
-			source_display,
-		)?;
-
-		// Validate optional subpath inside the checkout and guard against symlink escape.
-		if let Some(subpath) = &git.path {
-			let candidate = tmp_dir.join(subpath);
-			let Ok(meta) = std::fs::metadata(&candidate) else {
-				return Err(remote_err(
-					namespace,
-					source_display,
-					format!(
-						"subpath `{}` does not exist in repository",
-						subpath.display()
-					),
-				));
-			};
-			if !(meta.is_dir() || (meta.is_file() && is_template_file(&candidate))) {
-				return Err(remote_err(
-					namespace,
-					source_display,
-					format!(
-						"subpath `{}` must be a directory or `*.t.md` file",
-						subpath.display()
-					),
-				));
-			}
-			if let (Ok(canon_root), Ok(canon_sub)) =
-				(tmp_dir.canonicalize(), candidate.canonicalize())
-			{
-				if !canon_sub.starts_with(&canon_root) {
-					return Err(remote_err(
-						namespace,
-						source_display,
-						format!(
-							"subpath `{}` escapes the repository root",
-							subpath.display()
-						),
-					));
-				}
-			}
-		}
-
-		// Drop `.git/` metadata to keep `.mdt/cache/templates/` compact.
-		let git_dir = tmp_dir.join(".git");
-		if git_dir.exists() {
-			remove_dir_all_force(&git_dir);
-		}
-
-		if dest_dir.exists() {
-			remove_dir_all_force(&dest_dir);
-		}
-		std::fs::rename(&tmp_dir, &dest_dir)?;
-
-		Ok(resolved_rev)
-	})();
-
-	match result {
+	match checkout_git_tmp(&tmp_dir, &dest_dir, &repo_spec, namespace, git, locked) {
 		Ok(resolved_rev) => {
 			let scan_path = match &git.path {
 				Some(subpath) => dest_dir.join(subpath),
@@ -1091,22 +1134,14 @@ fn fetch_url_namespace(
 	config_hash: &str,
 ) -> MdtResult<MaterializedRemote> {
 	let url = url_source.url.trim();
-	let output = Command::new("curl")
-		.args(["-fsSL", "--max-time", "30", "--", url])
-		.output()
-		.map_err(|err| remote_err(namespace, url, format!("failed to execute `curl`: {err}")))?;
+	let bytes = run_remote_cmd(
+		"curl",
+		None,
+		&["-fsSL", "--max-time", "30", "--", url],
+		namespace,
+		url,
+	)?;
 
-	if !output.status.success() {
-		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-		let reason = if stderr.is_empty() {
-			format!("HTTP fetch failed with {}", output.status)
-		} else {
-			stderr
-		};
-		return Err(remote_err(namespace, url, reason));
-	}
-
-	let bytes = output.stdout;
 	if std::str::from_utf8(&bytes).is_err() {
 		return Err(remote_err(
 			namespace,
@@ -1126,7 +1161,7 @@ fn fetch_url_namespace(
 			return Err(remote_err(
 				namespace,
 				url,
-				format!("SHA-256 mismatch: expected `{expected}`, got `{actual_sha}`"),
+				&format!("SHA-256 mismatch: expected `{expected}`, got `{actual_sha}`"),
 			));
 		}
 	}

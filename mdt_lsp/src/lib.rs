@@ -167,6 +167,7 @@ fn empty_project_context() -> ProjectContext {
 impl WorkspaceState {
 	/// Store the result of a successful project scan and compile its formatter
 	/// glob rules once.
+	#[inline(never)]
 	fn apply_scan(&mut self, ctx: ProjectContext) {
 		self.formatter_pipeline = FormatterPipeline::compile(&ctx.formatters);
 		self.ctx = ctx;
@@ -178,6 +179,7 @@ impl WorkspaceState {
 	}
 
 	/// Resolve the configured template namespace and origin for `file_path`.
+	#[inline(never)]
 	fn resolve_provider_mount(&self, file_path: &Path) -> (Option<String>, TemplateOrigin) {
 		if !self.ctx.root.as_os_str().is_empty() {
 			if let Some((ns, origin)) =
@@ -233,6 +235,7 @@ impl WorkspaceState {
 	/// Incrementally update a single document in the project state.
 	/// For template files, this updates providers without a full rescan.
 	/// For non-template files, this updates consumers for that file.
+	#[inline(never)]
 	fn update_document_in_project(&mut self, uri: &Uri) {
 		let Some(doc) = self.documents.get(uri) else {
 			return;
@@ -243,7 +246,6 @@ impl WorkspaceState {
 		};
 
 		let is_template = is_template_file(&file_path);
-
 		let (namespace, origin) = self.resolve_provider_mount(&file_path);
 
 		if is_template {
@@ -257,42 +259,36 @@ impl WorkspaceState {
 				.retain(|_, entry| entry.file != file_path);
 		}
 
-		for block in &doc.blocks {
-			let block_content = extract_content_between_tags(&doc.content, block);
+		// Update consumers for this file: remove existing then re-add (only for
+		// local project files, matching `mdt_core` scan behavior).
+		self.ctx.project.consumers.retain(|c| c.file != file_path);
 
+		let record_consumers = origin == TemplateOrigin::Local;
+		for block in &doc.blocks {
 			if block.r#type == BlockType::Provider && is_template {
 				let entry = ProviderEntry {
 					block: block.clone(),
 					file: file_path.clone(),
-					content: block_content,
+					content: extract_content_between_tags(&doc.content, block),
 					namespace: namespace.clone(),
 					origin,
 				};
 				let qualified_name = entry.qualified_name().into_owned();
 				self.ctx.project.providers.insert(qualified_name, entry);
-			}
-		}
-
-		// Update consumers for this file: remove existing then re-add (only for
-		// local project files, matching `mdt_core` scan behavior).
-		let consumers = &mut self.ctx.project.consumers;
-		consumers.retain(|c| c.file != file_path);
-
-		if origin == TemplateOrigin::Local {
-			for block in &doc.blocks {
-				if matches!(block.r#type, BlockType::Consumer | BlockType::Inline) {
-					let block_content = extract_content_between_tags(&doc.content, block);
-					consumers.push(ConsumerEntry {
-						block: block.clone(),
-						file: file_path.clone(),
-						content: block_content,
-					});
-				}
+			} else if record_consumers
+				&& matches!(block.r#type, BlockType::Consumer | BlockType::Inline)
+			{
+				self.ctx.project.consumers.push(ConsumerEntry {
+					block: block.clone(),
+					file: file_path.clone(),
+					content: extract_content_between_tags(&doc.content, block),
+				});
 			}
 		}
 	}
 
 	/// Parse a single document and update its cached state.
+	#[inline(never)]
 	fn parse_document(&mut self, uri: &Uri, content: String) {
 		let (blocks, parse_diagnostics) =
 			parse_document_content(uri, &content, &self.ctx.markdown_codeblocks);
@@ -358,6 +354,7 @@ struct ProviderConflictIndex<'a> {
 }
 
 impl<'a> ProviderConflictIndex<'a> {
+	#[inline(never)]
 	fn build(
 		state: &'a WorkspaceState,
 		uri: &Uri,
@@ -405,18 +402,14 @@ impl<'a> ProviderConflictIndex<'a> {
 			}
 		}
 
-		let consumed_names: HashSet<&'a str> = if origin == TemplateOrigin::Local {
-			state
-				.ctx
-				.project
-				.consumers
-				.iter()
-				.filter(|consumer| consumer.block.r#type == BlockType::Consumer)
-				.map(|consumer| consumer.block.name.as_str())
-				.collect()
-		} else {
-			HashSet::new()
-		};
+		let mut consumed_names: HashSet<&'a str> = HashSet::new();
+		if origin == TemplateOrigin::Local {
+			for consumer in &state.ctx.project.consumers {
+				if consumer.block.r#type == BlockType::Consumer {
+					consumed_names.insert(consumer.block.name.as_str());
+				}
+			}
+		}
 
 		Self {
 			namespace,
@@ -429,6 +422,7 @@ impl<'a> ProviderConflictIndex<'a> {
 	/// Count provider definitions for `qualified_name` in the current document
 	/// and collect conflicting provider files from other open documents and
 	/// cached project state.
+	#[inline(never)]
 	fn conflicts_for(
 		&self,
 		state: &WorkspaceState,
@@ -561,6 +555,7 @@ impl MdtLanguageServer {
 	}
 
 	/// Publish diagnostics for a single document.
+	#[inline(never)]
 	fn publish_diagnostics_for(&self, uri: &Uri) {
 		let diagnostics = {
 			let state = self.read_state();
@@ -572,6 +567,7 @@ impl MdtLanguageServer {
 	}
 
 	/// Handle a document being opened — parse it and publish diagnostics.
+	#[inline(never)]
 	fn on_document_change(&self, uri: &Uri, content: String) {
 		{
 			let mut state = self.write_state();
@@ -580,6 +576,7 @@ impl MdtLanguageServer {
 		self.publish_diagnostics_for(uri);
 	}
 
+	#[inline(never)]
 	pub fn initialize(&self, workspace_folders: &[WorkspaceFolder]) -> LspResult<Value> {
 		// Determine workspace root from `workspaceFolders`; the deprecated
 		// `rootUri` fallback was removed in the 1.0 cleanup — clients that
@@ -617,6 +614,7 @@ impl MdtLanguageServer {
 		self.on_document_change(uri, content);
 	}
 
+	#[inline(never)]
 	pub fn did_change(&self, uri: &Uri, content_changes: Vec<TextDocumentContentChangeEvent>) {
 		let changed = {
 			let mut guard = self.write_state();
@@ -674,6 +672,7 @@ impl MdtLanguageServer {
 		}
 	}
 
+	#[inline(never)]
 	pub fn did_save(&self, uri: &Uri) {
 		let is_config = uri.path().as_str().ends_with("mdt.toml");
 
@@ -702,6 +701,7 @@ impl MdtLanguageServer {
 		self.publish_diagnostics_for(uri);
 	}
 
+	#[inline(never)]
 	pub fn did_close(&self, uri: Uri) {
 		{
 			let mut state = self.write_state();
@@ -849,31 +849,61 @@ fn block_label(block_type: BlockType) -> &'static str {
 	}
 }
 
+#[inline(never)]
+fn make_diag(
+	range: Range,
+	severity: DiagnosticSeverity,
+	message: String,
+	data: Option<Value>,
+) -> Diagnostic {
+	Diagnostic {
+		range,
+		severity: Some(severity),
+		source: Some("mdt".to_string()),
+		message,
+		data,
+	}
+}
+
+#[inline(never)]
+fn push_block_diag(
+	diagnostics: &mut Vec<Diagnostic>,
+	block: &Block,
+	severity: DiagnosticSeverity,
+	message: String,
+) {
+	diagnostics.push(make_diag(
+		to_lsp_range(&block.opening),
+		severity,
+		message,
+		None,
+	));
+}
+
 /// The diagnostic for a consumer or inline block whose content differs from
 /// what `mdt update` would write. `data.expected_content` carries the
 /// replacement text.
+#[inline(never)]
 fn stale_diagnostic(block: &Block, expected: &str) -> Diagnostic {
-	Diagnostic {
-		range: to_lsp_range(&block.opening),
-		severity: Some(DiagnosticSeverity::WARNING),
-		source: Some("mdt".to_string()),
-		message: format!(
+	let mut data = JsonObj::new();
+	data.str("kind", "stale")
+		.str("block_name", &block.name)
+		.str("expected_content", expected);
+	make_diag(
+		to_lsp_range(&block.opening),
+		DiagnosticSeverity::WARNING,
+		format!(
 			"{} `{}` is out of date",
 			block_label(block.r#type),
 			block.name
 		),
-		data: Some(
-			JsonObj::new()
-				.field("kind", Value::String("stale".to_string()))
-				.field("block_name", Value::String(block.name.clone()))
-				.field("expected_content", Value::String(expected.to_string()))
-				.build(),
-		),
-	}
+		Some(data.build()),
+	)
 }
 
 /// Convert a parser diagnostic to an LSP diagnostic at the position it
 /// reports. Returns `None` for kinds this server does not know yet.
+#[inline(never)]
 fn parse_diagnostic_to_lsp(diagnostic: &ParseDiagnostic) -> Option<Diagnostic> {
 	let (line, column, severity, message) = match diagnostic {
 		ParseDiagnostic::UnclosedBlock { name, line, column } => {
@@ -952,16 +982,15 @@ fn parse_diagnostic_to_lsp(diagnostic: &ParseDiagnostic) -> Option<Diagnostic> {
 		line: line.saturating_sub(1) as u32,
 		character: column.saturating_sub(1) as u32,
 	};
-	Some(Diagnostic {
-		range: Range {
+	Some(make_diag(
+		Range {
 			start: position,
 			end: position,
 		},
-		severity: Some(severity),
-		source: Some("mdt".to_string()),
+		severity,
 		message,
-		..Default::default()
-	})
+		None,
+	))
 }
 
 /// Compute diagnostics for a single document, matching what `mdt check`
@@ -980,11 +1009,12 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 		return Vec::new();
 	};
 
-	let mut diagnostics: Vec<Diagnostic> = doc
-		.parse_diagnostics
-		.iter()
-		.filter_map(parse_diagnostic_to_lsp)
-		.collect();
+	let mut diagnostics = Vec::with_capacity(doc.parse_diagnostics.len());
+	for diag in &doc.parse_diagnostics {
+		if let Some(lsp_diag) = parse_diagnostic_to_lsp(diag) {
+			diagnostics.push(lsp_diag);
+		}
+	}
 	let doc_path = document_path(uri);
 	let is_template = is_template_file(&doc_path);
 	let check_staleness = !state.formatter_applies(&doc_path);
@@ -1006,26 +1036,24 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 						}
 					}
 					ExpectedContent::NoProvider => {
-						diagnostics.push(Diagnostic {
-							range: to_lsp_range(&block.opening),
-							severity: Some(DiagnosticSeverity::ERROR),
-							source: Some("mdt".to_string()),
-							message: missing_provider_message(state, &block.name),
-							..Default::default()
-						});
+						push_block_diag(
+							&mut diagnostics,
+							block,
+							DiagnosticSeverity::ERROR,
+							missing_provider_message(state, &block.name),
+						);
 					}
 					ExpectedContent::RenderFailed(message) => {
-						diagnostics.push(Diagnostic {
-							range: to_lsp_range(&block.opening),
-							severity: Some(DiagnosticSeverity::ERROR),
-							source: Some("mdt".to_string()),
-							message: format!(
+						push_block_diag(
+							&mut diagnostics,
+							block,
+							DiagnosticSeverity::ERROR,
+							format!(
 								"{} `{}` failed to render: {message}",
 								block_label(block.r#type),
 								block.name
 							),
-							..Default::default()
-						});
+						);
 					}
 					_ => {}
 				}
@@ -1040,29 +1068,23 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 						index.conflicts_for(state, uri, &qualified_name);
 
 					if current_count > 1 || !other_files.is_empty() {
-						let mut details = Vec::new();
-
-						if current_count > 1 {
-							details.push("multiple definitions in this file".to_string());
-						}
-
-						details.extend(
-							other_files
-								.iter()
-								.map(|path| format!("`{}`", path.display())),
+						let mut msg = format!(
+							"Duplicate provider block `{qualified_name}`. Provider names are \
+							 global; conflicts found in "
 						);
-
-						diagnostics.push(Diagnostic {
-							range: to_lsp_range(&block.opening),
-							severity: Some(DiagnosticSeverity::ERROR),
-							source: Some("mdt".to_string()),
-							message: format!(
-								"Duplicate provider block `{qualified_name}`. Provider names are \
-								 global; conflicts found in {}",
-								details.join(", ")
-							),
-							..Default::default()
-						});
+						let mut need_comma = false;
+						if current_count > 1 {
+							msg.push_str("multiple definitions in this file");
+							need_comma = true;
+						}
+						for path in &other_files {
+							if need_comma {
+								msg.push_str(", ");
+							}
+							let _ = write!(msg, "`{}`", path.display());
+							need_comma = true;
+						}
+						push_block_diag(&mut diagnostics, block, DiagnosticSeverity::ERROR, msg);
 						continue;
 					}
 
@@ -1071,25 +1093,23 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 					if index.origin == TemplateOrigin::Local
 						&& !index.consumed_names.contains(qualified_name.as_ref())
 					{
-						diagnostics.push(Diagnostic {
-							range: to_lsp_range(&block.opening),
-							severity: Some(DiagnosticSeverity::WARNING),
-							source: Some("mdt".to_string()),
-							message: format!("Provider block `{qualified_name}` has no consumers"),
-							..Default::default()
-						});
+						push_block_diag(
+							&mut diagnostics,
+							block,
+							DiagnosticSeverity::WARNING,
+							format!("Provider block `{qualified_name}` has no consumers"),
+						);
 					}
 				} else {
-					diagnostics.push(Diagnostic {
-						range: to_lsp_range(&block.opening),
-						severity: Some(DiagnosticSeverity::WARNING),
-						source: Some("mdt".to_string()),
-						message: format!(
+					push_block_diag(
+						&mut diagnostics,
+						block,
+						DiagnosticSeverity::WARNING,
+						format!(
 							"Provider block `{}` is only recognized in *.t.md template files",
 							block.name
 						),
-						..Default::default()
-					});
+					);
 				}
 			}
 			_ => {}
@@ -1101,24 +1121,25 @@ fn compute_diagnostics(state: &WorkspaceState, uri: &Uri) -> Vec<Diagnostic> {
 
 /// The message for a consumer whose name matches no provider, suggesting
 /// similarly named providers.
+#[inline(never)]
 fn missing_provider_message(state: &WorkspaceState, name: &str) -> String {
 	let suggestions = suggest_similar_provider_names(
 		name,
 		state.ctx.project.providers.keys().map(String::as_str),
 	);
 
-	if suggestions.is_empty() {
-		return format!("No provider found for consumer block `{name}`");
+	let mut msg = format!("No provider found for consumer block `{name}`");
+	if !suggestions.is_empty() {
+		msg.push_str(". Did you mean: ");
+		for (idx, suggestion) in suggestions.iter().enumerate() {
+			if idx > 0 {
+				msg.push_str(", ");
+			}
+			let _ = write!(msg, "`{suggestion}`");
+		}
+		msg.push('?');
 	}
-
-	format!(
-		"No provider found for consumer block `{name}`. Did you mean: {}?",
-		suggestions
-			.iter()
-			.map(|suggestion| format!("`{suggestion}`"))
-			.collect::<Vec<_>>()
-			.join(", ")
-	)
+	msg
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,32 +1147,15 @@ fn missing_provider_message(state: &WorkspaceState, name: &str) -> String {
 // ---------------------------------------------------------------------------
 /// Find the block at a given cursor position.
 fn find_block_at_position(blocks: &[Block], position: Position) -> Option<&Block> {
-	for block in blocks {
-		let opening_range = to_lsp_range(&block.opening);
-
-		if position_in_range(position, opening_range) {
-			return Some(block);
-		}
-	}
-
-	None
+	blocks
+		.iter()
+		.find(|block| position_in_range(position, to_lsp_range(&block.opening)))
 }
 
 /// Check if a position is within a range.
 fn position_in_range(pos: Position, range: Range) -> bool {
-	if pos.line < range.start.line || pos.line > range.end.line {
-		return false;
-	}
-
-	if pos.line == range.start.line && pos.character < range.start.character {
-		return false;
-	}
-
-	if pos.line == range.end.line && pos.character > range.end.character {
-		return false;
-	}
-
-	true
+	let p = (pos.line, pos.character);
+	p >= (range.start.line, range.start.character) && p <= (range.end.line, range.end.character)
 }
 
 /// Compute hover information at a position.
@@ -1216,14 +1220,14 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 			}
 
 			let content = extract_content_between_tags(&doc.content, block);
-			let consumer_files: Vec<String> = state
-				.ctx
-				.project
-				.consumers
-				.iter()
-				.filter(|c| c.block.r#type == BlockType::Consumer && c.block.name == qualified_name)
-				.map(|c| format!("`{}`", c.file.display()))
-				.collect();
+			let mut consumer_files = Vec::new();
+			for consumer in &state.ctx.project.consumers {
+				if consumer.block.r#type == BlockType::Consumer
+					&& consumer.block.name == qualified_name
+				{
+					consumer_files.push(consumer.file.as_path());
+				}
+			}
 
 			let _ = write!(
 				out,
@@ -1232,7 +1236,13 @@ fn compute_hover(state: &WorkspaceState, uri: &Uri, position: Position) -> Optio
 			);
 
 			if !consumer_files.is_empty() {
-				let _ = write!(out, "\n**Consumers in:** {}", consumer_files.join(", "));
+				out.push_str("\n**Consumers in:** ");
+				for (idx, file) in consumer_files.iter().enumerate() {
+					if idx > 0 {
+						out.push_str(", ");
+					}
+					let _ = write!(out, "`{}`", file.display());
+				}
 			}
 
 			write_content_preview(&mut out, &content);
@@ -1363,93 +1373,91 @@ fn compute_completions(
 /// namespace prefix such as `cli.`), results are filtered to names starting
 /// with `typed` and carry a [`TextEdit`] covering `replace_range` so editors
 /// replace `cli.` cleanly instead of inserting `cli.cli.install`.
+#[inline(never)]
 fn block_name_completions(
 	state: &WorkspaceState,
 	prefix: Option<(&str, Range)>,
 ) -> Vec<CompletionItem> {
-	state
-		.ctx
-		.project
-		.providers
-		.iter()
-		.filter(|(name, _)| prefix.is_none_or(|(typed, _)| name.starts_with(typed)))
-		.map(|(name, entry)| {
-			CompletionItem {
-				label: name.clone(),
-				kind: Some(CompletionItemKind::REFERENCE),
-				detail: Some(format!("Provider from {}", entry.file.display())),
-				documentation: Some(MarkupContent {
-					kind: MarkupKind::Markdown,
-					value: format!("```\n{}\n```", entry.content.trim()),
-				}),
-				text_edit: prefix.map(|(_, range)| {
-					TextEdit {
-						range,
-						new_text: name.clone(),
-					}
-				}),
-				..Default::default()
-			}
-		})
-		.collect()
+	let mut items = Vec::new();
+	for (name, entry) in &state.ctx.project.providers {
+		if prefix.is_some_and(|(typed, _)| !name.starts_with(typed)) {
+			continue;
+		}
+		items.push(CompletionItem {
+			label: name.clone(),
+			kind: Some(CompletionItemKind::REFERENCE),
+			detail: Some(format!("Provider from {}", entry.file.display())),
+			documentation: Some(MarkupContent {
+				kind: MarkupKind::Markdown,
+				value: format!("```\n{}\n```", entry.content.trim()),
+			}),
+			text_edit: prefix.map(|(_, range)| {
+				TextEdit {
+					range,
+					new_text: name.clone(),
+				}
+			}),
+			..Default::default()
+		});
+	}
+	items
 }
 
-/// Generate completion items for transformer names.
-fn transformer_completions() -> Vec<CompletionItem> {
-	let transformers = [
-		("trim", "Remove leading and trailing whitespace"),
-		("trimStart", "Remove leading whitespace"),
-		("trimEnd", "Remove trailing whitespace"),
-		(
-			"indent",
-			"Indent each line with a string. Usage: `indent:\"  \"`",
-		),
-		(
-			"prefix",
-			"Add a prefix before content. Usage: `prefix:\"// \"`",
-		),
-		(
-			"suffix",
-			"Add a suffix after content. Usage: `suffix:\"\\n\"`",
-		),
-		(
-			"linePrefix",
-			"Add a prefix before each line. Usage: `linePrefix:\"/// \"`",
-		),
-		(
-			"lineSuffix",
-			"Add a suffix after each line. Usage: `lineSuffix:\" \\\\\"`",
-		),
-		("wrap", "Wrap content with a string. Usage: `wrap:\"**\"`"),
-		(
-			"codeBlock",
-			"Wrap in a fenced code block. Usage: `codeBlock:\"ts\"`",
-		),
-		("code", "Wrap in inline code backticks"),
-		(
-			"replace",
-			"Replace a substring. Usage: `replace:\"old\":\"new\"`",
-		),
-		(
-			"if",
-			"Conditionally include content based on a data value. Usage: \
-			 `if:\"config.features.enabled\"`",
-		),
-	];
+const TRANSFORMERS: &[(&str, &str)] = &[
+	("trim", "Remove leading and trailing whitespace"),
+	("trimStart", "Remove leading whitespace"),
+	("trimEnd", "Remove trailing whitespace"),
+	(
+		"indent",
+		"Indent each line with a string. Usage: `indent:\"  \"`",
+	),
+	(
+		"prefix",
+		"Add a prefix before content. Usage: `prefix:\"// \"`",
+	),
+	(
+		"suffix",
+		"Add a suffix after content. Usage: `suffix:\"\\n\"`",
+	),
+	(
+		"linePrefix",
+		"Add a prefix before each line. Usage: `linePrefix:\"/// \"`",
+	),
+	(
+		"lineSuffix",
+		"Add a suffix after each line. Usage: `lineSuffix:\" \\\\\"`",
+	),
+	("wrap", "Wrap content with a string. Usage: `wrap:\"**\"`"),
+	(
+		"codeBlock",
+		"Wrap in a fenced code block. Usage: `codeBlock:\"ts\"`",
+	),
+	("code", "Wrap in inline code backticks"),
+	(
+		"replace",
+		"Replace a substring. Usage: `replace:\"old\":\"new\"`",
+	),
+	(
+		"if",
+		"Conditionally include content based on a data value. Usage: \
+		 `if:\"config.features.enabled\"`",
+	),
+];
 
-	transformers
-		.iter()
-		.enumerate()
-		.map(|(i, (name, desc))| {
-			CompletionItem {
-				label: (*name).to_string(),
-				kind: Some(CompletionItemKind::FUNCTION),
-				detail: Some((*desc).to_string()),
-				sort_text: Some(format!("{i:02}")),
-				..Default::default()
-			}
-		})
-		.collect()
+/// Generate completion items for transformer names.
+#[inline(never)]
+fn transformer_completions() -> Vec<CompletionItem> {
+	let mut items = Vec::with_capacity(TRANSFORMERS.len());
+	for (i, &(name, desc)) in TRANSFORMERS.iter().enumerate() {
+		items.push(CompletionItem {
+			label: name.to_string(),
+			kind: Some(CompletionItemKind::FUNCTION),
+			detail: Some(desc.to_string()),
+			sort_text: Some(format!("{i:02}")),
+			..Default::default()
+		});
+	}
+	items
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,6 +1470,7 @@ fn transformer_completions() -> Vec<CompletionItem> {
 /// Unix-style paths such as `/tmp/test/readme.md` are not absolute on
 /// Windows, so build the URI text directly in that case to keep behavior
 /// identical across platforms.
+#[inline(never)]
 fn path_to_uri(path: &Path) -> Option<Uri> {
 	if let Some(uri) = Uri::from_file_path(path) {
 		return Some(uri);
@@ -1477,6 +1486,23 @@ fn path_to_uri(path: &Path) -> Option<Uri> {
 }
 
 #[inline(never)]
+fn path_location(file: &Path, pos: &mdt_core::Position) -> Option<Location> {
+	Some(Location {
+		uri: path_to_uri(file)?,
+		range: to_lsp_range(pos),
+	})
+}
+
+#[inline(never)]
+fn block_qualified_name(state: &WorkspaceState, uri: &Uri, block: &Block) -> String {
+	if block.r#type == BlockType::Provider {
+		state.qualified_provider_name(uri, &block.name)
+	} else {
+		block.name.clone()
+	}
+}
+
+#[inline(never)]
 fn compute_goto_definition(
 	state: &WorkspaceState,
 	uri: &Uri,
@@ -1489,40 +1515,29 @@ fn compute_goto_definition(
 		BlockType::Consumer => {
 			// Navigate to the provider definition.
 			let provider = state.ctx.project.providers.get(&block.name)?;
-			let target_uri = path_to_uri(&provider.file)?;
-			let target_range = to_lsp_range(&provider.block.opening);
-
-			Some(GotoDefinitionResponse::Scalar(Location {
-				uri: target_uri,
-				range: target_range,
-			}))
+			Some(GotoDefinitionResponse::Scalar(path_location(
+				&provider.file,
+				&provider.block.opening,
+			)?))
 		}
 		BlockType::Provider => {
 			let qualified_name = state.qualified_provider_name(uri, &block.name);
 			// Navigate to all consumers of this provider.
-			let locations: Vec<Location> = state
-				.ctx
-				.project
-				.consumers
-				.iter()
-				.filter(|c| c.block.r#type == BlockType::Consumer && c.block.name == qualified_name)
-				.filter_map(|c| {
-					let consumer_uri = path_to_uri(&c.file)?;
-					Some(Location {
-						uri: consumer_uri,
-						range: to_lsp_range(&c.block.opening),
-					})
-				})
-				.collect();
+			let mut locations = Vec::new();
+			for consumer in &state.ctx.project.consumers {
+				if consumer.block.r#type == BlockType::Consumer
+					&& consumer.block.name == qualified_name
+				{
+					if let Some(loc) = path_location(&consumer.file, &consumer.block.opening) {
+						locations.push(loc);
+					}
+				}
+			}
 
-			if locations.is_empty() {
-				None
-			} else if locations.len() == 1 {
-				Some(GotoDefinitionResponse::Scalar(
-					locations.into_iter().next()?,
-				))
-			} else {
-				Some(GotoDefinitionResponse::Array(locations))
+			match locations.len() {
+				0 => None,
+				1 => Some(GotoDefinitionResponse::Scalar(locations.pop()?)),
+				_ => Some(GotoDefinitionResponse::Array(locations)),
 			}
 		}
 		_ => None,
@@ -1652,10 +1667,8 @@ fn compute_code_actions(state: &WorkspaceState, uri: &Uri, range: Range) -> Vec<
 
 /// Check if two ranges overlap.
 fn ranges_overlap(a: Range, b: Range) -> bool {
-	!(a.end.line < b.start.line
-		|| (a.end.line == b.start.line && a.end.character < b.start.character)
-		|| b.end.line < a.start.line
-		|| (b.end.line == a.start.line && b.end.character < a.start.character))
+	(a.end.line, a.end.character) >= (b.start.line, b.start.character)
+		&& (b.end.line, b.end.character) >= (a.start.line, a.start.character)
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,46 +1685,25 @@ fn compute_references(
 ) -> Option<Vec<Location>> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
-	let target_name = if block.r#type == BlockType::Provider {
-		state.qualified_provider_name(uri, &block.name)
-	} else {
-		block.name.clone()
-	};
-
+	let target_name = block_qualified_name(state, uri, block);
 	let mut locations = Vec::new();
 
-	if block.r#type == BlockType::Inline {
-		// Inline blocks only reference other inline blocks of the same name.
-		for consumer in &state.ctx.project.consumers {
-			if consumer.block.r#type == BlockType::Inline && consumer.block.name == target_name {
-				if let Some(consumer_uri) = path_to_uri(&consumer.file) {
-					locations.push(Location {
-						uri: consumer_uri,
-						range: to_lsp_range(&consumer.block.opening),
-					});
-				}
-			}
-		}
+	let consumer_kind = if block.r#type == BlockType::Inline {
+		BlockType::Inline
 	} else {
 		// Include the provider location if it exists.
 		if let Some(provider) = state.ctx.project.providers.get(&target_name) {
-			if let Some(provider_uri) = path_to_uri(&provider.file) {
-				locations.push(Location {
-					uri: provider_uri,
-					range: to_lsp_range(&provider.block.opening),
-				});
+			if let Some(loc) = path_location(&provider.file, &provider.block.opening) {
+				locations.push(loc);
 			}
 		}
+		BlockType::Consumer
+	};
 
-		// Include all consumer locations.
-		for consumer in &state.ctx.project.consumers {
-			if consumer.block.r#type == BlockType::Consumer && consumer.block.name == target_name {
-				if let Some(consumer_uri) = path_to_uri(&consumer.file) {
-					locations.push(Location {
-						uri: consumer_uri,
-						range: to_lsp_range(&consumer.block.opening),
-					});
-				}
+	for consumer in &state.ctx.project.consumers {
+		if consumer.block.r#type == consumer_kind && consumer.block.name == target_name {
+			if let Some(loc) = path_location(&consumer.file, &consumer.block.opening) {
+				locations.push(loc);
 			}
 		}
 	}
@@ -1726,59 +1718,44 @@ fn compute_references(
 // ---------------------------------------------------------------------------
 // Rename
 // ---------------------------------------------------------------------------
+fn advance_lsp_pos(base: Position, text: &str) -> Position {
+	let newlines = text.bytes().filter(|&b| b == b'\n').count() as u32;
+	let character = match text.rsplit_once('\n') {
+		Some((_, last_line)) => utf16_len(last_line),
+		None => base.character + utf16_len(text),
+	};
+	Position {
+		line: base.line + newlines,
+		character,
+	}
+}
+
 /// Find the range of the block name within a tag, given the tag text and
 /// the tag's starting LSP position. The name appears after `{@`, `{=`, `{~`, or
 /// `{/` in the tag text.
+#[inline(never)]
 fn find_name_range_in_tag(tag_text: &str, tag_start: Position, name: &str) -> Option<Range> {
 	// Tags have the form: `<!-- ` + open/close marker + name + ` -->`.
 	// Open markers: `{@` (provider), `{=` (consumer), `{~` (inline).
 	// Close marker: `{/`.
 	// We find one of these markers, then look for the name immediately after.
-	let tag_prefix_patterns = ["{@", "{=", "{~", "{/"];
 	let mut search_start = 0;
-
-	for pattern in &tag_prefix_patterns {
-		if let Some(pos) = tag_text[search_start..].find(pattern) {
-			search_start = search_start + pos + pattern.len();
+	for pattern in ["{@", "{=", "{~", "{/"] {
+		if let Some(pos) = tag_text.find(pattern) {
+			search_start = pos + pattern.len();
 			break;
 		}
 	}
 
 	// Find the name after the tag prefix.
-	let name_start_in_tag = tag_text[search_start..].find(name)?;
-	let name_byte_offset = search_start + name_start_in_tag;
+	let name_byte_offset = search_start + tag_text[search_start..].find(name)?;
+	let start = advance_lsp_pos(tag_start, &tag_text[..name_byte_offset]);
+	let end = advance_lsp_pos(
+		start,
+		&tag_text[name_byte_offset..name_byte_offset + name.len()],
+	);
 
-	// Calculate the LSP position of the name by counting characters from
-	// the tag start. LSP positions count UTF-16 code units, so measure the
-	// prefix and name in code units rather than bytes.
-	let before_name = &tag_text[..name_byte_offset];
-	let newline_count = before_name.bytes().filter(|&b| b == b'\n').count();
-
-	let start_line = tag_start.line + newline_count as u32;
-	let start_character = match before_name.rsplit_once('\n') {
-		Some((_, last_line)) => utf16_len(last_line),
-		None => tag_start.character + utf16_len(before_name),
-	};
-
-	let name_slice = &tag_text[name_byte_offset..name_byte_offset + name.len()];
-	let name_newlines = name_slice.bytes().filter(|&b| b == b'\n').count();
-
-	let end_line = start_line + name_newlines as u32;
-	let end_character = match name_slice.rsplit_once('\n') {
-		Some((_, last_line)) => utf16_len(last_line),
-		None => start_character + utf16_len(name),
-	};
-
-	Some(Range {
-		start: Position {
-			line: start_line,
-			character: start_character,
-		},
-		end: Position {
-			line: end_line,
-			character: end_character,
-		},
-	})
+	Some(Range { start, end })
 }
 
 /// Extract the text of a tag from the document content using the tag's mdt
@@ -1802,30 +1779,47 @@ fn rename_edits_for_block(
 	new_tag_name: &str,
 ) -> Vec<TextEdit> {
 	let mut edits = Vec::new();
-
-	let open_text = extract_tag_text(content, &blk.opening);
-	if let Some(range) =
-		find_name_range_in_tag(open_text, to_lsp_position(&blk.opening.start), old_tag_name)
-	{
-		edits.push(TextEdit {
-			range,
-			new_text: new_tag_name.to_string(),
-		});
+	for tag_pos in [&blk.opening, &blk.closing] {
+		let tag_text = extract_tag_text(content, tag_pos);
+		if let Some(range) =
+			find_name_range_in_tag(tag_text, to_lsp_position(&tag_pos.start), old_tag_name)
+		{
+			edits.push(TextEdit {
+				range,
+				new_text: new_tag_name.to_string(),
+			});
+		}
 	}
-
-	let close_text = extract_tag_text(content, &blk.closing);
-	if let Some(range) = find_name_range_in_tag(
-		close_text,
-		to_lsp_position(&blk.closing.start),
-		old_tag_name,
-	) {
-		edits.push(TextEdit {
-			range,
-			new_text: new_tag_name.to_string(),
-		});
-	}
-
 	edits
+}
+
+#[inline(never)]
+fn add_rename_edits<'a>(
+	state: &WorkspaceState,
+	disk_cache: &mut HashMap<&'a Path, Option<String>>,
+	changes: &mut HashMap<Uri, Vec<TextEdit>>,
+	file: &'a Path,
+	blk: &Block,
+	old_tag_name: &str,
+	new_tag_name: &str,
+) {
+	let Some(file_uri) = path_to_uri(file) else {
+		return;
+	};
+	let content = if let Some(open_doc) = state.documents.get(&file_uri) {
+		Some(open_doc.content.as_str())
+	} else {
+		disk_cache
+			.entry(file)
+			.or_insert_with(|| std::fs::read_to_string(file).ok())
+			.as_deref()
+	};
+	if let Some(content) = content {
+		let edits = rename_edits_for_block(content, blk, old_tag_name, new_tag_name);
+		if !edits.is_empty() {
+			changes.entry(file_uri).or_default().extend(edits);
+		}
+	}
 }
 
 /// Compute `prepare_rename`: validate the cursor is on a renameable block name
@@ -1835,17 +1829,16 @@ fn rename_edits_for_block(
 fn compute_prepare_rename(state: &WorkspaceState, uri: &Uri, position: Position) -> Option<Range> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
+	let target_name = block_qualified_name(state, uri, block);
 
-	let target_name = if block.r#type == BlockType::Provider {
-		state.qualified_provider_name(uri, &block.name)
-	} else {
-		block.name.clone()
-	};
-
-	if let Some(provider) = state.ctx.project.providers.get(&target_name) {
-		if provider.origin != TemplateOrigin::Local {
-			return None;
-		}
+	if state
+		.ctx
+		.project
+		.providers
+		.get(&target_name)
+		.is_some_and(|p| p.origin != TemplateOrigin::Local)
+	{
+		return None;
 	}
 
 	let tag_text = extract_tag_text(&doc.content, &block.opening);
@@ -1866,11 +1859,7 @@ fn compute_rename(
 ) -> Option<WorkspaceEdit> {
 	let doc = state.documents.get(uri)?;
 	let block = find_block_at_position(&doc.blocks, position)?;
-	let old_qualified = if block.r#type == BlockType::Provider {
-		state.qualified_provider_name(uri, &block.name)
-	} else {
-		block.name.clone()
-	};
+	let old_qualified = block_qualified_name(state, uri, block);
 
 	let provider = state.ctx.project.providers.get(&old_qualified);
 	if provider.is_some_and(|p| p.origin != TemplateOrigin::Local) {
@@ -1907,51 +1896,29 @@ fn compute_rename(
 
 	// Rename the provider tags if the provider exists.
 	if let Some(provider) = provider {
-		if let Some(provider_uri) = path_to_uri(&provider.file) {
-			let content = if let Some(open_doc) = state.documents.get(&provider_uri) {
-				Some(open_doc.content.as_str())
-			} else {
-				disk_cache
-					.entry(provider.file.as_path())
-					.or_insert_with(|| std::fs::read_to_string(&provider.file).ok())
-					.as_deref()
-			};
-			if let Some(content) = content {
-				let edits = rename_edits_for_block(
-					content,
-					&provider.block,
-					&provider.block.name,
-					&new_provider_raw,
-				);
-				if !edits.is_empty() {
-					changes.entry(provider_uri).or_default().extend(edits);
-				}
-			}
-		}
+		add_rename_edits(
+			state,
+			&mut disk_cache,
+			&mut changes,
+			provider.file.as_path(),
+			&provider.block,
+			&provider.block.name,
+			&new_provider_raw,
+		);
 	}
 
 	// Rename all consumers with this qualified name.
 	for consumer in &state.ctx.project.consumers {
-		if consumer.block.name != old_qualified {
-			continue;
-		}
-		let Some(consumer_uri) = path_to_uri(&consumer.file) else {
-			continue;
-		};
-		let content = if let Some(open_doc) = state.documents.get(&consumer_uri) {
-			Some(open_doc.content.as_str())
-		} else {
-			disk_cache
-				.entry(consumer.file.as_path())
-				.or_insert_with(|| std::fs::read_to_string(&consumer.file).ok())
-				.as_deref()
-		};
-		if let Some(content) = content {
-			let edits =
-				rename_edits_for_block(content, &consumer.block, &old_qualified, &new_qualified);
-			if !edits.is_empty() {
-				changes.entry(consumer_uri).or_default().extend(edits);
-			}
+		if consumer.block.name == old_qualified {
+			add_rename_edits(
+				state,
+				&mut disk_cache,
+				&mut changes,
+				consumer.file.as_path(),
+				&consumer.block,
+				&old_qualified,
+				&new_qualified,
+			);
 		}
 	}
 

@@ -25,6 +25,7 @@ use crate::MdtError;
 use crate::MdtResult;
 use crate::config::CodeBlockFilter;
 use crate::config::DEFAULT_MAX_FILE_SIZE;
+use crate::config::DataSource;
 use crate::config::FormatterConfig;
 use crate::config::MdtConfig;
 use crate::config::PaddingConfig;
@@ -710,6 +711,63 @@ pub struct ConsumerEntry {
 	pub content: String,
 }
 
+/// Raw file contents and metadata retained from a scan so `mdt update`
+/// can splice and atomically rewrite dirty files without re-reading or
+/// re-statting them from disk.
+#[derive(Debug, Clone)]
+pub struct RetainedFile {
+	pub content: String,
+	pub mode: Option<u32>,
+	pub is_symlink: bool,
+}
+
+type DetailedScanResult = (
+	ProjectContext,
+	ProjectCacheInspection,
+	HashMap<PathBuf, RetainedFile>,
+);
+
+type OptionsScanResult = (
+	Project,
+	ProjectCacheInspection,
+	HashMap<PathBuf, RetainedFile>,
+);
+
+type ParsedFileResult = (index_cache::CachedFileData, Option<RetainedFile>);
+
+/// [`OptionsScanResult`] plus the manifest persisted by the scan (only when
+/// the index cache was written successfully).
+type CoreScanResult = (OptionsScanResult, Option<index_cache::CacheManifest>);
+
+/// Outcome of [`scan_project_for_check`].
+#[derive(Debug)]
+pub enum CheckScanOutcome {
+	/// Every scanned file, `[data]` source, config setting, and validation flag
+	/// matched a previously verified clean check, so binary block decoding,
+	/// `[data]` parsing, and consumer evaluation were skipped.
+	CleanHit,
+	/// A full or incremental scan produced a [`ProjectContext`] that must be
+	/// checked with [`check_project`](crate::check_project).
+	Scanned {
+		context: Box<ProjectContext>,
+		/// Pending clean-check stamp to pass to [`record_clean_check_sig`] if
+		/// the check succeeds cleanly. `None` when the fast clean-check path is
+		/// ineligible or the scan could not persist the index cache.
+		clean_check_stamp: Option<CleanCheckStamp>,
+	},
+}
+
+/// Opaque, pending clean-check signature produced by [`scan_project_for_check`].
+///
+/// Holds the exact `.mdt/cache/index-v2.json` manifest the scan just wrote,
+/// so [`record_clean_check_sig`] can persist the signature with a single
+/// manifest write instead of re-reading the manifest from disk.
+#[derive(Debug)]
+pub struct CleanCheckStamp {
+	manifest: index_cache::CacheManifest,
+	sig: String,
+}
+
 /// Scan a directory and discover all provider and consumer blocks.
 ///
 /// # Errors
@@ -728,28 +786,13 @@ pub fn scan_project_with_config(root: &Path) -> MdtResult<ProjectContext> {
 	scan_project_with_config_and_remote_options(root, RemoteFetchOptions::default())
 }
 
-/// Scan a project with config and explicit remote template fetch options,
-/// returning both the [`ProjectContext`] and the in-memory
-/// [`ProjectCacheInspection`] without re-reading the cache manifest.
-///
-/// When `load_data` is `false`, `[data]` sources are skipped. When
-/// `write_cache` is `false`, the on-disk index cache is left untouched.
-///
-/// # Errors
-///
-/// Returns [`MdtError`] if config loading, remote materialization, data file
-/// reading, or I/O operations fail.
-pub(crate) fn scan_project_with_config_detailed(
+fn build_project_context(
 	root: &Path,
-	remote_options: RemoteFetchOptions,
+	project: Project,
+	mut config: Option<MdtConfig>,
+	options: ScanOptions,
 	load_data: bool,
-	write_cache: bool,
-) -> MdtResult<(ProjectContext, ProjectCacheInspection)> {
-	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
-	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
-	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
-	let (project, cache_inspection) =
-		scan_project_with_options_detailed(root, &options, write_cache)?;
+) -> MdtResult<ProjectContext> {
 	crate::mdt_debug!(
 		"project scan complete providers={} consumers={} diagnostics={}",
 		project.providers.len(),
@@ -773,8 +816,110 @@ pub(crate) fn scan_project_with_config_detailed(
 
 	crate::mdt_debug!("loaded data sources data_namespaces={}", data.len());
 
-	let ctx = ProjectContext::from_parts(root.to_path_buf(), project, data, config);
-	Ok((ctx, cache_inspection))
+	Ok(ProjectContext::from_parts(
+		root.to_path_buf(),
+		project,
+		data,
+		config,
+	))
+}
+
+fn scan_project_with_config_inner(
+	root: &Path,
+	remote_options: RemoteFetchOptions,
+	load_data: bool,
+	write_cache: bool,
+	retain_consumers: bool,
+) -> MdtResult<DetailedScanResult> {
+	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
+	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
+	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
+	let (project, cache_inspection, retained) =
+		scan_project_with_options_inner(root, &options, write_cache, retain_consumers)?;
+	let ctx = build_project_context(root, project, config, options, load_data)?;
+	Ok((ctx, cache_inspection, retained))
+}
+
+/// Fused single-walk scan for `mdt check`.
+///
+/// Loads `mdt.toml`, walks and fingerprints project files, and reads
+/// `.mdt/cache/` headers once. When every scanned file, `[data]` source file,
+/// config option, and [`ValidationOptions`] flag matches a previously verified
+/// clean check, updates cache telemetry and returns
+/// [`CheckScanOutcome::CleanHit`] without decoding cached blocks, parsing
+/// `[data]` files, or evaluating consumers. Otherwise finishes building the
+/// [`ProjectContext`] directly from the already-walked files and loaded cache
+/// headers without issuing a second directory walk or `stat` pass.
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, data file
+/// reading, or I/O operations fail.
+pub fn scan_project_for_check(
+	root: &Path,
+	validation: &ValidationOptions,
+	remote_options: RemoteFetchOptions,
+) -> MdtResult<CheckScanOutcome> {
+	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
+	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
+	let fast_clean_eligible = !config
+		.as_ref()
+		.is_some_and(config_disables_fast_clean_check);
+	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
+	let (key_hash, key_hex) = build_project_cache_key_parts(root, &options);
+	let expected_clean_sig = if fast_clean_eligible && !options.cache_verify_hash {
+		compute_clean_check_sig(root, key_hash, config.as_ref(), validation)
+	} else {
+		None
+	};
+
+	let args = ScanCoreArgs {
+		root,
+		options: &options,
+		key_hash,
+		key_hex: &key_hex,
+		write_cache: true,
+		retain_consumers: false,
+		expected_clean_sig: expected_clean_sig.as_deref(),
+	};
+	let Some(((project, _inspection, _retained), saved_manifest)) =
+		scan_project_with_options_core(&args)?
+	else {
+		return Ok(CheckScanOutcome::CleanHit);
+	};
+
+	// Only offer a stamp when the scan persisted a manifest for this exact
+	// project key and generation, so stamping never resurrects a stale cache.
+	let clean_check_stamp = match (expected_clean_sig, saved_manifest) {
+		(Some(sig), Some(manifest)) => Some(CleanCheckStamp { manifest, sig }),
+		_ => None,
+	};
+	let ctx = build_project_context(root, project, config, options, true)?;
+	Ok(CheckScanOutcome::Scanned {
+		context: Box::new(ctx),
+		clean_check_stamp,
+	})
+}
+
+/// Scan a project with config and explicit remote template fetch options,
+/// returning both the [`ProjectContext`] and the in-memory
+/// [`ProjectCacheInspection`] without re-reading the cache manifest.
+///
+/// When `load_data` is `false`, `[data]` sources are skipped. When
+/// `write_cache` is `false`, the on-disk index cache is left untouched.
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, data file
+/// reading, or I/O operations fail.
+pub(crate) fn scan_project_with_config_detailed(
+	root: &Path,
+	remote_options: RemoteFetchOptions,
+	load_data: bool,
+	write_cache: bool,
+) -> MdtResult<(ProjectContext, ProjectCacheInspection)> {
+	scan_project_with_config_inner(root, remote_options, load_data, write_cache, false)
+		.map(|(ctx, inspection, _)| (ctx, inspection))
 }
 
 /// Scan a project with config and explicit remote template fetch options
@@ -791,6 +936,23 @@ pub fn scan_project_with_config_and_remote_options(
 	scan_project_with_config_detailed(root, remote_options, true, true).map(|(ctx, _)| ctx)
 }
 
+/// Scan a project with config for `mdt update`, skipping index-cache writes
+/// and retaining raw contents plus file metadata for parsed local
+/// consumer-bearing files so dirty files can be spliced and atomically
+/// rewritten without re-reading or re-statting them from disk.
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, data file
+/// reading, or I/O operations fail.
+pub fn scan_project_for_update(
+	root: &Path,
+	remote_options: RemoteFetchOptions,
+) -> MdtResult<(ProjectContext, HashMap<PathBuf, RetainedFile>)> {
+	scan_project_with_config_inner(root, remote_options, true, false, true)
+		.map(|(ctx, _, retained)| (ctx, retained))
+}
+
 /// Scan a project with config while skipping `[data]` loading (for read-only
 /// inspection commands such as `mdt list` that do not render templates).
 ///
@@ -803,6 +965,168 @@ pub fn scan_project_for_list(
 	remote_options: RemoteFetchOptions,
 ) -> MdtResult<ProjectContext> {
 	scan_project_with_config_detailed(root, remote_options, false, true).map(|(ctx, _)| ctx)
+}
+
+fn config_disables_fast_clean_check(config: &MdtConfig) -> bool {
+	!config.formatters.is_empty()
+		|| config
+			.templates
+			.namespaces
+			.values()
+			.any(TemplateNamespaceSource::is_remote)
+		|| config
+			.data
+			.values()
+			.any(|source| matches!(source, DataSource::Script(_)))
+}
+
+/// Compute a deterministic 32-character hex SHA-256 prefix covering every
+/// input outside scanned-file fingerprints that affects `mdt check`: the
+/// project scan key hash, check/format/padding/include settings, file-based
+/// `[data]` fingerprints, and CLI [`ValidationOptions`].
+///
+/// Only reads [`MdtConfig`] fields that are not moved by
+/// [`ScanOptions::from_config_taking`]. Returns `None` if any `[data]` source
+/// is a script or cannot be stat'd as a regular file on disk.
+fn compute_clean_check_sig(
+	root: &Path,
+	project_key_hash: [u8; 16],
+	config: Option<&MdtConfig>,
+	validation: &ValidationOptions,
+) -> Option<String> {
+	let mut buf = Vec::with_capacity(128);
+	buf.extend_from_slice(b"clean-check-v1\0");
+	buf.extend_from_slice(&project_key_hash);
+
+	let val_bits = u8::from(validation.ignore_unclosed_blocks)
+		| (u8::from(validation.ignore_unused_blocks) << 1)
+		| (u8::from(validation.ignore_invalid_names) << 2)
+		| (u8::from(validation.ignore_invalid_transformers) << 3);
+	buf.push(val_bits);
+
+	if let Some(cfg) = config {
+		buf.push(match cfg.check.comparison {
+			crate::config::ComparisonMode::Strict => 0,
+			crate::config::ComparisonMode::Lenient => 1,
+		});
+
+		let fmt_rules = cfg.format.resolved();
+		buf.push(u8::from(fmt_rules.tables) | (u8::from(fmt_rules.trailing_whitespace) << 1));
+
+		match &cfg.padding {
+			None => buf.push(0),
+			Some(padding) => {
+				buf.push(1);
+				match padding.before.line_count() {
+					None => buf.push(0),
+					Some(n) => {
+						buf.push(1);
+						buf.extend_from_slice(&n.to_le_bytes());
+					}
+				}
+				match padding.after.line_count() {
+					None => buf.push(0),
+					Some(n) => {
+						buf.push(1);
+						buf.extend_from_slice(&n.to_le_bytes());
+					}
+				}
+			}
+		}
+
+		buf.extend_from_slice(&(cfg.include.patterns.len() as u64).to_le_bytes());
+		if !cfg.include.patterns.is_empty() {
+			let mut patterns: Vec<&str> = cfg.include.patterns.iter().map(String::as_str).collect();
+			crate::sort::sort_strs(&mut patterns);
+			for pat in patterns {
+				buf.extend_from_slice(&(pat.len() as u64).to_le_bytes());
+				buf.extend_from_slice(pat.as_bytes());
+			}
+		}
+
+		buf.extend_from_slice(&(cfg.data.len() as u64).to_le_bytes());
+		for (namespace, source) in &cfg.data {
+			let (rel_path, explicit_format) = match source {
+				DataSource::Path(path) => (path.as_path(), None),
+				DataSource::Typed(typed) => (typed.path.as_path(), Some(typed.format.as_str())),
+				DataSource::Script(_) => return None,
+			};
+			let abs_path = root.join(rel_path);
+			let Ok(meta) = std::fs::metadata(&abs_path) else {
+				return None;
+			};
+			if !meta.is_file() {
+				return None;
+			}
+			let fp = index_cache::build_file_fingerprint(&meta, None);
+			buf.extend_from_slice(&(namespace.len() as u64).to_le_bytes());
+			buf.extend_from_slice(namespace.as_bytes());
+			let path_str = rel_path.to_string_lossy();
+			buf.extend_from_slice(&(path_str.len() as u64).to_le_bytes());
+			buf.extend_from_slice(path_str.as_bytes());
+			match explicit_format {
+				None => buf.push(0),
+				Some(fmt_str) => {
+					buf.push(1);
+					buf.extend_from_slice(&(fmt_str.len() as u64).to_le_bytes());
+					buf.extend_from_slice(fmt_str.as_bytes());
+				}
+			}
+			buf.extend_from_slice(&fp.size.to_le_bytes());
+			buf.extend_from_slice(&fp.modified_unix_ms.to_le_bytes());
+			buf.extend_from_slice(&fp.changed_unix_ns.to_le_bytes());
+		}
+	} else {
+		buf.push(0xff);
+	}
+
+	let digest = crate::remote::sha256_bytes(&buf);
+	let mut prefix = [0u8; 16];
+	prefix.copy_from_slice(&digest[..16]);
+	Some(index_cache::encode_hex_16(prefix))
+}
+
+fn can_record_clean_check(ctx: &ProjectContext, validation: &ValidationOptions) -> bool {
+	ctx.formatters.is_empty()
+		&& !ctx
+			.template_namespaces
+			.values()
+			.any(TemplateNamespaceSource::is_remote)
+		&& !ctx
+			.project
+			.diagnostics
+			.iter()
+			.any(|diag| diag.is_error(validation) || !diag.is_ignored(validation))
+}
+
+/// Persist the pending clean-check signature from [`scan_project_for_check`]
+/// onto `.mdt/cache/index-v2.json` with a single manifest write (no re-read,
+/// `mdt.toml` re-parse, or `[data]` re-stat), so subsequent
+/// [`scan_project_for_check`] calls can confirm an unchanged clean project
+/// without decoding cached blocks, loading `[data]` files, or re-evaluating
+/// consumers.
+///
+/// Callers must only invoke this when [`check_project`](crate::check_project)
+/// succeeded (`result.is_ok()`) with no template warnings
+/// (`!result.has_warnings()`). Skips stamping automatically when `stamp` is
+/// `None` or visible scan diagnostics are present.
+pub fn record_clean_check_sig(
+	root: &Path,
+	ctx: &ProjectContext,
+	validation: &ValidationOptions,
+	stamp: Option<CleanCheckStamp>,
+) {
+	let Some(CleanCheckStamp { mut manifest, sig }) = stamp else {
+		return;
+	};
+	if !can_record_clean_check(ctx, validation)
+		|| manifest.clean_check_sig.as_deref() == Some(sig.as_str())
+	{
+		return;
+	}
+
+	manifest.clean_check_sig = Some(sig);
+	let _ = index_cache::save_manifest_only(root, &manifest);
 }
 
 /// Build a `GlobSet` from a list of glob pattern strings.
@@ -894,7 +1218,7 @@ fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16
 			.iter()
 			.map(String::as_str)
 			.collect();
-		exclude_patterns.sort_unstable();
+		crate::sort::sort_strs(&mut exclude_patterns);
 		for (idx, pattern) in exclude_patterns.iter().enumerate() {
 			if idx > 0 {
 				key.push('\u{1f}');
@@ -910,7 +1234,7 @@ fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16
 			.iter()
 			.map(|path| path.to_string_lossy().replace('\\', "/"))
 			.collect();
-		template_paths.sort_unstable();
+		crate::sort::sort_strings(&mut template_paths);
 		for (idx, path) in template_paths.iter().enumerate() {
 			if idx > 0 {
 				key.push('\u{1f}');
@@ -923,7 +1247,7 @@ fn build_project_cache_key_parts(root: &Path, options: &ScanOptions) -> ([u8; 16
 	if !options.excluded_blocks.is_empty() {
 		let mut excluded_blocks: Vec<&str> =
 			options.excluded_blocks.iter().map(String::as_str).collect();
-		excluded_blocks.sort_unstable();
+		crate::sort::sort_strs(&mut excluded_blocks);
 		for (idx, block) in excluded_blocks.iter().enumerate() {
 			if idx > 0 {
 				key.push('\u{1f}');
@@ -978,7 +1302,7 @@ fn empty_cache_inspection(root: &Path, hash_verification_enabled: bool) -> Proje
 
 fn inspection_from_manifest(
 	root: &Path,
-	manifest: index_cache::CacheManifest,
+	manifest: &index_cache::CacheManifest,
 	expected_project_key: &str,
 	hash_verification_enabled: bool,
 ) -> ProjectCacheInspection {
@@ -997,7 +1321,7 @@ fn inspection_from_manifest(
 			project_key_matches,
 			hash_verification_enabled,
 		},
-		telemetry: Some(manifest.telemetry.into()),
+		telemetry: Some(manifest.telemetry.clone().into()),
 	}
 }
 
@@ -1028,14 +1352,14 @@ fn inspect_project_cache_with_key(
 	};
 	inspection.artifact.readable = true;
 
-	let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+	let Some(value) = index_cache::parse_json_bytes(&bytes) else {
 		return inspection;
 	};
 
 	if let Some(manifest) = index_cache::CacheManifest::from_json_value(&value) {
 		return inspection_from_manifest(
 			root,
-			manifest,
+			&manifest,
 			expected_project_key,
 			hash_verification_enabled,
 		);
@@ -1056,32 +1380,79 @@ fn inspect_project_cache_with_key(
 	inspection
 }
 
+struct WalkedFile {
+	path: PathBuf,
+	metadata: Metadata,
+	is_symlink: bool,
+}
+
+struct FingerprintedFile {
+	rel_key: String,
+	path: PathBuf,
+	fingerprint: FileFingerprint,
+	mode: Option<u32>,
+	is_symlink: bool,
+}
+
+#[inline]
+#[allow(clippy::unnecessary_wraps)]
+fn metadata_mode(metadata: &Metadata) -> Option<u32> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt as _;
+
+		Some(metadata.permissions().mode() & 0o7777)
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = metadata;
+		None
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn file_too_large_error(path: &Path, size: u64, limit: u64) -> MdtError {
+	MdtError::FileTooLarge {
+		path: path.display().to_string(),
+		size,
+		limit,
+	}
+}
+
 fn collect_file_fingerprints(
 	root: &Path,
-	files: Vec<(PathBuf, Metadata)>,
+	files: Vec<WalkedFile>,
 	max_file_size: u64,
 	verify_hash: bool,
-) -> MdtResult<Vec<(String, PathBuf, FileFingerprint)>> {
+) -> MdtResult<Vec<FingerprintedFile>> {
 	let mut fingerprints = Vec::with_capacity(files.len());
 
-	for (file, metadata) in files {
-		if metadata.len() > max_file_size {
-			return Err(MdtError::FileTooLarge {
-				path: file.display().to_string(),
-				size: metadata.len(),
-				limit: max_file_size,
-			});
+	for walked in files {
+		if walked.metadata.len() > max_file_size {
+			return Err(file_too_large_error(
+				&walked.path,
+				walked.metadata.len(),
+				max_file_size,
+			));
 		}
 
 		let content_hash = if verify_hash {
-			Some(hash_file_contents(&file)?)
+			Some(hash_file_contents(&walked.path)?)
 		} else {
 			None
 		};
 
-		let rel_key = index_cache::relative_file_key(root, &file);
-		let fingerprint = index_cache::build_file_fingerprint(&metadata, content_hash);
-		fingerprints.push((rel_key, file, fingerprint));
+		let rel_key = index_cache::relative_file_key(root, &walked.path);
+		let fingerprint = index_cache::build_file_fingerprint(&walked.metadata, content_hash);
+		let mode = metadata_mode(&walked.metadata);
+		fingerprints.push(FingerprintedFile {
+			rel_key,
+			path: walked.path,
+			fingerprint,
+			mode,
+			is_symlink: walked.is_symlink,
+		});
 	}
 
 	Ok(fingerprints)
@@ -1162,7 +1533,8 @@ fn parse_diagnostic_to_project(file: &Path, diag: ParseDiagnostic) -> ProjectDia
 	}
 }
 
-const READ_BUF_LEN: usize = 64 * 1024;
+const STACK_READ_BUF_LEN: usize = 8 * 1024;
+const MAX_DIRECT_READ: usize = 16 * 1024 * 1024;
 
 fn read_file_bytes<'a>(
 	file: &Path,
@@ -1174,10 +1546,33 @@ fn read_file_bytes<'a>(
 
 	if let Ok(expected_len) = usize::try_from(known_size) {
 		if expected_len >= stack_buf.len() {
-			// For files at or above the stack buffer size, read straight into
-			// the reusable heap scratch buffer to avoid an extra copy.
+			// For files at or above the 8 KiB stack buffer, read straight into
+			// the reusable per-worker scratch buffer sized to `expected_len + 1`
+			// so a single `read()` syscall retrieves the whole file and detects
+			// EOF immediately when `first == expected_len`.
+			if expected_len < MAX_DIRECT_READ {
+				let limit = expected_len + 1;
+				if scratch.len() < limit {
+					scratch.resize(limit, 0);
+				}
+				let first = loop {
+					match handle.read(&mut scratch[..limit]) {
+						Ok(n) => break n,
+						Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+						Err(err) => return Err(err),
+					}
+				};
+				return if first == 0 || first == expected_len {
+					Ok(&scratch[..first])
+				} else {
+					scratch.truncate(first);
+					handle.read_to_end(scratch)?;
+					Ok(scratch.as_slice())
+				};
+			}
+
 			scratch.clear();
-			scratch.reserve(expected_len.saturating_add(1).min(16 * 1024 * 1024));
+			scratch.reserve(MAX_DIRECT_READ);
 			handle.read_to_end(scratch)?;
 			return Ok(scratch.as_slice());
 		}
@@ -1202,7 +1597,7 @@ fn read_file_bytes<'a>(
 			if first > expected_len {
 				// File grew after `stat`; spill to `scratch` and read to EOF.
 				scratch.clear();
-				scratch.reserve(first.saturating_mul(2).min(16 * 1024 * 1024));
+				scratch.reserve(first.saturating_mul(2).min(MAX_DIRECT_READ));
 				scratch.extend_from_slice(&stack_buf[..first]);
 				loop {
 					match handle.read(stack_buf) {
@@ -1345,62 +1740,62 @@ fn qualify_block_name<'a>(namespace: Option<&str>, raw_name: &'a str) -> Cow<'a,
 	}
 }
 
-fn parse_file_for_scan(
-	file: &Path,
-	known_size: u64,
-	namespace: Option<&str>,
+struct ParseTask<'a> {
+	path: &'a Path,
+	size: u64,
+	namespace: Option<&'a str>,
 	origin: TemplateOrigin,
-	options: &ScanOptions,
-	stack_buf: &mut [u8],
-	scratch: &mut Vec<u8>,
-) -> MdtResult<index_cache::CachedFileData> {
-	let read_error = |reason: String| {
-		MdtError::ReadFile {
-			path: file.display().to_string(),
-			reason,
-		}
-	};
-	let bytes = read_file_bytes(file, known_size, stack_buf, scratch)
-		.map_err(|error| read_error(error.to_string()))?;
-	// Every tag is an HTML comment, so a file without one has nothing to
-	// parse. Checking the bytes first skips large tag-free docs cheaply and
-	// never fails on tag-free files in other encodings (legacy C sources).
-	let Some(first_open) = crate::lexer::find_comment_open(bytes) else {
-		return Ok(index_cache::CachedFileData {
-			providers: Vec::new(),
-			consumers: Vec::new(),
-			diagnostics: Vec::new(),
-		});
-	};
+	mode: Option<u32>,
+	is_symlink: bool,
+}
 
-	let raw_content = std::str::from_utf8(bytes).map_err(|error| read_error(error.to_string()))?;
-	let content = normalize_line_endings_cow(raw_content);
-	let (blocks, parse_diagnostics) = if is_markdown_file(file) {
-		parse_with_diagnostics(&content)
-	} else if matches!(content, Cow::Borrowed(_)) {
-		crate::source_scanner::parse_source_with_diagnostics_from(
-			&content,
-			&options.markdown_codeblocks,
-			first_open,
-		)
+#[cold]
+#[inline(never)]
+fn read_file_error(file: &Path, reason: &dyn std::fmt::Display) -> MdtError {
+	MdtError::ReadFile {
+		path: file.display().to_string(),
+		reason: reason.to_string(),
+	}
+}
+
+fn is_name_excluded(name: &str, excluded_blocks: &[String]) -> bool {
+	excluded_blocks
+		.iter()
+		.any(|pattern| block_matches_pattern(name, pattern))
+}
+
+#[cold]
+#[inline(never)]
+fn is_parsed_block_excluded(
+	block: &Block,
+	effective_ns: Option<&str>,
+	excluded_blocks: &[String],
+) -> bool {
+	let check_name = if block.r#type == BlockType::Provider {
+		qualify_block_name(effective_ns, &block.name)
 	} else {
-		parse_source_with_diagnostics(&content, &options.markdown_codeblocks)
+		Cow::Borrowed(block.name.as_str())
 	};
+	is_name_excluded(&check_name, excluded_blocks)
+}
 
-	let is_template = is_template_file(file);
-	let effective_ns = if is_template { namespace } else { None };
-	let is_excluded_name = |name: &str| {
-		options
-			.excluded_blocks
-			.iter()
-			.any(|pattern| block_matches_pattern(name, pattern))
-	};
+#[cold]
+#[inline(never)]
+fn convert_parse_diagnostics(
+	file: &Path,
+	parse_diagnostics: Vec<ParseDiagnostic>,
+	effective_ns: Option<&str>,
+	excluded_blocks: &[String],
+) -> Vec<ProjectDiagnostic> {
 	let is_excluded_for_file = |raw_name: &str| {
-		is_excluded_name(raw_name)
-			|| effective_ns.is_some_and(|ns| is_excluded_name(&format!("{ns}.{raw_name}")))
+		!excluded_blocks.is_empty()
+			&& (is_name_excluded(raw_name, excluded_blocks)
+				|| effective_ns.is_some_and(|ns| {
+					is_name_excluded(&format!("{ns}.{raw_name}"), excluded_blocks)
+				}))
 	};
 
-	let mut diagnostics: Vec<ProjectDiagnostic> = parse_diagnostics
+	parse_diagnostics
 		.into_iter()
 		.map(|diag| parse_diagnostic_to_project(file, diag))
 		.filter(|diagnostic| {
@@ -1416,7 +1811,78 @@ fn parse_file_for_scan(
 				_ => true,
 			}
 		})
-		.collect();
+		.collect()
+}
+
+#[cold]
+#[inline(never)]
+fn push_block_diagnostic(
+	diagnostics: &mut Vec<ProjectDiagnostic>,
+	file: &Path,
+	start: crate::Point,
+	kind: DiagnosticKind,
+) {
+	diagnostics.push(ProjectDiagnostic {
+		file: file.to_path_buf(),
+		kind,
+		line: start.line,
+		column: start.column,
+	});
+}
+
+fn parse_file_for_scan(
+	task: &ParseTask<'_>,
+	options: &ScanOptions,
+	retain_consumers: bool,
+	stack_buf: &mut [u8],
+	scratch: &mut Vec<u8>,
+) -> MdtResult<ParsedFileResult> {
+	let file = task.path;
+	let known_size = task.size;
+	let namespace = task.namespace;
+	let origin = task.origin;
+	let bytes = read_file_bytes(file, known_size, stack_buf, scratch)
+		.map_err(|error| read_file_error(file, &error))?;
+	// Every tag is an HTML comment, so a file without one has nothing to
+	// parse. Checking the bytes first skips large tag-free docs cheaply and
+	// never fails on tag-free files in other encodings (legacy C sources).
+	let Some(first_open) = crate::lexer::find_comment_open(bytes) else {
+		return Ok((
+			index_cache::CachedFileData {
+				providers: Vec::new(),
+				consumers: Vec::new(),
+				diagnostics: Vec::new(),
+			},
+			None,
+		));
+	};
+
+	let raw_content = std::str::from_utf8(bytes).map_err(|error| read_file_error(file, &error))?;
+	let content = normalize_line_endings_cow(raw_content);
+	let (blocks, parse_diagnostics) = if is_markdown_file(file) {
+		parse_with_diagnostics(&content)
+	} else if matches!(content, Cow::Borrowed(_)) {
+		crate::source_scanner::parse_source_with_diagnostics_from(
+			&content,
+			&options.markdown_codeblocks,
+			first_open,
+		)
+	} else {
+		parse_source_with_diagnostics(&content, &options.markdown_codeblocks)
+	};
+
+	let is_template = is_template_file(file);
+	let effective_ns = if is_template { namespace } else { None };
+	let mut diagnostics = if parse_diagnostics.is_empty() {
+		Vec::new()
+	} else {
+		convert_parse_diagnostics(
+			file,
+			parse_diagnostics,
+			effective_ns,
+			&options.excluded_blocks,
+		)
+	};
 	let has_excluded_blocks = !options.excluded_blocks.is_empty();
 	let mut providers = Vec::with_capacity(if is_template { blocks.len() } else { 0 });
 	let mut consumers = Vec::with_capacity(if !is_template && origin == TemplateOrigin::Local {
@@ -1426,15 +1892,10 @@ fn parse_file_for_scan(
 	});
 
 	for block in blocks {
-		if has_excluded_blocks {
-			let check_name = if block.r#type == BlockType::Provider {
-				qualify_block_name(effective_ns, &block.name)
-			} else {
-				Cow::Borrowed(block.name.as_str())
-			};
-			if is_excluded_name(&check_name) {
-				continue;
-			}
+		if has_excluded_blocks
+			&& is_parsed_block_excluded(&block, effective_ns, &options.excluded_blocks)
+		{
+			continue;
 		}
 
 		if !block.transformers.is_empty() {
@@ -1444,30 +1905,29 @@ fn parse_file_for_scan(
 				got,
 			}) = validate_transformers(&block.transformers)
 			{
-				diagnostics.push(ProjectDiagnostic {
-					file: file.to_path_buf(),
-					kind: DiagnosticKind::InvalidTransformerArgs {
+				push_block_diagnostic(
+					&mut diagnostics,
+					file,
+					block.opening.start,
+					DiagnosticKind::InvalidTransformerArgs {
 						name,
 						expected,
 						got,
 					},
-					line: block.opening.start.line,
-					column: block.opening.start.column,
-				});
+				);
 			}
 		}
 
 		match block.r#type {
 			BlockType::Provider => {
 				if !is_template {
-					diagnostics.push(ProjectDiagnostic {
-						file: file.to_path_buf(),
-						kind: DiagnosticKind::ProviderOutsideTemplate {
-							name: block.name.clone(),
-						},
-						line: block.opening.start.line,
-						column: block.opening.start.column,
-					});
+					let start = block.opening.start;
+					push_block_diagnostic(
+						&mut diagnostics,
+						file,
+						start,
+						DiagnosticKind::ProviderOutsideTemplate { name: block.name },
+					);
 					continue;
 				}
 
@@ -1496,22 +1956,37 @@ fn parse_file_for_scan(
 		}
 	}
 
-	Ok(index_cache::CachedFileData {
-		providers,
-		consumers,
-		diagnostics,
-	})
+	let retained = if retain_consumers && !consumers.is_empty() {
+		Some(RetainedFile {
+			content: raw_content.to_string(),
+			mode: task.mode,
+			is_symlink: task.is_symlink,
+		})
+	} else {
+		None
+	};
+
+	Ok((
+		index_cache::CachedFileData {
+			providers,
+			consumers,
+			diagnostics,
+		},
+		retained,
+	))
 }
 
 /// Parse `files` across the available cores, returning results in input
 /// order. Small batches stay on the calling thread — worker startup costs
 /// more than it saves — while larger batches dynamically claim small slices
 /// via an atomic cursor, with the calling thread participating directly as
-/// worker 0 and each worker reusing a single read buffer across files.
+/// worker 0 and each worker reusing an 8 KiB stack buffer plus an on-demand
+/// heap scratch buffer across files.
 fn parse_files_parallel(
-	files: &[(&Path, u64, Option<&str>, TemplateOrigin)],
+	files: &[ParseTask<'_>],
 	options: &ScanOptions,
-) -> Vec<MdtResult<index_cache::CachedFileData>> {
+	retain_consumers: bool,
+) -> Vec<MdtResult<ParsedFileResult>> {
 	let worker_count = if files.len() < 12 {
 		1
 	} else {
@@ -1519,17 +1994,15 @@ fn parse_files_parallel(
 	};
 
 	if worker_count <= 1 {
-		let mut stack_buf = vec![0u8; READ_BUF_LEN];
+		let mut stack_buf = [0u8; STACK_READ_BUF_LEN];
 		let mut scratch = Vec::new();
 		return files
 			.iter()
-			.map(|&(file, size, ns, origin)| {
+			.map(|task| {
 				parse_file_for_scan(
-					file,
-					size,
-					ns,
-					origin,
+					task,
 					options,
+					retain_consumers,
 					&mut stack_buf,
 					&mut scratch,
 				)
@@ -1540,7 +2013,7 @@ fn parse_files_parallel(
 	let batch_size = (files.len() / (worker_count * 4)).clamp(1, 8);
 	let cursor = AtomicUsize::new(0);
 	let run_worker = || {
-		let mut stack_buf = vec![0u8; READ_BUF_LEN];
+		let mut stack_buf = [0u8; STACK_READ_BUF_LEN];
 		let mut scratch = Vec::new();
 		let mut local = Vec::new();
 		loop {
@@ -1549,15 +2022,13 @@ fn parse_files_parallel(
 				break;
 			}
 			let end = (start + batch_size).min(files.len());
-			for (offset, &(file, size, ns, origin)) in files[start..end].iter().enumerate() {
+			for (offset, task) in files[start..end].iter().enumerate() {
 				local.push((
 					start + offset,
 					parse_file_for_scan(
-						file,
-						size,
-						ns,
-						origin,
+						task,
 						options,
+						retain_consumers,
 						&mut stack_buf,
 						&mut scratch,
 					),
@@ -1567,7 +2038,7 @@ fn parse_files_parallel(
 		local
 	};
 
-	let mut ordered: Vec<Option<MdtResult<index_cache::CachedFileData>>> =
+	let mut ordered: Vec<Option<MdtResult<ParsedFileResult>>> =
 		(0..files.len()).map(|_| None).collect();
 
 	std::thread::scope(|scope| {
@@ -1596,6 +2067,8 @@ fn parse_files_parallel(
 		.collect()
 }
 
+#[cold]
+#[inline(never)]
 fn duplicate_provider_error(
 	root: &Path,
 	name: String,
@@ -1767,265 +2240,402 @@ pub(crate) fn scan_project_with_options_detailed(
 	options: &ScanOptions,
 	write_cache: bool,
 ) -> MdtResult<(Project, ProjectCacheInspection)> {
+	scan_project_with_options_inner(root, options, write_cache, false)
+		.map(|(project, inspection, _)| (project, inspection))
+}
+
+struct ScanCoreArgs<'a> {
+	root: &'a Path,
+	options: &'a ScanOptions,
+	key_hash: [u8; 16],
+	key_hex: &'a str,
+	write_cache: bool,
+	retain_consumers: bool,
+	expected_clean_sig: Option<&'a str>,
+}
+
+fn collect_sorted_fingerprints(
+	root: &Path,
+	options: &ScanOptions,
+) -> MdtResult<(Vec<FingerprintedFile>, Vec<ResolvedMount>)> {
 	let (files, mounts) = collect_project_files(root, options)?;
-
 	crate::mdt_debug!("collected files for scanning files={}", files.len());
-
-	let (project_key_hash, project_key) = build_project_cache_key_parts(root, options);
 	let mut collected = collect_file_fingerprints(
 		root,
 		files,
 		options.max_file_size,
 		options.cache_verify_hash,
 	)?;
-	// Guarantee strict `rel_key` order for the O(N) sorted two-pointer merge.
-	if !collected.windows(2).all(|w| w[0].0 <= w[1].0) {
-		collected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+	// Guarantee strict `rel_key` order for the O(N) sorted two-pointer merge
+	// (`sort_slice_by` returns early without allocating when already sorted).
+	crate::sort::sort_slice_by(&mut collected, |a, b| a.rel_key.cmp(&b.rel_key));
+	Ok((collected, mounts))
+}
+
+fn is_full_cache_hit(
+	headers: &[index_cache::CachedFileHeader],
+	collected: &[FingerprintedFile],
+) -> bool {
+	headers.len() == collected.len()
+		&& headers.iter().zip(collected).all(|(header, file)| {
+			header.fingerprint == file.fingerprint && header.rel_key == file.rel_key
+		})
+}
+
+fn make_parse_task<'a>(
+	entry: &'a FingerprintedFile,
+	root: &Path,
+	mounts: &'a [ResolvedMount],
+) -> ParseTask<'a> {
+	let path = entry.path.as_path();
+	let (namespace, origin) = resolve_file_mount(path, root, mounts);
+	ParseTask {
+		path,
+		size: entry.fingerprint.size,
+		namespace,
+		origin,
+		mode: entry.mode,
+		is_symlink: entry.is_symlink,
 	}
+}
+
+#[inline(never)]
+fn parse_selected_files(
+	root: &Path,
+	collected: &[FingerprintedFile],
+	indices: Option<&[usize]>,
+	mounts: &[ResolvedMount],
+	options: &ScanOptions,
+	retain_consumers: bool,
+) -> MdtResult<(
+	Vec<index_cache::CachedFileData>,
+	HashMap<PathBuf, RetainedFile>,
+)> {
+	let tasks: Vec<ParseTask<'_>> = match indices {
+		Some(indices) => {
+			indices
+				.iter()
+				.map(|&idx| make_parse_task(&collected[idx], root, mounts))
+				.collect()
+		}
+		None => {
+			collected
+				.iter()
+				.map(|entry| make_parse_task(entry, root, mounts))
+				.collect()
+		}
+	};
+	let parse_results = parse_files_parallel(&tasks, options, retain_consumers);
+	let mut parsed = Vec::with_capacity(tasks.len());
+	let mut retained = HashMap::new();
+	for (task, result) in tasks.iter().zip(parse_results) {
+		let (data, retained_file) = result?;
+		if let Some(retained_file) = retained_file {
+			retained.insert(task.path.to_path_buf(), retained_file);
+		}
+		parsed.push(data);
+	}
+	Ok((parsed, retained))
+}
+
+#[inline(never)]
+fn finalize_scanned_entries(
+	args: &ScanCoreArgs<'_>,
+	entries: Vec<CachedFileEntry>,
+	previous_manifest: Option<index_cache::CacheManifest>,
+	manifest_existed: bool,
+	(reused_files, reparsed_files): (usize, usize),
+	retained: HashMap<PathBuf, RetainedFile>,
+) -> MdtResult<CoreScanResult> {
+	let total_files = entries.len();
+	let hash_verify = args.options.cache_verify_hash;
+
+	if args.write_cache {
+		check_duplicate_providers(args.root, &entries)?;
+		let (prev_telemetry, prev_generation) = match previous_manifest {
+			Some(manifest) => (Some(manifest.telemetry), manifest.generation),
+			None => (None, 0),
+		};
+		let mut next_cache = ProjectIndexCache::new(
+			args.key_hex.to_string(),
+			entries,
+			prev_telemetry,
+			prev_generation,
+		);
+		next_cache
+			.manifest
+			.telemetry
+			.record_scan(false, reused_files, reparsed_files, total_files);
+		let saved = index_cache::save(args.root, &next_cache);
+		let project = build_project_from_entries_owned(args.root, next_cache.entries)?;
+		if saved {
+			let inspection = inspection_from_manifest(
+				args.root,
+				&next_cache.manifest,
+				args.key_hex,
+				hash_verify,
+			);
+			return Ok(((project, inspection, retained), Some(next_cache.manifest)));
+		}
+		let inspection = inspect_project_cache_with_key(args.root, hash_verify, args.key_hex);
+		return Ok(((project, inspection, retained), None));
+	}
+
+	let project = build_project_from_entries_owned(args.root, entries)?;
+	let inspection = if let Some(manifest) = previous_manifest {
+		inspection_from_manifest(args.root, &manifest, args.key_hex, hash_verify)
+	} else if manifest_existed {
+		inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
+	} else {
+		empty_cache_inspection(args.root, hash_verify)
+	};
+	Ok(((project, inspection, retained), None))
+}
+
+#[inline(never)]
+fn try_incremental_reuse(
+	args: &ScanCoreArgs<'_>,
+	loaded: index_cache::LoadedIndexCache,
+	collected: &mut [FingerprintedFile],
+	mounts: &[ResolvedMount],
+) -> MdtResult<Option<CoreScanResult>> {
+	let total_files = collected.len();
+
+	// Pass 1: find cache misses via zero-alloc O(N) sorted two-pointer merge.
+	let mut miss_indices: Vec<usize> = Vec::new();
+	let mut h_idx = 0usize;
+	for (c_idx, file) in collected.iter().enumerate() {
+		while h_idx < loaded.headers.len()
+			&& loaded.headers[h_idx].rel_key.as_str() < file.rel_key.as_str()
+		{
+			h_idx += 1;
+		}
+		if h_idx < loaded.headers.len()
+			&& loaded.headers[h_idx].rel_key.as_str() == file.rel_key.as_str()
+		{
+			let matched = loaded.headers[h_idx].fingerprint == file.fingerprint;
+			h_idx += 1;
+			if matched {
+				continue;
+			}
+		}
+		miss_indices.push(c_idx);
+	}
+
+	let reparsed_file_count = miss_indices.len();
+	let reused_file_count = total_files - reparsed_file_count;
+
+	let body = if reused_file_count > 0 {
+		let Some(body) = loaded.decode_body() else {
+			return Ok(None);
+		};
+		Some(body)
+	} else {
+		None
+	};
+
+	let (parsed_misses, retained) = if miss_indices.is_empty() {
+		(Vec::new(), HashMap::new())
+	} else {
+		parse_selected_files(
+			args.root,
+			collected,
+			Some(&miss_indices),
+			mounts,
+			args.options,
+			args.retain_consumers,
+		)?
+	};
+
+	// Pass 2: decode only the reused files from Section 2 and merge with
+	// parsed misses in sorted `rel_key` order.
+	let mut miss_iter = parsed_misses.into_iter();
+	let mut next_entries = Vec::with_capacity(total_files);
+	let mut decode_ok = true;
+	let mut h_idx = 0usize;
+
+	for file in &mut *collected {
+		while h_idx < loaded.headers.len()
+			&& loaded.headers[h_idx].rel_key.as_str() < file.rel_key.as_str()
+		{
+			h_idx += 1;
+		}
+		if h_idx < loaded.headers.len()
+			&& loaded.headers[h_idx].rel_key.as_str() == file.rel_key.as_str()
+		{
+			let header = &loaded.headers[h_idx];
+			h_idx += 1;
+			if header.fingerprint == file.fingerprint {
+				let Some(data) = body
+					.as_ref()
+					.and_then(|decoded| decoded.decode_entry_data(header, args.root))
+				else {
+					decode_ok = false;
+					break;
+				};
+				next_entries.push(CachedFileEntry {
+					rel_key: std::mem::take(&mut file.rel_key),
+					fingerprint: file.fingerprint,
+					data,
+				});
+				continue;
+			}
+		}
+		let data = miss_iter
+			.next()
+			.unwrap_or_else(|| panic!("missing parsed result for cache miss"));
+		next_entries.push(CachedFileEntry {
+			rel_key: std::mem::take(&mut file.rel_key),
+			fingerprint: file.fingerprint,
+			data,
+		});
+	}
+
+	if !decode_ok {
+		// Corrupt binary body: restore taken keys before falling back to cold scan.
+		for file in collected {
+			if file.rel_key.is_empty() {
+				file.rel_key = index_cache::relative_file_key(args.root, &file.path);
+			}
+		}
+		return Ok(None);
+	}
+
+	drop(body);
+
+	finalize_scanned_entries(
+		args,
+		next_entries,
+		Some(loaded.manifest),
+		true,
+		(reused_file_count, reparsed_file_count),
+		retained,
+	)
+	.map(Some)
+}
+
+fn scan_project_with_options_core(args: &ScanCoreArgs<'_>) -> MdtResult<Option<CoreScanResult>> {
+	let (mut collected, mounts) = collect_sorted_fingerprints(args.root, args.options)?;
 	let total_files = collected.len();
 	let (loaded_cache, manifest_existed) =
-		index_cache::load_headers(root, &project_key, project_key_hash);
+		index_cache::load_headers(args.root, args.key_hex, args.key_hash);
 
 	if let Some(mut loaded) = loaded_cache {
-		let full_hit = loaded.headers.len() == total_files
-			&& loaded
-				.headers
-				.iter()
-				.zip(&collected)
-				.all(|(header, (rel_key, _, fp))| {
-					header.fingerprint == *fp && header.rel_key == *rel_key
-				});
+		if is_full_cache_hit(&loaded.headers, &collected) {
+			if let Some(expected_sig) = args.expected_clean_sig {
+				if loaded.manifest.clean_check_sig.as_deref() == Some(expected_sig) {
+					loaded
+						.manifest
+						.telemetry
+						.record_scan(true, total_files, 0, total_files);
+					let _ = index_cache::save_manifest_only(args.root, &loaded.manifest);
+					return Ok(None);
+				}
+			}
 
-		if full_hit {
 			if let Some(body) = loaded.decode_body() {
-				if let Some(project_result) = body.decode_all_into_project(&loaded.headers, root) {
+				if let Some(project_result) =
+					body.decode_all_into_project(&loaded.headers, args.root)
+				{
 					let mut project = project_result?;
 					add_unused_provider_diagnostics(
-						root,
+						args.root,
 						&project.providers,
 						&project.consumers,
 						&mut project.diagnostics,
 					);
 
-					let inspection = if write_cache {
+					let hash_verify = args.options.cache_verify_hash;
+					let (inspection, saved_manifest) = if args.write_cache {
 						loaded
 							.manifest
 							.telemetry
 							.record_scan(true, total_files, 0, total_files);
-						if index_cache::save_manifest_only(root, &loaded.manifest) {
-							inspection_from_manifest(
-								root,
-								loaded.manifest,
-								&project_key,
-								options.cache_verify_hash,
-							)
+						if index_cache::save_manifest_only(args.root, &loaded.manifest) {
+							let inspection = inspection_from_manifest(
+								args.root,
+								&loaded.manifest,
+								args.key_hex,
+								hash_verify,
+							);
+							(inspection, Some(loaded.manifest))
 						} else {
-							inspect_project_cache_with_key(
-								root,
-								options.cache_verify_hash,
-								&project_key,
-							)
+							let inspection = inspect_project_cache_with_key(
+								args.root,
+								hash_verify,
+								args.key_hex,
+							);
+							(inspection, None)
 						}
 					} else {
-						inspection_from_manifest(
-							root,
-							loaded.manifest,
-							&project_key,
-							options.cache_verify_hash,
-						)
+						let inspection = inspection_from_manifest(
+							args.root,
+							&loaded.manifest,
+							args.key_hex,
+							hash_verify,
+						);
+						(inspection, None)
 					};
 
-					return Ok((project, inspection));
+					return Ok(Some((
+						(project, inspection, HashMap::new()),
+						saved_manifest,
+					)));
 				}
 			}
-		} else if let Some(body) = loaded.decode_body() {
-			// Partial / incremental reuse via zero-alloc O(N) sorted two-pointer merge.
-			let mut miss_indices: Vec<usize> = Vec::new();
-			let mut h_idx = 0usize;
-			for (c_idx, (rel_key, _, fp)) in collected.iter().enumerate() {
-				while h_idx < loaded.headers.len()
-					&& loaded.headers[h_idx].rel_key.as_str() < rel_key.as_str()
-				{
-					h_idx += 1;
-				}
-				if h_idx < loaded.headers.len()
-					&& loaded.headers[h_idx].rel_key.as_str() == rel_key.as_str()
-				{
-					let matched = loaded.headers[h_idx].fingerprint == *fp;
-					h_idx += 1;
-					if matched {
-						continue;
-					}
-				}
-				miss_indices.push(c_idx);
-			}
-
-			let reparsed_file_count = miss_indices.len();
-			let reused_file_count = total_files - reparsed_file_count;
-
-			let parsed_misses = if miss_indices.is_empty() {
-				Vec::new()
-			} else {
-				let miss_paths: Vec<(&Path, u64, Option<&str>, TemplateOrigin)> = miss_indices
-					.iter()
-					.map(|&idx| {
-						let path = collected[idx].1.as_path();
-						let (ns, origin) = resolve_file_mount(path, root, &mounts);
-						(path, collected[idx].2.size, ns, origin)
-					})
-					.collect();
-				let parse_results = parse_files_parallel(&miss_paths, options);
-				let mut parsed = Vec::with_capacity(miss_indices.len());
-				for result in parse_results {
-					parsed.push(result?);
-				}
-				parsed
-			};
-
-			// Pass 2: decode only the reused files from Section 2 and merge with
-			// parsed misses in sorted `rel_key` order.
-			let mut miss_iter = parsed_misses.into_iter();
-			let mut next_entries = Vec::with_capacity(total_files);
-			let mut decode_ok = true;
-			let mut h_idx = 0usize;
-
-			for (rel_key, _, fp) in &mut collected {
-				while h_idx < loaded.headers.len()
-					&& loaded.headers[h_idx].rel_key.as_str() < rel_key.as_str()
-				{
-					h_idx += 1;
-				}
-				if h_idx < loaded.headers.len()
-					&& loaded.headers[h_idx].rel_key.as_str() == rel_key.as_str()
-				{
-					let header = &loaded.headers[h_idx];
-					h_idx += 1;
-					if header.fingerprint == *fp {
-						let Some(data) = body.decode_entry_data(header, root) else {
-							decode_ok = false;
-							break;
-						};
-						next_entries.push(CachedFileEntry {
-							rel_key: std::mem::take(rel_key),
-							fingerprint: *fp,
-							data,
-						});
-						continue;
-					}
-				}
-				let data = miss_iter
-					.next()
-					.unwrap_or_else(|| panic!("missing parsed result for cache miss"));
-				next_entries.push(CachedFileEntry {
-					rel_key: std::mem::take(rel_key),
-					fingerprint: *fp,
-					data,
-				});
-			}
-
-			if decode_ok {
-				drop(body);
-				drop(collected);
-
-				if write_cache {
-					check_duplicate_providers(root, &next_entries)?;
-					let mut next_cache = ProjectIndexCache::new(
-						project_key.clone(),
-						next_entries,
-						Some(loaded.manifest.telemetry),
-						loaded.manifest.generation,
-					);
-					next_cache.manifest.telemetry.record_scan(
-						false,
-						reused_file_count,
-						reparsed_file_count,
-						total_files,
-					);
-					let saved = index_cache::save(root, &next_cache);
-					let project = build_project_from_entries_owned(root, next_cache.entries)?;
-					let inspection = if saved {
-						inspection_from_manifest(
-							root,
-							next_cache.manifest,
-							&project_key,
-							options.cache_verify_hash,
-						)
-					} else {
-						inspect_project_cache_with_key(
-							root,
-							options.cache_verify_hash,
-							&project_key,
-						)
-					};
-					return Ok((project, inspection));
-				}
-
-				let project = build_project_from_entries_owned(root, next_entries)?;
-				let inspection = inspection_from_manifest(
-					root,
-					loaded.manifest,
-					&project_key,
-					options.cache_verify_hash,
-				);
-				return Ok((project, inspection));
-			}
-
-			// Corrupt binary body: restore taken keys before falling back to cold scan.
-			for (rel_key, path, _) in &mut collected {
-				if rel_key.is_empty() {
-					*rel_key = index_cache::relative_file_key(root, path);
-				}
-			}
+		} else if let Some(result) = try_incremental_reuse(args, loaded, &mut collected, &mounts)? {
+			return Ok(Some(result));
 		}
 	}
 
-	// Cold scan: no compatible cache exists.
-	let all_paths: Vec<(&Path, u64, Option<&str>, TemplateOrigin)> = collected
-		.iter()
-		.map(|(_, p, fp)| {
-			let path = p.as_path();
-			let (ns, origin) = resolve_file_mount(path, root, &mounts);
-			(path, fp.size, ns, origin)
-		})
-		.collect();
-	let parse_results = parse_files_parallel(&all_paths, options);
+	// Cold scan: no compatible cache exists (or cached binary body was corrupt).
+	let (parsed, retained) = parse_selected_files(
+		args.root,
+		&collected,
+		None,
+		&mounts,
+		args.options,
+		args.retain_consumers,
+	)?;
 	let mut next_entries = Vec::with_capacity(total_files);
-	for ((rel_key, _, fp), result) in collected.into_iter().zip(parse_results) {
+	for (entry, data) in collected.into_iter().zip(parsed) {
 		next_entries.push(CachedFileEntry {
-			rel_key,
-			fingerprint: fp,
-			data: result?,
+			rel_key: entry.rel_key,
+			fingerprint: entry.fingerprint,
+			data,
 		});
 	}
 
-	if write_cache {
-		check_duplicate_providers(root, &next_entries)?;
-		let mut next_cache = ProjectIndexCache::new(project_key.clone(), next_entries, None, 0);
-		next_cache
-			.manifest
-			.telemetry
-			.record_scan(false, 0, total_files, total_files);
-		let saved = index_cache::save(root, &next_cache);
-		let project = build_project_from_entries_owned(root, next_cache.entries)?;
-		let inspection = if saved {
-			inspection_from_manifest(
-				root,
-				next_cache.manifest,
-				&project_key,
-				options.cache_verify_hash,
-			)
-		} else {
-			inspect_project_cache_with_key(root, options.cache_verify_hash, &project_key)
-		};
-		Ok((project, inspection))
-	} else {
-		let project = build_project_from_entries_owned(root, next_entries)?;
-		let inspection = if manifest_existed {
-			inspect_project_cache_with_key(root, options.cache_verify_hash, &project_key)
-		} else {
-			empty_cache_inspection(root, options.cache_verify_hash)
-		};
-		Ok((project, inspection))
+	finalize_scanned_entries(
+		args,
+		next_entries,
+		None,
+		manifest_existed,
+		(0, total_files),
+		retained,
+	)
+	.map(Some)
+}
+
+fn scan_project_with_options_inner(
+	root: &Path,
+	options: &ScanOptions,
+	write_cache: bool,
+	retain_consumers: bool,
+) -> MdtResult<OptionsScanResult> {
+	let (key_hash, key_hex) = build_project_cache_key_parts(root, options);
+	let args = ScanCoreArgs {
+		root,
+		options,
+		key_hash,
+		key_hex: &key_hex,
+		write_cache,
+		retain_consumers,
+		expected_clean_sig: None,
+	};
+	match scan_project_with_options_core(&args)? {
+		Some((result, _saved_manifest)) => Ok(result),
+		None => unreachable!("clean-check fast path requires an expected signature"),
 	}
 }
 
@@ -2058,27 +2668,100 @@ fn build_exclude_matcher(root: &Path, patterns: &[String]) -> MdtResult<Gitignor
 	Ok(builder.build())
 }
 
-type CollectedProjectFiles = (Vec<(PathBuf, Metadata)>, Vec<ResolvedMount>);
+type CollectedProjectFiles = (Vec<WalkedFile>, Vec<ResolvedMount>);
+
+struct ExtraWalkContext<'a> {
+	root: &'a Path,
+	exclude: &'a Gitignore,
+	base_ignores: &'a IgnoreRoot,
+	use_gitignore: bool,
+	root_visited_dirs: &'a HashSet<VisitedDirKey>,
+}
+
+#[cold]
+#[inline(never)]
+fn templates_path_error(path: &Path) -> MdtError {
+	MdtError::TemplatesPath {
+		path: path.display().to_string(),
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn walk_extra_template_dirs(
+	ctx: &ExtraWalkContext<'_>,
+	template_paths: &[PathBuf],
+	resolved_template_dirs: Vec<PathBuf>,
+	root_walked_tracked: &[bool],
+	files: &mut Vec<WalkedFile>,
+	saw_symlink: &mut bool,
+) -> MdtResult<()> {
+	for (idx, (template_dir, dir)) in template_paths
+		.iter()
+		.zip(resolved_template_dirs)
+		.enumerate()
+	{
+		// Already confirmed as an existing directory and traversed with the
+		// exact same root ignore rules during the root walk; skip both the
+		// redundant `statx` and the second walk.
+		if root_walked_tracked.get(idx).copied().unwrap_or(false) {
+			continue;
+		}
+
+		let dir_meta = match std::fs::metadata(&dir) {
+			Ok(meta) if meta.is_dir() => meta,
+			_ => return Err(templates_path_error(template_dir)),
+		};
+
+		// Secondary fallback (e.g. symlinked directory or non-normalized root)
+		// for direct children of `root` already traversed during the root walk.
+		if dir.parent() == Some(ctx.root)
+			&& ctx
+				.root_visited_dirs
+				.contains(&visited_dir_key(&dir, &dir_meta))
+		{
+			continue;
+		}
+
+		let walk_config = WalkConfig {
+			exclude: ctx.exclude,
+			use_gitignore: ctx.use_gitignore,
+			nested_gitignore: ctx.base_ignores.nested,
+			accept: FileAcceptMode::TemplateOnly,
+			include_root: None,
+			tracked_dirs: &[],
+			root_ignores: None,
+		};
+		let outcome = walk_tree(
+			dir,
+			dir_meta,
+			ctx.base_ignores.chain.clone(),
+			&walk_config,
+			files,
+		)?;
+		*saw_symlink |= outcome.saw_symlink;
+	}
+	Ok(())
+}
 
 #[cold]
 #[inline(never)]
 fn collect_template_namespaces(
-	root: &Path,
+	ctx: &ExtraWalkContext<'_>,
 	options: &ScanOptions,
-	exclude: &Gitignore,
-	base_ignores: &IgnoreRoot,
-	root_visited_dirs: &HashSet<VisitedDirKey>,
-	files: &mut Vec<(PathBuf, Metadata)>,
+	files: &mut Vec<WalkedFile>,
 	saw_symlink: &mut bool,
 ) -> MdtResult<Vec<ResolvedMount>> {
-	let use_gitignore = !options.disable_gitignore;
 	let mut mounts = Vec::with_capacity(options.template_namespaces.len());
-	let materialized_remotes =
-		materialize_remote_namespaces(root, &options.template_namespaces, options.remote_options)?;
+	let materialized_remotes = materialize_remote_namespaces(
+		ctx.root,
+		&options.template_namespaces,
+		options.remote_options,
+	)?;
 
 	for (namespace, source) in &options.template_namespaces {
 		let (target, meta, origin) = if let Some(local_path) = source.local_path() {
-			let target = normalize_lexically(&root.join(local_path));
+			let target = normalize_lexically(&ctx.root.join(local_path));
 			let Ok(meta) = std::fs::metadata(&target) else {
 				return Err(MdtError::TemplateNamespacePath {
 					namespace: namespace.clone(),
@@ -2093,7 +2776,7 @@ fn collect_template_namespaces(
 					reason: "path must be a directory or a `*.t.md` file".to_string(),
 				});
 			}
-			let origin = if target.starts_with(root) {
+			let origin = if target.starts_with(ctx.root) {
 				TemplateOrigin::Local
 			} else {
 				TemplateOrigin::External
@@ -2122,13 +2805,24 @@ fn collect_template_namespaces(
 		});
 
 		if is_file {
-			files.push((target, meta));
+			let is_symlink = std::fs::symlink_metadata(&target)
+				.is_ok_and(|link_meta| link_meta.file_type().is_symlink());
+			if is_symlink {
+				*saw_symlink = true;
+			}
+			files.push(WalkedFile {
+				path: target,
+				metadata: meta,
+				is_symlink,
+			});
 			continue;
 		}
 
 		// Skip re-walking local directories already traversed by the root walk.
 		if origin == TemplateOrigin::Local
-			&& root_visited_dirs.contains(&visited_dir_key(&target, &meta))
+			&& ctx
+				.root_visited_dirs
+				.contains(&visited_dir_key(&target, &meta))
 		{
 			continue;
 		}
@@ -2145,21 +2839,25 @@ fn collect_template_namespaces(
 				nested_gitignore: false,
 				accept: FileAcceptMode::TemplateOnly,
 				include_root: None,
+				tracked_dirs: &[],
+				root_ignores: None,
 			};
 			let outcome = walk_tree(target, meta, None, &walk_config, files)?;
 			*saw_symlink |= outcome.saw_symlink;
 		} else {
 			let walk_config = WalkConfig {
-				exclude,
-				use_gitignore,
-				nested_gitignore: base_ignores.nested,
+				exclude: ctx.exclude,
+				use_gitignore: ctx.use_gitignore,
+				nested_gitignore: ctx.base_ignores.nested,
 				accept: FileAcceptMode::TemplateOnly,
 				include_root: None,
+				tracked_dirs: &[],
+				root_ignores: None,
 			};
 			let outcome = walk_tree(
 				target,
 				meta,
-				base_ignores.chain.clone(),
+				ctx.base_ignores.chain.clone(),
 				&walk_config,
 				files,
 			)?;
@@ -2169,7 +2867,7 @@ fn collect_template_namespaces(
 
 	// Sort mounts longest-path-first so more specific nested mounts take
 	// precedence over parent mounts (e.g. `.templates/cli` over `.templates`).
-	mounts.sort_by(|a, b| {
+	crate::sort::sort_slice_by(&mut mounts, |a, b| {
 		b.target
 			.as_os_str()
 			.len()
@@ -2178,6 +2876,29 @@ fn collect_template_namespaces(
 	});
 
 	Ok(mounts)
+}
+
+#[cold]
+#[inline(never)]
+fn dedup_symlinked_files(files: &mut Vec<WalkedFile>) {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+
+		let mut seen_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(files.len());
+		files.retain(|file| seen_inodes.insert((file.metadata.dev(), file.metadata.ino())));
+	}
+	#[cfg(not(unix))]
+	{
+		let mut canonical_files = HashSet::with_capacity(files.len());
+		files.retain(|file| {
+			canonical_files.insert(
+				file.path
+					.canonicalize()
+					.unwrap_or_else(|_| file.path.clone()),
+			)
+		});
+	}
 }
 
 #[inline]
@@ -2215,6 +2936,16 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 	let mut files = Vec::new();
 	let mut saw_symlink = false;
 	let mut root_visited_dirs = HashSet::new();
+	let mut root_walked_tracked = Vec::new();
+
+	// Pre-normalize `[templates] paths` so the root walk can mark any
+	// in-project template directory (such as `.templates`) as already walked
+	// without issuing a redundant `statx` or second `walk_tree` pass.
+	let resolved_template_dirs: Vec<PathBuf> = options
+		.template_paths
+		.iter()
+		.map(|template_dir| normalize_lexically(&root.join(template_dir)))
+		.collect();
 
 	let include_root = (!options.include_set.is_empty()).then_some((root, &options.include_set));
 
@@ -2226,6 +2957,8 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 				nested_gitignore: base_ignores.nested,
 				accept: FileAcceptMode::Scannable,
 				include_root,
+				tracked_dirs: &resolved_template_dirs,
+				root_ignores: base_ignores.chain.as_ref(),
 			};
 			let outcome = walk_tree(
 				root.to_path_buf(),
@@ -2236,66 +2969,36 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 			)?;
 			saw_symlink |= outcome.saw_symlink;
 			root_visited_dirs = outcome.visited_dirs;
+			root_walked_tracked = outcome.walked_tracked;
 		}
 	}
 
 	let root_file_count = files.len();
+	let extra_ctx = ExtraWalkContext {
+		root,
+		exclude: &exclude,
+		base_ignores: &base_ignores,
+		use_gitignore,
+		root_visited_dirs: &root_visited_dirs,
+	};
 
-	for template_dir in &options.template_paths {
-		// Normalized so shared directories outside the project are
-		// recognizably outside `root`.
-		let dir = normalize_lexically(&root.join(template_dir));
-		let Ok(dir_meta) = std::fs::metadata(&dir) else {
-			return Err(MdtError::TemplatesPath {
-				path: template_dir.display().to_string(),
-			});
-		};
-
-		if !dir_meta.is_dir() {
-			return Err(MdtError::TemplatesPath {
-				path: template_dir.display().to_string(),
-			});
-		}
-
-		// When a `[templates] paths` entry sits directly under `root` (e.g.
-		// `.templates`) and was already scanned during the root walk with the
-		// exact same root ignore rules, all `*.t.md` files inside it are
-		// already in `files` because `is_scannable_file` accepts `.md`.
-		if dir.parent() == Some(root)
-			&& root_visited_dirs.contains(&visited_dir_key(&dir, &dir_meta))
-		{
-			continue;
-		}
-
-		let walk_config = WalkConfig {
-			exclude: &exclude,
-			use_gitignore,
-			nested_gitignore: base_ignores.nested,
-			accept: FileAcceptMode::TemplateOnly,
-			include_root: None,
-		};
-		let outcome = walk_tree(
-			dir,
-			dir_meta,
-			base_ignores.chain.clone(),
-			&walk_config,
+	if (0..options.template_paths.len())
+		.any(|idx| !root_walked_tracked.get(idx).copied().unwrap_or(false))
+	{
+		walk_extra_template_dirs(
+			&extra_ctx,
+			&options.template_paths,
+			resolved_template_dirs,
+			&root_walked_tracked,
 			&mut files,
+			&mut saw_symlink,
 		)?;
-		saw_symlink |= outcome.saw_symlink;
 	}
 
 	let mounts = if options.template_namespaces.is_empty() {
 		Vec::new()
 	} else {
-		collect_template_namespaces(
-			root,
-			options,
-			&exclude,
-			&base_ignores,
-			&root_visited_dirs,
-			&mut files,
-			&mut saw_symlink,
-		)?
+		collect_template_namespaces(&extra_ctx, options, &mut files, &mut saw_symlink)?
 	};
 
 	let used_extra_walks = files.len() > root_file_count;
@@ -2306,32 +3009,19 @@ fn collect_project_files(root: &Path, options: &ScanOptions) -> MdtResult<Collec
 	// deduplicate by inode/canonical path when a walk encountered a symlink.
 	let root_bytes = root.as_os_str().as_encoded_bytes();
 	let root_ends_sep = root_bytes.last().is_some_and(|&b| b == b'/' || b == b'\\');
-	files.sort_unstable_by(|a, b| {
-		let ka = strip_root_bytes(&a.0, root_bytes, root_ends_sep)
-			.unwrap_or_else(|| a.0.as_os_str().as_encoded_bytes());
-		let kb = strip_root_bytes(&b.0, root_bytes, root_ends_sep)
-			.unwrap_or_else(|| b.0.as_os_str().as_encoded_bytes());
+	crate::sort::sort_slice_by(&mut files, |a, b| {
+		let ka = strip_root_bytes(&a.path, root_bytes, root_ends_sep)
+			.unwrap_or_else(|| a.path.as_os_str().as_encoded_bytes());
+		let kb = strip_root_bytes(&b.path, root_bytes, root_ends_sep)
+			.unwrap_or_else(|| b.path.as_os_str().as_encoded_bytes());
 		ka.cmp(kb)
 	});
 	if used_extra_walks {
-		files.dedup_by(|a, b| a.0 == b.0);
+		files.dedup_by(|a, b| a.path == b.path);
 	}
 
 	if saw_symlink {
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::MetadataExt;
-
-			let mut seen_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(files.len());
-			files.retain(|(_, meta)| seen_inodes.insert((meta.dev(), meta.ino())));
-		}
-		#[cfg(not(unix))]
-		{
-			let mut canonical_files = HashSet::with_capacity(files.len());
-			files.retain(|(file, _)| {
-				canonical_files.insert(file.canonicalize().unwrap_or_else(|_| file.clone()))
-			});
-		}
+		dedup_symlinked_files(&mut files);
 	}
 
 	Ok((files, mounts))
@@ -2457,6 +3147,8 @@ struct WalkConfig<'a> {
 	nested_gitignore: bool,
 	accept: FileAcceptMode,
 	include_root: Option<(&'a Path, &'a GlobSet)>,
+	tracked_dirs: &'a [PathBuf],
+	root_ignores: Option<&'a Arc<IgnoreChain>>,
 }
 
 impl WalkConfig<'_> {
@@ -2497,6 +3189,15 @@ impl WalkConfig<'_> {
 	}
 }
 
+#[inline]
+fn same_ignore_chain(a: Option<&Arc<IgnoreChain>>, b: Option<&Arc<IgnoreChain>>) -> bool {
+	match (a, b) {
+		(None, None) => true,
+		(Some(lhs), Some(rhs)) => Arc::ptr_eq(lhs, rhs),
+		_ => false,
+	}
+}
+
 struct DirTask {
 	dir: PathBuf,
 	meta: Metadata,
@@ -2507,11 +3208,13 @@ struct DirTask {
 struct WalkOutcome {
 	saw_symlink: bool,
 	visited_dirs: HashSet<VisitedDirKey>,
+	walked_tracked: Vec<bool>,
 }
 
 struct SharedWalkState {
 	visited_dirs: Mutex<HashSet<VisitedDirKey>>,
 	saw_symlink: AtomicBool,
+	walked_tracked: Vec<AtomicBool>,
 	error: Mutex<Option<MdtError>>,
 	aborted: AtomicBool,
 }
@@ -2538,16 +3241,16 @@ pub(crate) fn cached_parallelism() -> usize {
 /// `(dev, ino)`).
 ///
 /// Small and medium trees stay completely single-threaded (avoiding OS thread
-/// spawn and condvar synchronization overhead). Once traversal discovers a
-/// wide pending directory frontier on a multi-core machine, remaining
-/// directories fan out across cores with the calling thread participating as
-/// worker 0.
+/// spawn, `available_parallelism` cgroup queries, and condvar synchronization
+/// overhead). Once traversal discovers a wide pending directory frontier on a
+/// multi-core machine, remaining directories fan out across cores with the
+/// calling thread participating as worker 0.
 fn walk_tree(
 	root_dir: PathBuf,
 	root_meta: Metadata,
 	root_ignores: Option<Arc<IgnoreChain>>,
 	config: &WalkConfig<'_>,
-	files: &mut Vec<(PathBuf, Metadata)>,
+	files: &mut Vec<WalkedFile>,
 ) -> MdtResult<WalkOutcome> {
 	const INLINE_DIR_LIMIT: usize = 4;
 	const PARALLEL_MIN_PENDING: usize = 24;
@@ -2555,6 +3258,9 @@ fn walk_tree(
 	let shared = SharedWalkState {
 		visited_dirs: Mutex::new(HashSet::new()),
 		saw_symlink: AtomicBool::new(false),
+		walked_tracked: (0..config.tracked_dirs.len())
+			.map(|_| AtomicBool::new(false))
+			.collect(),
 		error: Mutex::new(None),
 		aborted: AtomicBool::new(false),
 	};
@@ -2586,11 +3292,15 @@ fn walk_tree(
 		}
 	}
 
-	let max_parallel = cached_parallelism().saturating_sub(1);
-	let worker_count = if pending.len() < PARALLEL_MIN_PENDING || max_parallel <= 1 {
-		1
+	let worker_count = if pending.len() >= PARALLEL_MIN_PENDING {
+		let max_parallel = cached_parallelism().saturating_sub(1);
+		if max_parallel <= 1 {
+			1
+		} else {
+			(pending.len() / 8).clamp(1, max_parallel)
+		}
 	} else {
-		(pending.len() / 8).clamp(1, max_parallel)
+		1
 	};
 
 	if worker_count <= 1 {
@@ -2598,98 +3308,7 @@ fn walk_tree(
 			walk_single_dir(task, config, &shared, files, &mut pending)?;
 		}
 	} else {
-		let queue = Mutex::new(WorkQueue {
-			tasks: pending,
-			active: 0,
-		});
-		let cvar = Condvar::new();
-
-		let run_worker = || -> Vec<(PathBuf, Metadata)> {
-			let mut local_files = Vec::new();
-			let mut local_subdirs = Vec::new();
-			loop {
-				let task = {
-					let mut q = queue
-						.lock()
-						.unwrap_or_else(std::sync::PoisonError::into_inner);
-					loop {
-						if shared.aborted.load(Ordering::Relaxed) {
-							cvar.notify_all();
-							return local_files;
-						}
-						if let Some(next) = q.tasks.pop() {
-							q.active += 1;
-							break Some(next);
-						}
-						if q.active == 0 {
-							cvar.notify_all();
-							break None;
-						}
-						q = cvar
-							.wait(q)
-							.unwrap_or_else(std::sync::PoisonError::into_inner);
-					}
-				};
-
-				let Some(task) = task else {
-					break;
-				};
-
-				let res =
-					walk_single_dir(task, config, &shared, &mut local_files, &mut local_subdirs);
-
-				let mut q = queue
-					.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner);
-				q.active -= 1;
-				if let Err(err) = res {
-					let mut err_slot = shared
-						.error
-						.lock()
-						.unwrap_or_else(std::sync::PoisonError::into_inner);
-					if err_slot.is_none() {
-						*err_slot = Some(err);
-					}
-					shared.aborted.store(true, Ordering::Relaxed);
-					cvar.notify_all();
-					break;
-				}
-				if !local_subdirs.is_empty() {
-					let added = local_subdirs.len();
-					q.tasks.append(&mut local_subdirs);
-					if added == 1 {
-						cvar.notify_one();
-					} else {
-						cvar.notify_all();
-					}
-				} else if q.tasks.is_empty() && q.active == 0 {
-					cvar.notify_all();
-				}
-			}
-			local_files
-		};
-
-		std::thread::scope(|scope| {
-			let handles: Vec<_> = (1..worker_count).map(|_| scope.spawn(run_worker)).collect();
-
-			let main_files = run_worker();
-			files.extend(main_files);
-
-			for handle in handles {
-				let worker_files = handle
-					.join()
-					.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-				files.extend(worker_files);
-			}
-		});
-
-		if let Some(err) = shared
-			.error
-			.into_inner()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-		{
-			return Err(err);
-		}
+		walk_tree_parallel(pending, worker_count, config, &shared, files)?;
 	}
 
 	Ok(WalkOutcome {
@@ -2698,14 +3317,207 @@ fn walk_tree(
 			.visited_dirs
 			.into_inner()
 			.unwrap_or_else(std::sync::PoisonError::into_inner),
+		walked_tracked: shared
+			.walked_tracked
+			.into_iter()
+			.map(AtomicBool::into_inner)
+			.collect(),
 	})
+}
+
+#[inline(never)]
+fn walk_tree_parallel(
+	pending: Vec<DirTask>,
+	worker_count: usize,
+	config: &WalkConfig<'_>,
+	shared: &SharedWalkState,
+	files: &mut Vec<WalkedFile>,
+) -> MdtResult<()> {
+	let queue = Mutex::new(WorkQueue {
+		tasks: pending,
+		active: 0,
+	});
+	let cvar = Condvar::new();
+
+	let run_worker = || -> Vec<WalkedFile> {
+		let mut local_files = Vec::new();
+		let mut local_subdirs = Vec::new();
+		loop {
+			let task = {
+				let mut q = queue
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
+				loop {
+					if shared.aborted.load(Ordering::Relaxed) {
+						cvar.notify_all();
+						return local_files;
+					}
+					if let Some(next) = q.tasks.pop() {
+						q.active += 1;
+						break Some(next);
+					}
+					if q.active == 0 {
+						cvar.notify_all();
+						break None;
+					}
+					q = cvar
+						.wait(q)
+						.unwrap_or_else(std::sync::PoisonError::into_inner);
+				}
+			};
+
+			let Some(task) = task else {
+				break;
+			};
+
+			let res = walk_single_dir(task, config, shared, &mut local_files, &mut local_subdirs);
+
+			let mut q = queue
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			q.active -= 1;
+			if let Err(err) = res {
+				let mut err_slot = shared
+					.error
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
+				if err_slot.is_none() {
+					*err_slot = Some(err);
+				}
+				shared.aborted.store(true, Ordering::Relaxed);
+				cvar.notify_all();
+				break;
+			}
+			if !local_subdirs.is_empty() {
+				let added = local_subdirs.len();
+				q.tasks.append(&mut local_subdirs);
+				if added == 1 {
+					cvar.notify_one();
+				} else {
+					cvar.notify_all();
+				}
+			} else if q.tasks.is_empty() && q.active == 0 {
+				cvar.notify_all();
+			}
+		}
+		local_files
+	};
+
+	std::thread::scope(|scope| {
+		let handles: Vec<_> = (1..worker_count).map(|_| scope.spawn(run_worker)).collect();
+
+		let main_files = run_worker();
+		files.extend(main_files);
+
+		for handle in handles {
+			let worker_files = handle
+				.join()
+				.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+			files.extend(worker_files);
+		}
+	});
+
+	if let Some(err) = shared
+		.error
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take()
+	{
+		return Err(err);
+	}
+	Ok(())
+}
+
+#[inline]
+fn is_path_ignored(
+	ignores: Option<&Arc<IgnoreChain>>,
+	exclude: &Gitignore,
+	path: &Path,
+	is_dir: bool,
+) -> bool {
+	IgnoreChain::is_ignored(ignores, path, is_dir) || exclude.matched(path, is_dir).is_ignore()
+}
+
+#[cold]
+#[inline(never)]
+fn unvisit_dir(shared: &SharedWalkState, dir: &Path, meta: &Metadata) {
+	let mut visited = shared
+		.visited_dirs
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	visited.remove(&visited_dir_key(dir, meta));
+}
+
+#[cold]
+#[inline(never)]
+fn is_subproject_config_entry(entry: &std::fs::DirEntry, name: &str) -> bool {
+	match name {
+		"mdt.toml" | ".mdt.toml" => {
+			match entry.file_type() {
+				Ok(ft) if ft.is_file() => true,
+				Ok(ft) if ft.is_symlink() => {
+					std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+				}
+				Ok(_) => false,
+				Err(_) => entry.path().is_file(),
+			}
+		}
+		".config" => entry.path().join("mdt.toml").is_file(),
+		_ => false,
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn handle_other_dir_entry(
+	path: PathBuf,
+	file_type: Option<std::fs::FileType>,
+	ignores: Option<&Arc<IgnoreChain>>,
+	config: &WalkConfig<'_>,
+	shared: &SharedWalkState,
+	out_files: &mut Vec<WalkedFile>,
+	out_subdirs: &mut Vec<DirTask>,
+) {
+	let is_symlink = match file_type {
+		Some(ft) => ft.is_symlink(),
+		None => {
+			std::fs::symlink_metadata(&path)
+				.is_ok_and(|link_meta| link_meta.file_type().is_symlink())
+		}
+	};
+	if is_symlink {
+		shared.saw_symlink.store(true, Ordering::Relaxed);
+	}
+	let Ok(metadata) = std::fs::metadata(&path) else {
+		return;
+	};
+	let is_dir = metadata.is_dir();
+
+	if is_path_ignored(ignores, config.exclude, &path, is_dir) {
+		return;
+	}
+
+	if is_dir {
+		out_subdirs.push(DirTask {
+			dir: path,
+			meta: metadata,
+			is_subdir: true,
+			ignores: ignores.cloned(),
+		});
+	} else if metadata.is_file() && config.accepts_path(&path) {
+		out_files.push(WalkedFile {
+			path,
+			metadata,
+			is_symlink,
+		});
+	}
 }
 
 fn walk_single_dir(
 	task: DirTask,
 	config: &WalkConfig<'_>,
 	shared: &SharedWalkState,
-	out_files: &mut Vec<(PathBuf, Metadata)>,
+	out_files: &mut Vec<WalkedFile>,
 	out_subdirs: &mut Vec<DirTask>,
 ) -> MdtResult<()> {
 	let dir_key = visited_dir_key(&task.dir, &task.meta);
@@ -2718,14 +3530,6 @@ fn walk_single_dir(
 			return Ok(());
 		}
 	}
-
-	let unvisit = || {
-		let mut visited = shared
-			.visited_dirs
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		visited.remove(&visited_dir_key(&task.dir, &task.meta));
-	};
 
 	// Read directory entries once, inspecting names in memory to detect
 	// sub-project configs (`mdt.toml`, `.mdt.toml`, `.config/mdt.toml`) and
@@ -2741,28 +3545,13 @@ fn walk_single_dir(
 		let file_name = entry.file_name();
 		let name_str = file_name.to_str();
 
-		if task.is_subdir {
-			match name_str {
-				Some("mdt.toml" | ".mdt.toml") => {
-					let is_file = match entry.file_type() {
-						Ok(ft) if ft.is_file() => true,
-						Ok(ft) if ft.is_symlink() => {
-							std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
-						}
-						Ok(_) => false,
-						Err(_) => entry.path().is_file(),
-					};
-					if is_file {
-						unvisit();
-						return Ok(());
-					}
-				}
-				Some(".config") if entry.path().join("mdt.toml").is_file() => {
-					unvisit();
-					return Ok(());
-				}
-				_ => {}
-			}
+		if task.is_subdir
+			&& name_str.is_some_and(|name| {
+				matches!(name, "mdt.toml" | ".mdt.toml" | ".config")
+					&& is_subproject_config_entry(&entry, name)
+			}) {
+			unvisit_dir(shared, &task.dir, &task.meta);
+			return Ok(());
 		}
 
 		if check_gitignore && name_str == Some(".gitignore") {
@@ -2788,6 +3577,16 @@ fn walk_single_dir(
 		entries.push((entry, file_type, pre_accepted));
 	}
 
+	if !config.tracked_dirs.is_empty()
+		&& same_ignore_chain(task.ignores.as_ref(), config.root_ignores)
+	{
+		for (idx, tracked) in config.tracked_dirs.iter().enumerate() {
+			if *tracked == task.dir {
+				shared.walked_tracked[idx].store(true, Ordering::Relaxed);
+			}
+		}
+	}
+
 	let ignores = if has_gitignore {
 		IgnoreChain::push_file(task.ignores, &task.dir, &task.dir.join(".gitignore"))
 	} else {
@@ -2804,19 +3603,19 @@ fn walk_single_dir(
 				if !pre_accepted && !config.accepts_path(&path) {
 					continue;
 				}
-				if IgnoreChain::is_ignored(ignores.as_ref(), &path, false)
-					|| config.exclude.matched(&path, false).is_ignore()
-				{
+				if is_path_ignored(ignores.as_ref(), config.exclude, &path, false) {
 					continue;
 				}
 				if let Ok(metadata) = entry.metadata() {
-					out_files.push((path, metadata));
+					out_files.push(WalkedFile {
+						path,
+						metadata,
+						is_symlink: false,
+					});
 				}
 			}
 			Ok(ft) if ft.is_dir() => {
-				if IgnoreChain::is_ignored(ignores.as_ref(), &path, true)
-					|| config.exclude.matched(&path, true).is_ignore()
-				{
+				if is_path_ignored(ignores.as_ref(), config.exclude, &path, true) {
 					continue;
 				}
 				if let Ok(metadata) = entry.metadata() {
@@ -2829,30 +3628,15 @@ fn walk_single_dir(
 				}
 			}
 			other => {
-				if other.is_ok_and(|ft| ft.is_symlink()) {
-					shared.saw_symlink.store(true, Ordering::Relaxed);
-				}
-				let Ok(metadata) = std::fs::metadata(&path) else {
-					continue;
-				};
-				let is_dir = metadata.is_dir();
-
-				if IgnoreChain::is_ignored(ignores.as_ref(), &path, is_dir)
-					|| config.exclude.matched(&path, is_dir).is_ignore()
-				{
-					continue;
-				}
-
-				if is_dir {
-					out_subdirs.push(DirTask {
-						dir: path,
-						meta: metadata,
-						is_subdir: true,
-						ignores: ignores.clone(),
-					});
-				} else if metadata.is_file() && config.accepts_path(&path) {
-					out_files.push((path, metadata));
-				}
+				handle_other_dir_entry(
+					path,
+					other.ok(),
+					ignores.as_ref(),
+					config,
+					shared,
+					out_files,
+					out_subdirs,
+				);
 			}
 		}
 	}
@@ -3050,7 +3834,7 @@ fn suggest_similar_inner<'a>(
 			}
 		})
 		.collect();
-	candidates.sort_by(|a, b| {
+	crate::sort::sort_slice_by(&mut candidates, |a, b| {
 		a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| {
 			if a.1 == 0 {
 				a.0.cmp(b.0)
@@ -3076,4 +3860,285 @@ pub fn validate_project(project: &Project) -> MdtResult<()> {
 
 	crate::mdt_debug!("project validation passed");
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn scan_project_for_update_retains_local_consumers_without_writing_cache() -> MdtResult<()> {
+		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		let templates_dir = tmp.path().join(".templates");
+		std::fs::create_dir_all(&templates_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+		let template_path = templates_dir.join("greeting.t.md");
+		let readme_path = tmp.path().join("README.md");
+		let plain_path = tmp.path().join("notes.md");
+
+		std::fs::write(
+			&template_path,
+			concat!(
+				"<!-- {",
+				"@greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n"
+			),
+		)
+		.unwrap_or_else(|e| panic!("write template: {e}"));
+		let readme_raw = "<!-- {=greeting} -->
+
+Hello from mdt!
+
+<!-- {/greeting} -->\n";
+		std::fs::write(&readme_path, readme_raw).unwrap_or_else(|e| panic!("write readme: {e}"));
+		std::fs::write(&plain_path, "# Just plain markdown\n")
+			.unwrap_or_else(|e| panic!("write plain: {e}"));
+
+		let (ctx, retained) = scan_project_for_update(tmp.path(), RemoteFetchOptions::default())?;
+		assert_eq!(ctx.project.providers.len(), 1);
+		assert_eq!(ctx.project.consumers.len(), 1);
+		assert!(
+			!index_cache::cache_path(tmp.path()).exists(),
+			"scan_project_for_update must not write index cache"
+		);
+		assert!(
+			!retained.contains_key(&template_path),
+			"pure template file must not be retained"
+		);
+		assert!(
+			!retained.contains_key(&plain_path),
+			"tag-free file must not be retained"
+		);
+
+		let retained_readme = retained
+			.get(&readme_path)
+			.unwrap_or_else(|| panic!("expected README.md to be retained"));
+		assert_eq!(retained_readme.content, readme_raw);
+		assert!(!retained_readme.is_symlink);
+		#[cfg(unix)]
+		assert!(retained_readme.mode.is_some());
+
+		Ok(())
+	}
+
+	#[test]
+	fn read_file_bytes_handles_small_and_large_files_with_reused_scratch() {
+		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		let small_path = tmp.path().join("small.md");
+		let large_a_path = tmp.path().join("large_a.md");
+		let large_b_path = tmp.path().join("large_b.md");
+
+		let small_content = "hello world";
+		let first_large_content = "a".repeat(26_000);
+		let second_large_content = "b".repeat(12_000);
+
+		std::fs::write(&small_path, small_content).unwrap_or_else(|e| panic!("write small: {e}"));
+		std::fs::write(&large_a_path, &first_large_content)
+			.unwrap_or_else(|e| panic!("write large_a: {e}"));
+		std::fs::write(&large_b_path, &second_large_content)
+			.unwrap_or_else(|e| panic!("write large_b: {e}"));
+
+		let mut stack_buf = [0u8; STACK_READ_BUF_LEN];
+		let mut scratch = Vec::new();
+
+		let got_small = read_file_bytes(
+			&small_path,
+			small_content.len() as u64,
+			&mut stack_buf,
+			&mut scratch,
+		)
+		.unwrap_or_else(|e| panic!("read small: {e}"));
+		assert_eq!(got_small, small_content.as_bytes());
+		assert_eq!(scratch.capacity(), 0, "small file must stay on stack");
+
+		let got_a = read_file_bytes(
+			&large_a_path,
+			first_large_content.len() as u64,
+			&mut stack_buf,
+			&mut scratch,
+		)
+		.unwrap_or_else(|e| panic!("read large_a: {e}"));
+		assert_eq!(got_a, first_large_content.as_bytes());
+
+		let got_b = read_file_bytes(
+			&large_b_path,
+			second_large_content.len() as u64,
+			&mut stack_buf,
+			&mut scratch,
+		)
+		.unwrap_or_else(|e| panic!("read large_b: {e}"));
+		assert_eq!(got_b, second_large_content.as_bytes());
+	}
+
+	#[test]
+	fn scan_project_for_check_clean_hit_incremental_reuse_and_invalidation() -> MdtResult<()> {
+		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		let templates_dir = tmp.path().join(".templates");
+		std::fs::create_dir_all(&templates_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+		let config_path = tmp.path().join("mdt.toml");
+		let data_path = tmp.path().join("pkg.json");
+		let template_path = templates_dir.join("ver.t.md");
+		let readme_path = tmp.path().join("README.md");
+		let docs_path = tmp.path().join("DOCS.md");
+
+		std::fs::write(
+			&config_path,
+			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = [\".templates\"]\n",
+		)
+		.unwrap_or_else(|e| panic!("write config: {e}"));
+		std::fs::write(&data_path, r#"{"version":"1.0.0"}"#)
+			.unwrap_or_else(|e| panic!("write data: {e}"));
+		std::fs::write(
+			&template_path,
+			concat!(
+				"<!-- {",
+				"@ver} -->\n\n{{ pkg.version }}\n\n<!-- {/ver} -->\n",
+			),
+		)
+		.unwrap_or_else(|e| panic!("write template: {e}"));
+		std::fs::write(
+			&readme_path,
+			concat!("<!-- {", "=ver} -->\n\n1.0.0\n\n<!-- {/ver} -->\n"),
+		)
+		.unwrap_or_else(|e| panic!("write readme: {e}"));
+		std::fs::write(&docs_path, "# Unchanged docs\n")
+			.unwrap_or_else(|e| panic!("write docs: {e}"));
+
+		let validation = ValidationOptions::default();
+		let remote = RemoteFetchOptions::default();
+
+		// 1. Cold scan -> Scanned with a pending clean-check stamp, then stamp it.
+		let outcome = scan_project_for_check(tmp.path(), &validation, remote)?;
+		let (ctx, sig) = match outcome {
+			CheckScanOutcome::Scanned {
+				context,
+				clean_check_stamp,
+			} => (context, clean_check_stamp),
+			CheckScanOutcome::CleanHit => panic!("cold scan must not return CleanHit"),
+		};
+		assert!(sig.is_some());
+		assert_eq!(ctx.project.providers.len(), 1);
+		assert_eq!(ctx.project.consumers.len(), 1);
+		assert_eq!(ctx.data["pkg"]["version"], "1.0.0");
+		record_clean_check_sig(tmp.path(), &ctx, &validation, sig);
+
+		// 2. Warm clean -> CleanHit with bumped full_project_hit telemetry.
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
+		let manifest = index_cache::load_manifest(tmp.path())
+			.unwrap_or_else(|| panic!("expected manifest after CleanHit"));
+		assert_eq!(manifest.telemetry.scan_count, 2);
+		assert_eq!(manifest.telemetry.full_project_hit_count, 1);
+
+		// 3. Edit 1 file -> single-walk incremental reuse (reused == N - 1, reparsed == 1).
+		std::fs::write(&docs_path, "# Updated docs content\n")
+			.unwrap_or_else(|e| panic!("update docs: {e}"));
+		let outcome = scan_project_for_check(tmp.path(), &validation, remote)?;
+		let (ctx, sig) = match outcome {
+			CheckScanOutcome::Scanned {
+				context,
+				clean_check_stamp,
+			} => (context, clean_check_stamp),
+			CheckScanOutcome::CleanHit => panic!("edited file must invalidate CleanHit"),
+		};
+		let manifest = index_cache::load_manifest(tmp.path())
+			.unwrap_or_else(|| panic!("expected manifest after incremental scan"));
+		assert_eq!(manifest.telemetry.scan_count, 3);
+		let last_scan = manifest
+			.telemetry
+			.last_scan
+			.as_ref()
+			.unwrap_or_else(|| panic!("expected last_scan telemetry"));
+		assert!(!last_scan.full_project_hit);
+		assert_eq!(last_scan.total_files, 3);
+		assert_eq!(last_scan.reused_files, 2);
+		assert_eq!(last_scan.reparsed_files, 1);
+
+		record_clean_check_sig(tmp.path(), &ctx, &validation, sig);
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
+
+		// 4. Validation flag change -> invalidates CleanHit while reusing cached blocks.
+		let other_validation = ValidationOptions {
+			ignore_unused_blocks: true,
+			..ValidationOptions::default()
+		};
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &other_validation, remote)?,
+			CheckScanOutcome::Scanned { .. }
+		));
+
+		// 5. [data] file change -> invalidates CleanHit and loads updated data.
+		std::fs::write(&data_path, r#"{"version":"2.0.0-rc.1"}"#)
+			.unwrap_or_else(|e| panic!("update data: {e}"));
+		let outcome = scan_project_for_check(tmp.path(), &validation, remote)?;
+		let (ctx, sig) = match outcome {
+			CheckScanOutcome::Scanned {
+				context,
+				clean_check_stamp,
+			} => (context, clean_check_stamp),
+			CheckScanOutcome::CleanHit => panic!("changed [data] file must invalidate CleanHit"),
+		};
+		assert_eq!(ctx.data["pkg"]["version"], "2.0.0-rc.1");
+		record_clean_check_sig(tmp.path(), &ctx, &validation, sig);
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
+
+		// 6. Config [padding] change -> invalidates CleanHit.
+		std::fs::write(
+			&config_path,
+			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = \
+			 [\".templates\"]\n\n[padding]\nbefore = 1\n",
+		)
+		.unwrap_or_else(|e| panic!("update config: {e}"));
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::Scanned { .. }
+		));
+
+		// 7. Visible diagnostic (unused provider) must prevent stamping unless
+		// silenced by `--ignore-unused-blocks`.
+		std::fs::write(
+			&template_path,
+			concat!(
+				"<!-- {",
+				"@ver} -->\n\n{{ pkg.version }}\n\n<!-- {/ver} -->\n\n",
+				"<!-- {",
+				"@unused} -->\n\nUnused\n\n<!-- {/unused} -->\n",
+			),
+		)
+		.unwrap_or_else(|e| panic!("update template: {e}"));
+		let scan_for = |validation: &ValidationOptions| -> MdtResult<_> {
+			match scan_project_for_check(tmp.path(), validation, remote)? {
+				CheckScanOutcome::Scanned {
+					context,
+					clean_check_stamp,
+				} => Ok((context, clean_check_stamp)),
+				CheckScanOutcome::CleanHit => panic!("expected Scanned outcome"),
+			}
+		};
+		let (ctx, stamp) = scan_for(&validation)?;
+		assert!(stamp.is_some());
+		record_clean_check_sig(tmp.path(), &ctx, &validation, stamp);
+		// `scan_for` panics on `CleanHit`, proving the diagnostic blocked stamping.
+		let (_, stamp) = scan_for(&validation)?;
+		assert!(stamp.is_some(), "unstamped scan must still offer a stamp");
+
+		let (ctx, stamp) = scan_for(&other_validation)?;
+		record_clean_check_sig(tmp.path(), &ctx, &other_validation, stamp);
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &other_validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::Scanned { .. }
+		));
+
+		Ok(())
+	}
 }

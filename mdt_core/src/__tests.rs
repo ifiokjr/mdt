@@ -13343,3 +13343,38 @@ org = {{ git = "{upstream_url}", branch = "main", path = "templates", vars = {{ 
 		Ok(())
 	}
 }
+
+#[test]
+fn ratio_percent_string_matches_one_decimal_float_formatting() {
+	use crate::doctor::ratio_percent_string;
+
+	assert_eq!(ratio_percent_string(1, 0), "n/a");
+	let mut denominators: Vec<u64> = (1..=400).collect();
+	denominators.extend([1_000, 4_096, 65_536, 1_000_003, u64::MAX]);
+	for &denominator in &denominators {
+		let numerators = (0..=denominator.min(400)).chain([
+			denominator / 3,
+			denominator / 2,
+			denominator - 1,
+			denominator,
+		]);
+		for numerator in numerators {
+			#[allow(clippy::cast_precision_loss)]
+			let ratio = (numerator as f64 / denominator as f64) * 100.0;
+			assert_eq!(
+				ratio_percent_string(numerator, denominator),
+				format!("{ratio:.1}%"),
+				"{numerator}/{denominator}"
+			);
+		}
+	}
+	// Ratios above 100% and extreme magnitudes.
+	for (numerator, denominator) in [(u64::MAX, 1), (u64::MAX, 7), (5, 2), (1, u64::MAX)] {
+		#[allow(clippy::cast_precision_loss)]
+		let ratio = (numerator as f64 / denominator as f64) * 100.0;
+		assert_eq!(
+			ratio_percent_string(numerator, denominator),
+			format!("{ratio:.1}%")
+		);
+	}
+}
