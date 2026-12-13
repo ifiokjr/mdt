@@ -5,23 +5,21 @@ use super::*;
 // ---------------------------------------------------------------------------
 // Helper: extract text from the first Content item in a CallToolResult
 // ---------------------------------------------------------------------------
-fn extract_text(result: &CallToolResult) -> &str {
-	let content = result
-		.content
-		.first()
-		.unwrap_or_else(|| panic!("expected content"));
-	let ContentBlock::Text(text) = content;
-
-	text.text.as_str()
+fn extract_text(result: &CallToolResult) -> String {
+	result.to_json_text()
 }
 
-fn extract_json(result: &CallToolResult) -> serde_json::Value {
-	if let Some(value) = result.structured_content.clone() {
-		return value;
-	}
+fn extract_json(result: &CallToolResult) -> Value {
+	result.payload.clone()
+}
 
-	serde_json::from_str(extract_text(result))
-		.unwrap_or_else(|e| panic!("invalid JSON result: {e}"))
+fn tools_list() -> Vec<Value> {
+	let parsed: Value = serde_json::from_str(tools_list_json())
+		.unwrap_or_else(|e| panic!("tools_list_json must be valid JSON: {e}"));
+	parsed["tools"]
+		.as_array()
+		.unwrap_or_else(|| panic!("tools must be an array: {parsed}"))
+		.clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -165,9 +163,7 @@ fn init_creates_template_file() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.init(Parameters(InitParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-	}));
+	let result = server.init(Some(&tmp.path().to_string_lossy()));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -210,10 +206,10 @@ fn init_matches_the_cli_and_leaves_a_passing_project() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	server.init(Parameters(InitParam::default()));
+	server.init(None);
 	let config = std::fs::read_to_string(tmp.path().join("mdt.toml"))
 		.unwrap_or_else(|e| panic!("read config: {e}"));
-	let check = extract_json(&server.check(Parameters(CheckParam::default())));
+	let check = extract_json(&server.check(None, &ValidationOptions::default()));
 
 	// The annotated starter config comes from `mdt_core::init`, the same one
 	// `mdt init` writes, not a hand-rolled copy.
@@ -238,9 +234,7 @@ fn init_reports_existing_template() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.init(Parameters(InitParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-	}));
+	let result = server.init(Some(&tmp.path().to_string_lossy()));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -263,8 +257,8 @@ fn init_twice_writes_nothing_the_second_time() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	server.init(Parameters(InitParam::default()));
-	let json = extract_json(&server.init(Parameters(InitParam::default())));
+	server.init(None);
+	let json = extract_json(&server.init(None));
 
 	assert_eq!(json["ok"], true);
 	assert_eq!(json["written_files"], serde_json::json!([]));
@@ -282,9 +276,7 @@ fn init_creates_a_missing_subdirectory_and_reports_relative_paths() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.init(Parameters(InitParam {
-		path: Some("packages/new".to_string()),
-	})));
+	let json = extract_json(&server.init(Some("packages/new")));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["root"], "packages/new");
@@ -299,7 +291,7 @@ fn init_adds_the_cache_directory_to_gitignore_in_git_repositories() {
 	std::fs::create_dir(tmp.path().join(".git")).unwrap_or_else(|e| panic!("mkdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.init(Parameters(InitParam::default())));
+	let json = extract_json(&server.init(None));
 
 	assert_eq!(
 		json["gitignore"],
@@ -314,9 +306,9 @@ fn init_with_an_invalid_existing_config_is_an_error_result() {
 		.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.init(Parameters(InitParam::default()));
+	let result = server.init(None);
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	let json = extract_json(&result);
 	assert_eq!(json["action"], "init");
 	assert_eq!(json["error"]["code"], "mdt::config_parse");
@@ -329,11 +321,9 @@ fn init_rejects_a_path_that_is_a_file() {
 		.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.init(Parameters(InitParam {
-		path: Some("notes.md".to_string()),
-	}));
+	let result = server.init(Some("notes.md"));
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	assert_eq!(
 		extract_json(&result)["error"]["code"],
 		"mdt::path_not_directory"
@@ -348,10 +338,10 @@ fn check_on_empty_project_reports_up_to_date() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -366,10 +356,10 @@ fn check_on_synced_project_reports_up_to_date() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -383,10 +373,10 @@ fn check_on_stale_project_reports_stale_blocks() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -405,10 +395,10 @@ fn check_reports_formatter_only_stale_files() {
 	create_formatter_only_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -420,7 +410,7 @@ fn check_reports_formatter_only_stale_files() {
 // doctor
 // ===========================================================================
 /// The `checks` array from a doctor result as `(id, status)` pairs.
-fn doctor_checks(json: &serde_json::Value) -> Vec<(String, String)> {
+fn doctor_checks(json: &Value) -> Vec<(String, String)> {
 	json["checks"]
 		.as_array()
 		.unwrap_or_else(|| panic!("checks should be an array: {json}"))
@@ -440,10 +430,10 @@ fn doctor_on_synced_project_reports_the_expected_checks() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.doctor(Parameters(DoctorParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..DoctorParam::default()
-	}));
+	let result = server.doctor(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true, "got: {json}");
@@ -487,10 +477,10 @@ fn doctor_on_stale_project_warns_on_consumer_sync() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.doctor(Parameters(DoctorParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..DoctorParam::default()
-	}));
+	let result = server.doctor(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	// A stale consumer is a warning, not a failure: only failing checks set
@@ -524,10 +514,10 @@ fn doctor_on_orphan_project_fails_the_health_report() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.doctor(Parameters(DoctorParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..DoctorParam::default()
-	}));
+	let result = server.doctor(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false, "got: {json}");
@@ -550,9 +540,7 @@ fn info_reports_block_counts_and_cache_fields() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.info(Parameters(InfoParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-	}));
+	let result = server.info(Some(&tmp.path().to_string_lossy()));
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true, "got: {json}");
@@ -600,11 +588,12 @@ fn update_on_up_to_date_project_reports_no_changes() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -619,11 +608,12 @@ fn update_on_stale_project_applies_changes() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -654,11 +644,12 @@ fn update_formatter_only_stale_project_normalizes_file() {
 	create_formatter_only_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -681,11 +672,12 @@ fn update_dry_run_does_not_write() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: true,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+		&[],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -708,11 +700,12 @@ fn update_dry_run_lists_affected_files() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: true,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+		&[],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["updated_files"][0], "readme.md");
@@ -724,11 +717,12 @@ fn update_includes_template_warnings_in_json() {
 	create_warning_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: true,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+		&[],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["warnings"][0]["block_name"], "install");
@@ -771,12 +765,12 @@ fn update_with_block_names_updates_only_that_block() {
 	create_scoped_update_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		block_names: Some(vec!["alpha".to_string()]),
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&["alpha".to_string()],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true, "got: {json}");
@@ -802,12 +796,12 @@ fn update_with_block_names_dry_run_does_not_write() {
 	create_scoped_update_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: true,
-		block_names: Some(vec!["alpha".to_string()]),
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+		&["alpha".to_string()],
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["dry_run"], true);
@@ -825,14 +819,14 @@ fn update_with_unknown_block_name_is_error_with_suggestions() {
 	create_scoped_update_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		block_names: Some(vec!["alpga".to_string()]),
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&["alpga".to_string()],
+	);
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
 	assert_eq!(json["action"], "update");
@@ -856,14 +850,14 @@ fn list_on_empty_project_returns_empty() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 	assert_eq!(json["providers"], serde_json::json!([]));
 	assert_eq!(json["consumers"], serde_json::json!([]));
 }
@@ -874,14 +868,14 @@ fn list_on_project_with_blocks_returns_provider_and_consumer() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -903,14 +897,14 @@ fn list_shows_synced_consumer_as_not_stale() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let consumers = json["consumers"]
 		.as_array()
@@ -925,14 +919,14 @@ fn list_with_multiple_blocks_returns_sorted_providers() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -985,16 +979,15 @@ Old markdown content.
 		.unwrap_or_else(|e| panic!("write source: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.find_reuse(Parameters(ReuseParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: Some("greting".to_string()),
-		limit: 5,
-		..ReuseParam::default()
-	}));
+	let result = server.find_reuse(
+		Some(&tmp.path().to_string_lossy()),
+		Some("greting"),
+		None,
+		5,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	assert!(
 		json["guidance"]
@@ -1073,16 +1066,10 @@ Old changelog content.
 		.unwrap_or_else(|e| panic!("write changelog: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.find_reuse(Parameters(ReuseParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: None,
-		limit: 2,
-		..ReuseParam::default()
-	}));
+	let result = server.find_reuse(Some(&tmp.path().to_string_lossy()), None, None, 2);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 	let candidates = json["candidates"]
 		.as_array()
 		.unwrap_or_else(|| panic!("candidates should be array"));
@@ -1103,14 +1090,10 @@ fn get_block_for_provider_returns_provider_info() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	assert!(json["provider"].is_object(), "got: {json}");
 	assert_eq!(json["block_name"], "greeting");
@@ -1131,14 +1114,10 @@ fn get_block_for_provider_lists_consumer_files() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let consumer_files: Vec<_> = json["consumers"]
 		.as_array()
@@ -1174,14 +1153,10 @@ Some orphan content.
 	std::fs::write(tmp.path().join("template.t.md"), "").unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "orphan".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "orphan");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	// One object shape: no provider, the orphan consumer listed under `consumers`.
 	assert_eq!(
@@ -1211,16 +1186,9 @@ fn get_block_for_nonexistent_returns_error() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "nonexistent".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "nonexistent");
 
-	assert_eq!(
-		result.is_error,
-		Some(true),
-		"result should be marked as error"
-	);
+	assert!(result.is_error, "result should be marked as error");
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
 	assert!(
@@ -1240,10 +1208,7 @@ fn preview_for_existing_provider_returns_rendered_content() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -1263,10 +1228,7 @@ fn preview_shows_consumer_info() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let json = extract_json(&result);
 	assert_eq!(json["consumers"][0]["file"], "readme.md");
@@ -1284,16 +1246,9 @@ fn preview_for_nonexistent_provider_returns_error() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "nonexistent".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "nonexistent");
 
-	assert_eq!(
-		result.is_error,
-		Some(true),
-		"result should be marked as error"
-	);
+	assert!(result.is_error, "result should be marked as error");
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
 	assert!(
@@ -1320,10 +1275,7 @@ Nobody references me.
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "lonely".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "lonely");
 
 	let json = extract_json(&result);
 	assert_eq!(json["provider"]["name"], "lonely");
@@ -1358,10 +1310,10 @@ placeholder
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -1374,10 +1326,10 @@ fn check_includes_template_warnings_in_json() {
 	create_warning_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["warnings"][0]["block_name"], "install");
@@ -1393,14 +1345,14 @@ fn list_shows_correct_consumer_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -1423,14 +1375,14 @@ fn list_includes_summary() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let summary = json["summary"]
 		.as_str()
@@ -1454,11 +1406,12 @@ fn update_fixes_multiple_stale_blocks() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -1487,9 +1440,7 @@ fn init_creates_file_with_provider_block() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	server.init(Parameters(InitParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-	}));
+	server.init(Some(&tmp.path().to_string_lossy()));
 
 	let content = std::fs::read_to_string(tmp.path().join(".templates/template.t.md"))
 		.unwrap_or_else(|e| panic!("read template: {e}"));
@@ -1509,15 +1460,10 @@ fn init_creates_file_with_provider_block() {
 #[test]
 fn get_info_returns_server_info() {
 	let server = MdtMcpServer::new();
-	let info = server.get_info();
-	// Should have instructions
-	assert!(
-		info.instructions.is_some(),
-		"get_info should return instructions"
-	);
-	let instructions = info
-		.instructions
-		.unwrap_or_else(|| panic!("expected instructions"));
+	let info = server.server_info(None);
+	let instructions = info["instructions"]
+		.as_str()
+		.unwrap_or_else(|| panic!("server_info should return instructions: {info}"));
 	assert!(
 		instructions.contains("mdt"),
 		"instructions should mention mdt, got: {instructions}"
@@ -1528,8 +1474,8 @@ fn get_info_returns_server_info() {
 	);
 	// Should have tool capabilities enabled
 	assert!(
-		info.capabilities.tools.is_some(),
-		"capabilities should have tools enabled"
+		info["capabilities"]["tools"].is_object(),
+		"capabilities should have tools enabled: {info}"
 	);
 }
 
@@ -1566,10 +1512,10 @@ placeholder
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
@@ -1586,11 +1532,12 @@ fn update_writes_files_and_reports_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -1603,11 +1550,12 @@ fn update_writes_files_and_reports_count() {
 	);
 
 	// Verify second run is a no-op
-	let result2 = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result2 = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text2 = extract_text(&result2);
 	assert!(
@@ -1625,14 +1573,10 @@ fn get_block_for_provider_shows_stale_consumers() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	assert!(json["provider"].is_object(), "got: {json}");
 	assert_eq!(json["block_name"], "greeting");
@@ -1657,14 +1601,14 @@ fn list_with_stale_and_synced_consumers() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let consumers = json["consumers"]
 		.as_array()
@@ -1720,10 +1664,10 @@ fn check_with_template_data_interpolation() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -1762,11 +1706,12 @@ fn update_with_data_interpolation_writes_rendered_content() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -1809,14 +1754,10 @@ fn get_block_consumer_with_provider_and_data() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "ver".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "ver");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	assert!(json["provider"].is_object(), "got: {json}");
 	let rendered = json["provider"]["rendered_with_project_data"]
@@ -1833,55 +1774,17 @@ fn get_block_consumer_with_provider_and_data() {
 // ===========================================================================
 /// Call every tool except `mdt_init` with `path`, labelled by action.
 fn call_project_tools(server: &MdtMcpServer, path: &str) -> Vec<(&'static str, CallToolResult)> {
-	let path = Some(path.to_string());
-	let block = || {
-		Parameters(BlockParam {
-			path: path.clone(),
-			block_name: "greeting".to_string(),
-		})
-	};
+	let path = Some(path);
+	let opts = ValidationOptions::default();
 	vec![
-		(
-			"check",
-			server.check(Parameters(CheckParam {
-				path: path.clone(),
-				..CheckParam::default()
-			})),
-		),
-		(
-			"update",
-			server.update(Parameters(UpdateParam {
-				path: path.clone(),
-				..UpdateParam::default()
-			})),
-		),
-		(
-			"list",
-			server.list(Parameters(ListParam {
-				path: path.clone(),
-				..ListParam::default()
-			})),
-		),
-		(
-			"doctor",
-			server.doctor(Parameters(DoctorParam {
-				path: path.clone(),
-				..DoctorParam::default()
-			})),
-		),
-		(
-			"info",
-			server.info(Parameters(InfoParam { path: path.clone() })),
-		),
-		(
-			"find_reuse",
-			server.find_reuse(Parameters(ReuseParam {
-				path: path.clone(),
-				..ReuseParam::default()
-			})),
-		),
-		("get_block", server.get_block(block())),
-		("preview", server.preview(block())),
+		("check", server.check(path, &opts)),
+		("update", server.update(path, &opts, false, &[])),
+		("list", server.list(path, &opts, false)),
+		("doctor", server.doctor(path, &opts)),
+		("info", server.info(path)),
+		("find_reuse", server.find_reuse(path, None, None, 5)),
+		("get_block", server.get_block(path, "greeting")),
+		("preview", server.preview(path, "greeting")),
 	]
 }
 
@@ -1893,7 +1796,7 @@ fn tools_report_a_missing_path_as_an_error_result() {
 
 	for (action, result) in call_project_tools(&server, "missing") {
 		let json = extract_json(&result);
-		assert_eq!(result.is_error, Some(true), "{action}: {json}");
+		assert!(result.is_error, "{action}: {json}");
 		assert_eq!(json["ok"], false, "{action}: {json}");
 		assert_eq!(json["action"], action);
 		assert_eq!(json["error"]["code"], "mdt::path_not_found", "{action}");
@@ -1909,7 +1812,7 @@ fn tools_report_a_file_path_as_an_error_result() {
 
 	for (action, result) in call_project_tools(&server, "readme.md") {
 		let json = extract_json(&result);
-		assert_eq!(result.is_error, Some(true), "{action}: {json}");
+		assert!(result.is_error, "{action}: {json}");
 		assert_eq!(json["error"]["code"], "mdt::path_not_directory", "{action}");
 		assert_eq!(
 			json["summary"], "path `readme.md` is not a directory",
@@ -1923,9 +1826,9 @@ fn tools_report_a_missing_server_root_as_an_error_result() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path().join("gone"));
 
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	assert_eq!(
 		extract_json(&result)["error"]["code"],
 		"mdt::path_not_found"
@@ -1950,10 +1853,10 @@ Hello from mdt!
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -1980,14 +1883,14 @@ Hello from mdt!
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -2023,14 +1926,14 @@ Some content.
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -2074,14 +1977,14 @@ Hello from mdt!
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let consumers = json["consumers"]
 		.as_array()
@@ -2110,11 +2013,12 @@ fn update_dry_run_reports_block_and_file_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: true,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -2139,11 +2043,12 @@ fn update_empty_project_reports_no_changes() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -2161,11 +2066,12 @@ fn update_dry_run_synced_project_no_changes() {
 	create_synced_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: true,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -2192,14 +2098,10 @@ Nobody references me.
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "lonely".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "lonely");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	assert!(json["provider"].is_object(), "got: {json}");
 	assert_eq!(json["block_name"], "lonely");
@@ -2238,14 +2140,10 @@ fn get_block_provider_raw_vs_rendered_content() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "install".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "install");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let raw = json["provider"]["raw_content"]
 		.as_str()
@@ -2292,10 +2190,7 @@ fn preview_with_data_interpolation() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "ver".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "ver");
 
 	let text = extract_text(&result);
 	assert!(
@@ -2334,10 +2229,7 @@ Hello from mdt!
 	std::fs::write(tmp.path().join("readme.md"), readme).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let json = extract_json(&result);
 	assert_eq!(json["consumers"][0]["transformers"][0], "trim");
@@ -2352,10 +2244,10 @@ fn check_stale_project_reports_block_name_and_file() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["stale"][0]["block_name"], "greeting");
@@ -2379,11 +2271,12 @@ fn update_is_idempotent() {
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
 	// First update.
-	let result1 = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result1 = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 	assert!(
 		extract_text(&result1).contains("Updated"),
 		"first update should make changes"
@@ -2394,11 +2287,12 @@ fn update_is_idempotent() {
 		.unwrap_or_else(|e| panic!("read: {e}"));
 
 	// Second update.
-	let result2 = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result2 = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 	assert!(
 		extract_text(&result2).contains("already up to date"),
 		"second update should be no-op"
@@ -2423,9 +2317,7 @@ fn init_in_nested_directory() {
 	std::fs::create_dir_all(&nested).unwrap_or_else(|e| panic!("mkdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.init(Parameters(InitParam {
-		path: Some(nested.to_string_lossy().to_string()),
-	}));
+	let result = server.init(Some(&nested.to_string_lossy()));
 
 	let json = extract_json(&result);
 	assert_eq!(json["root"], "a/b/c", "got: {json}");
@@ -2455,10 +2347,10 @@ fn check_multiple_stale_blocks_reports_count() {
 	create_multi_block_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let text = extract_text(&result);
 	// multi_block_project has farewell as stale (greeting is synced).
@@ -2506,14 +2398,10 @@ Old content 2.
 	std::fs::write(tmp.path().join("docs.md"), docs).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.get_block(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.get_block(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	assert!(json["provider"].is_object(), "got: {json}");
 	assert_eq!(json["provider"]["consumer_count"], 2);
@@ -2560,11 +2448,12 @@ Old docs content.
 	std::fs::write(tmp.path().join("docs.md"), docs).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(text.contains("Updated"), "expected update, got: {text}");
@@ -2598,14 +2487,14 @@ fn list_summary_format() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let summary = json["summary"]
 		.as_str()
@@ -2629,15 +2518,14 @@ fn list_provider_content_is_trimmed() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		include_content: true,
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		true,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -2662,14 +2550,14 @@ fn list_uses_relative_file_paths() {
 	create_stale_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.list(Parameters(ListParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..ListParam::default()
-	}));
+	let result = server.list(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+	);
 
 	let text = extract_text(&result);
-	let json: serde_json::Value =
-		serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+	let json: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
 
 	let providers = json["providers"]
 		.as_array()
@@ -2728,10 +2616,7 @@ Hello from mdt!
 	std::fs::write(tmp.path().join("docs.md"), docs).unwrap_or_else(|e| panic!("write: {e}"));
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "greeting".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "greeting");
 
 	let text = extract_text(&result);
 	assert!(
@@ -2763,7 +2648,7 @@ fn tools_report_an_invalid_config_as_an_error_result() {
 		// `mdt_doctor` diagnoses a broken config instead of failing on it: it
 		// reports a `config_parse` check with status `fail`.
 		if action == "doctor" {
-			assert_eq!(result.is_error, Some(false), "{action}: {json}");
+			assert!(!result.is_error, "{action}: {json}");
 			assert_eq!(json["ok"], false, "{action}");
 			let parse_failed = json["checks"]
 				.as_array()
@@ -2773,7 +2658,7 @@ fn tools_report_an_invalid_config_as_an_error_result() {
 			assert!(parse_failed, "{action}: {json}");
 			continue;
 		}
-		assert_eq!(result.is_error, Some(true), "{action}: {json}");
+		assert!(result.is_error, "{action}: {json}");
 		assert_eq!(json["ok"], false, "{action}");
 		assert_eq!(json["action"], action);
 		assert_eq!(json["error"]["code"], "mdt::config_parse", "{action}");
@@ -2802,9 +2687,9 @@ fn check_reports_a_missing_data_file_as_an_error_result() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	let json = extract_json(&result);
 	assert_eq!(json["error"]["code"], "mdt::data_file", "got: {json}");
 	assert!(
@@ -2826,9 +2711,9 @@ fn check_reports_duplicate_providers_as_an_error_result() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	assert_eq!(
 		extract_json(&result)["error"]["code"],
 		"mdt::duplicate_provider"
@@ -2846,9 +2731,9 @@ fn update_reports_a_failing_formatter_as_an_error_result() {
 	.unwrap_or_else(|e| panic!("write config: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.update(Parameters(UpdateParam::default()));
+	let result = server.update(None, &ValidationOptions::default(), false, &[]);
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	let json = extract_json(&result);
 	assert_eq!(json["action"], "update");
 	assert_eq!(json["error"]["code"], "mdt::formatter", "got: {json}");
@@ -2919,10 +2804,10 @@ fn check_with_block_arguments_detects_stale() {
 	create_stale_args_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -2941,10 +2826,10 @@ fn check_reports_argument_count_mismatch() {
 	create_args_mismatch_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -2962,11 +2847,12 @@ fn update_with_block_arguments_applies_changes() {
 	create_stale_args_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.update(Parameters(UpdateParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		dry_run: false,
-		..UpdateParam::default()
-	}));
+	let result = server.update(
+		Some(&tmp.path().to_string_lossy()),
+		&ValidationOptions::default(),
+		false,
+		&[],
+	);
 
 	let text = extract_text(&result);
 	assert!(
@@ -3000,10 +2886,7 @@ fn preview_with_block_arguments_shows_provider_template() {
 	create_stale_args_project(tmp.path());
 
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let result = server.preview(Parameters(BlockParam {
-		path: Some(tmp.path().to_string_lossy().to_string()),
-		block_name: "badges".to_string(),
-	}));
+	let result = server.preview(Some(&tmp.path().to_string_lossy()), "badges");
 
 	let json = extract_json(&result);
 	assert_eq!(json["provider"]["name"], "badges");
@@ -3030,7 +2913,7 @@ fn tools_reject_paths_outside_server_root() {
 
 	for (action, result) in call_project_tools(&server, &outside_path) {
 		let json = extract_json(&result);
-		assert_eq!(result.is_error, Some(true), "{action}: {json}");
+		assert!(result.is_error, "{action}: {json}");
 		assert_eq!(json["error"]["code"], "mdt::path_outside_root", "{action}");
 		assert!(
 			json["summary"]
@@ -3040,9 +2923,7 @@ fn tools_reject_paths_outside_server_root() {
 		);
 	}
 
-	let init = server.init(Parameters(InitParam {
-		path: Some(outside_path),
-	}));
+	let init = server.init(Some(&outside_path));
 	assert_eq!(
 		extract_json(&init)["error"]["code"],
 		"mdt::path_outside_root"
@@ -3060,9 +2941,7 @@ fn tools_reject_parent_escape_paths() {
 	std::fs::create_dir_all(&nested).unwrap_or_else(|e| panic!("mkdir: {e}"));
 
 	let server = MdtMcpServer::with_base_root(&nested);
-	let result = server.init(Parameters(InitParam {
-		path: Some("../elsewhere".to_string()),
-	}));
+	let result = server.init(Some("../elsewhere"));
 
 	assert_eq!(
 		extract_json(&result)["error"]["code"],
@@ -3078,10 +2957,7 @@ fn tools_accept_parent_segments_that_stay_inside_the_root() {
 	create_synced_project(base.path());
 
 	let server = MdtMcpServer::with_base_root(base.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some("docs/../.".to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(Some("docs/../."), &ValidationOptions::default());
 
 	assert_eq!(extract_json(&result)["ok"], true);
 }
@@ -3122,11 +2998,9 @@ fn init_rejects_a_dangling_symlink_to_a_path_outside_the_root() {
 		.unwrap_or_else(|e| panic!("symlink: {e}"));
 	let server = MdtMcpServer::with_base_root(base.path());
 
-	let result = server.init(Parameters(InitParam {
-		path: Some("dangling/sub".to_string()),
-	}));
+	let result = server.init(Some("dangling/sub"));
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	assert_eq!(
 		extract_json(&result)["error"]["code"],
 		"mdt::path_unresolvable"
@@ -3145,10 +3019,10 @@ fn tools_accept_subdirectory_inside_server_root() {
 	create_synced_project(&nested);
 
 	let server = MdtMcpServer::with_base_root(base.path());
-	let result = server.check(Parameters(CheckParam {
-		path: Some(nested.to_string_lossy().to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(
+		Some(&nested.to_string_lossy()),
+		&ValidationOptions::default(),
+	);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -3160,7 +3034,7 @@ fn tools_default_to_server_root() {
 	create_synced_project(base.path());
 
 	let server = MdtMcpServer::with_base_root(base.path());
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], true);
@@ -3199,7 +3073,7 @@ fn regression_list_agrees_with_check_under_padding() {
 	create_padded_synced_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.list(Parameters(ListParam::default()));
+	let result = server.list(None, &ValidationOptions::default(), false);
 
 	let json = extract_json(&result);
 	assert_eq!(json["consumers"][0]["is_stale"], false, "got: {json}");
@@ -3216,7 +3090,7 @@ fn regression_check_reports_validation_errors() {
 	.unwrap_or_else(|e| panic!("write notes: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false, "got: {json}");
@@ -3237,7 +3111,7 @@ fn regression_check_reports_orphans() {
 	.unwrap_or_else(|e| panic!("write notes: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
 	let json = extract_json(&result);
 	assert_eq!(json["orphans"][0]["block_name"], "greetin", "got: {json}");
@@ -3254,7 +3128,7 @@ fn regression_init_next_steps_use_single_braces() {
 		.unwrap_or_else(|e| panic!("write readme: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.init(Parameters(InitParam { path: None }));
+	let result = server.init(None);
 
 	let text = serde_json::to_string(&extract_json(&result)["next_steps"])
 		.unwrap_or_else(|e| panic!("serialize: {e}"));
@@ -3271,9 +3145,7 @@ fn regression_init_rejects_symlink_escape_to_missing_path() {
 		.unwrap_or_else(|e| panic!("symlink: {e}"));
 	let server = MdtMcpServer::with_base_root(base.path());
 
-	let _ = server.init(Parameters(InitParam {
-		path: Some("esc/sub".to_string()),
-	}));
+	let _ = server.init(Some("esc/sub"));
 
 	assert!(
 		!outside.path().join("sub").exists(),
@@ -3303,11 +3175,7 @@ fn regression_update_reports_render_errors() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.update(Parameters(UpdateParam {
-		path: None,
-		dry_run: true,
-		..UpdateParam::default()
-	}));
+	let result = server.update(None, &ValidationOptions::default(), true, &[]);
 
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false, "got: {json}");
@@ -3327,18 +3195,12 @@ fn regression_get_block_consumer_lookup_returns_object() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.get_block(Parameters(BlockParam {
-		path: None,
-		block_name: "orphan".to_string(),
-	}));
+	let result = server.get_block(None, "orphan");
 
 	assert!(
-		result
-			.structured_content
-			.as_ref()
-			.is_some_and(serde_json::Value::is_object),
+		result.payload.is_object(),
 		"structured content must be an object: {:?}",
-		result.structured_content
+		result.payload
 	);
 }
 
@@ -3349,9 +3211,9 @@ fn regression_invalid_config_is_an_error_result() {
 		.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam::default()));
+	let result = server.check(None, &ValidationOptions::default());
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	assert_eq!(extract_json(&result)["error"]["code"], "mdt::config_parse");
 }
 
@@ -3360,24 +3222,16 @@ fn regression_missing_path_is_an_error_result() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.check(Parameters(CheckParam {
-		path: Some("does-not-exist".to_string()),
-		..CheckParam::default()
-	}));
+	let result = server.check(Some("does-not-exist"), &ValidationOptions::default());
 
-	assert_eq!(
-		result.is_error,
-		Some(true),
-		"got: {:?}",
-		extract_json(&result)
-	);
+	assert!(result.is_error, "got: {:?}", extract_json(&result));
 }
 
 #[test]
 fn regression_server_info_names_mdt() {
-	let info = MdtMcpServer::new().get_info();
-	assert_eq!(info.server_info.name, "mdt");
-	assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+	let info = MdtMcpServer::new().server_info(None);
+	assert_eq!(info["serverInfo"]["name"], "mdt");
+	assert_eq!(info["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -3391,12 +3245,7 @@ fn regression_find_reuse_ranks_normalized_names_and_drops_unrelated() {
 	.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.find_reuse(Parameters(ReuseParam {
-		path: None,
-		block_name: Some("install-guide".to_string()),
-		limit: 5,
-		..ReuseParam::default()
-	}));
+	let result = server.find_reuse(None, Some("install-guide"), None, 5);
 
 	let json = extract_json(&result);
 	assert_eq!(json["candidates"][0]["name"], "installGuide", "got: {json}");
@@ -3415,7 +3264,7 @@ fn regression_list_omits_provider_content_by_default() {
 	create_synced_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.list(Parameters(ListParam::default()));
+	let result = server.list(None, &ValidationOptions::default(), false);
 
 	let json = extract_json(&result);
 	assert!(json["providers"][0].get("content").is_none(), "got: {json}");
@@ -3423,22 +3272,19 @@ fn regression_list_omits_provider_content_by_default() {
 
 #[test]
 fn regression_tool_schemas_and_annotations() {
-	let tools = MdtMcpServer::new().tool_router.list_all();
+	let tools = tools_list();
 	let reuse = tools
 		.iter()
-		.find(|tool| tool.name == "mdt_find_reuse")
+		.find(|tool| tool["name"] == "mdt_find_reuse")
 		.unwrap_or_else(|| panic!("mdt_find_reuse"));
-	let limit = &reuse.input_schema["properties"]["limit"];
+	let limit = &reuse["inputSchema"]["properties"]["limit"];
 	assert_eq!(limit["minimum"], 1, "limit schema: {limit}");
 	assert_eq!(limit["maximum"], 20, "limit schema: {limit}");
 	let check = tools
 		.iter()
-		.find(|tool| tool.name == "mdt_check")
+		.find(|tool| tool["name"] == "mdt_check")
 		.unwrap_or_else(|| panic!("mdt_check"));
-	assert_eq!(
-		check.annotations.as_ref().and_then(|a| a.read_only_hint),
-		Some(true)
-	);
+	assert_eq!(check["annotations"]["readOnlyHint"], true);
 }
 
 // ===========================================================================
@@ -3489,10 +3335,10 @@ fn serve_in_identifies_as_mdt_and_serves_the_given_root() {
 	);
 
 	let out_str = String::from_utf8(output).unwrap_or_else(|e| panic!("utf8: {e}"));
-	let responses: Vec<serde_json::Value> = out_str
+	let responses: Vec<Value> = out_str
 		.lines()
 		.map(|line| {
-			serde_json::from_str::<serde_json::Value>(line)
+			serde_json::from_str::<Value>(line)
 				.unwrap_or_else(|e| panic!("invalid JSON-RPC response: {e}"))
 		})
 		.collect();
@@ -3519,10 +3365,10 @@ fn serve_in_identifies_as_mdt_and_serves_the_given_root() {
 
 #[test]
 fn server_instructions_point_agents_at_the_skill() {
-	let instructions = MdtMcpServer::new()
-		.get_info()
-		.instructions
-		.unwrap_or_else(|| panic!("expected instructions"));
+	let info = MdtMcpServer::new().server_info(None);
+	let instructions = info["instructions"]
+		.as_str()
+		.unwrap_or_else(|| panic!("expected instructions: {info}"));
 
 	assert!(instructions.contains("`mdt skill`"), "got: {instructions}");
 	assert!(instructions.contains("--reference"), "got: {instructions}");
@@ -3530,19 +3376,19 @@ fn server_instructions_point_agents_at_the_skill() {
 
 #[test]
 fn tool_annotations_mark_only_update_and_init_as_writing() {
-	let tools = MdtMcpServer::new().tool_router.list_all();
+	let tools = tools_list();
 	let read_only = |name: &str| {
 		tools
 			.iter()
-			.find(|tool| tool.name == name)
-			.unwrap_or_else(|| panic!("missing tool {name}"))
-			.annotations
-			.as_ref()
-			.and_then(|annotations| annotations.read_only_hint)
+			.find(|tool| tool["name"] == name)
+			.unwrap_or_else(|| panic!("missing tool {name}"))["annotations"]["readOnlyHint"]
+			.as_bool()
 	};
 
 	for name in [
 		"mdt_check",
+		"mdt_doctor",
+		"mdt_info",
 		"mdt_list",
 		"mdt_find_reuse",
 		"mdt_get_block",
@@ -3558,17 +3404,16 @@ fn tool_annotations_mark_only_update_and_init_as_writing() {
 
 #[test]
 fn tool_schemas_expose_validation_and_content_options() {
-	let tools = MdtMcpServer::new().tool_router.list_all();
+	let tools = tools_list();
 	let properties = |name: &str| {
 		tools
 			.iter()
-			.find(|tool| tool.name == name)
-			.unwrap_or_else(|| panic!("missing tool {name}"))
-			.input_schema["properties"]
+			.find(|tool| tool["name"] == name)
+			.unwrap_or_else(|| panic!("missing tool {name}"))["inputSchema"]["properties"]
 			.clone()
 	};
 
-	for name in ["mdt_check", "mdt_update", "mdt_list"] {
+	for name in ["mdt_check", "mdt_doctor", "mdt_update", "mdt_list"] {
 		let properties = properties(name);
 		for option in [
 			"path",
@@ -3598,7 +3443,7 @@ fn every_tool_response_carries_ok_action_and_summary() {
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
 	let mut results = call_project_tools(&server, ".");
-	results.push(("init", server.init(Parameters(InitParam::default()))));
+	results.push(("init", server.init(None)));
 
 	for (action, result) in results {
 		let json = extract_json(&result);
@@ -3607,7 +3452,7 @@ fn every_tool_response_carries_ok_action_and_summary() {
 		assert_eq!(json["action"], action);
 		assert!(json["summary"].is_string(), "{action}: {json}");
 		assert_eq!(
-			serde_json::from_str::<serde_json::Value>(extract_text(&result))
+			serde_json::from_str::<Value>(&extract_text(&result))
 				.unwrap_or_else(|e| panic!("{action}: text is not JSON: {e}")),
 			json,
 			"{action}: text and structured content must match"
@@ -3633,7 +3478,7 @@ fn check_reports_diagnostic_details() {
 	create_unclosed_block_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.check(Parameters(CheckParam::default())));
+	let json = extract_json(&server.check(None, &ValidationOptions::default()));
 
 	assert_eq!(
 		json["diagnostics"],
@@ -3666,13 +3511,13 @@ fn check_ignore_flags_silence_diagnostics() {
 	.unwrap_or_else(|e| panic!("write notes: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.check(Parameters(CheckParam {
-		validation: ValidationParam {
+	let json = extract_json(&server.check(
+		None,
+		&ValidationOptions {
 			ignore_unclosed_blocks: true,
-			..ValidationParam::default()
+			..ValidationOptions::default()
 		},
-		..CheckParam::default()
-	})));
+	));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["diagnostics"], serde_json::json!([]));
@@ -3689,14 +3534,14 @@ fn unused_providers_are_warnings_that_keep_check_green() {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.check(Parameters(CheckParam::default())));
-	let ignored = extract_json(&server.check(Parameters(CheckParam {
-		validation: ValidationParam {
+	let json = extract_json(&server.check(None, &ValidationOptions::default()));
+	let ignored = extract_json(&server.check(
+		None,
+		&ValidationOptions {
 			ignore_unused_blocks: true,
-			..ValidationParam::default()
+			..ValidationOptions::default()
 		},
-		..CheckParam::default()
-	})));
+	));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["diagnostics"][0]["kind"], "unused_provider");
@@ -3710,9 +3555,9 @@ fn update_refuses_to_write_when_validation_fails() {
 	create_unclosed_block_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.update(Parameters(UpdateParam::default()));
+	let result = server.update(None, &ValidationOptions::default(), false, &[]);
 
-	assert_eq!(result.is_error, Some(true));
+	assert!(result.is_error);
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
 	assert_eq!(json["error"]["code"], "mdt::validation");
@@ -3734,13 +3579,15 @@ fn update_writes_when_the_validation_error_is_ignored() {
 	create_unclosed_block_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.update(Parameters(UpdateParam {
-		validation: ValidationParam {
+	let json = extract_json(&server.update(
+		None,
+		&ValidationOptions {
 			ignore_unclosed_blocks: true,
-			..ValidationParam::default()
+			..ValidationOptions::default()
 		},
-		..UpdateParam::default()
-	})));
+		false,
+		&[],
+	));
 
 	assert_eq!(json["ok"], true, "got: {json}");
 	assert_eq!(json["updated_files"], serde_json::json!(["readme.md"]));
@@ -3752,7 +3599,7 @@ fn list_reports_validation_errors() {
 	create_unclosed_block_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.list(Parameters(ListParam::default())));
+	let json = extract_json(&server.list(None, &ValidationOptions::default(), false));
 
 	assert_eq!(json["ok"], false);
 	assert_eq!(json["action"], "list");
@@ -3794,9 +3641,9 @@ fn update_syncs_what_renders_and_reports_the_rest() {
 	create_render_error_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let result = server.update(Parameters(UpdateParam::default()));
+	let result = server.update(None, &ValidationOptions::default(), false, &[]);
 
-	assert_ne!(result.is_error, Some(true), "render errors are a result");
+	assert!(!result.is_error, "render errors are a result");
 	let json = extract_json(&result);
 	assert_eq!(json["ok"], false);
 	assert_eq!(json["updated_count"], 1);
@@ -3823,10 +3670,7 @@ fn get_block_reports_a_provider_that_fails_to_render() {
 	create_render_error_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.get_block(Parameters(BlockParam {
-		path: None,
-		block_name: "broken".to_string(),
-	})));
+	let json = extract_json(&server.get_block(None, "broken"));
 
 	assert_eq!(json["ok"], false, "got: {json}");
 	assert!(json["provider"]["rendered_with_project_data"].is_null());
@@ -3841,10 +3685,7 @@ fn preview_reports_a_provider_that_fails_to_render() {
 	create_render_error_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.preview(Parameters(BlockParam {
-		path: None,
-		block_name: "broken".to_string(),
-	})));
+	let json = extract_json(&server.preview(None, "broken"));
 
 	assert_eq!(json["ok"], false, "got: {json}");
 	assert!(json["provider"]["render_error"].is_string(), "got: {json}");
@@ -3862,15 +3703,8 @@ fn get_block_and_preview_agree_with_check_under_padding() {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	create_padded_synced_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
-	let block = || {
-		Parameters(BlockParam {
-			path: None,
-			block_name: "greeting".to_string(),
-		})
-	};
-
-	let get_block = extract_json(&server.get_block(block()));
-	let preview = extract_json(&server.preview(block()));
+	let get_block = extract_json(&server.get_block(None, "greeting"));
+	let preview = extract_json(&server.preview(None, "greeting"));
 
 	assert_eq!(get_block["ok"], true, "got: {get_block}");
 	assert_eq!(get_block["consumers"][0]["status"], "current");
@@ -3908,7 +3742,7 @@ fn list_reports_consumer_type_location_and_status() {
 	.unwrap_or_else(|e| panic!("write readme: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.list(Parameters(ListParam::default())));
+	let json = extract_json(&server.list(None, &ValidationOptions::default(), false));
 
 	let consumers = &json["consumers"];
 	assert_eq!(consumers[0]["type"], "inline", "got: {json}");
@@ -3934,7 +3768,7 @@ fn list_reports_consumer_type_location_and_status() {
 // ===========================================================================
 // Reuse ranking
 // ===========================================================================
-fn provider_names(json: &serde_json::Value) -> Vec<String> {
+fn provider_names(json: &Value) -> Vec<String> {
 	json["candidates"]
 		.as_array()
 		.unwrap_or_else(|| panic!("candidates should be array: {json}"))
@@ -3962,11 +3796,7 @@ fn find_reuse_ranks_by_match_kind() {
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.find_reuse(Parameters(ReuseParam {
-		block_name: Some("install-guide".to_string()),
-		limit: 20,
-		..ReuseParam::default()
-	})));
+	let json = extract_json(&server.find_reuse(None, Some("install-guide"), None, 20));
 
 	assert_eq!(
 		provider_names(&json),
@@ -4003,10 +3833,7 @@ fn find_reuse_matches_provider_content() {
 	.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.find_reuse(Parameters(ReuseParam {
-		content_query: Some("NPM INSTALL".to_string()),
-		..ReuseParam::default()
-	})));
+	let json = extract_json(&server.find_reuse(None, None, Some("NPM INSTALL"), 5));
 
 	assert_eq!(provider_names(&json), ["setup"]);
 	assert_eq!(json["candidates"][0]["match"], "content");
@@ -4019,10 +3846,7 @@ fn find_reuse_without_a_match_suggests_a_new_provider() {
 	create_synced_project(tmp.path());
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
-	let json = extract_json(&server.find_reuse(Parameters(ReuseParam {
-		block_name: Some("changelogFooter".to_string()),
-		..ReuseParam::default()
-	})));
+	let json = extract_json(&server.find_reuse(None, Some("changelogFooter"), None, 5));
 
 	assert_eq!(json["candidates"], serde_json::json!([]));
 	assert!(
@@ -4044,10 +3868,7 @@ fn find_reuse_clamps_limit_to_the_schema_range() {
 		.unwrap_or_else(|e| panic!("write template: {e}"));
 	let server = MdtMcpServer::with_base_root(tmp.path());
 	let candidates = |limit| {
-		extract_json(&server.find_reuse(Parameters(ReuseParam {
-			limit,
-			..ReuseParam::default()
-		})))["candidates"]
+		extract_json(&server.find_reuse(None, None, None, limit))["candidates"]
 			.as_array()
 			.map_or(0, Vec::len)
 	};
@@ -4113,7 +3934,7 @@ fn mcp_template_namespaces_list_get_preview_update_and_find_reuse() {
 	let server = MdtMcpServer::with_base_root(tmp.path());
 
 	// 1. `mdt_list` exposes qualified names and additive `namespace` field
-	let list_json = extract_json(&server.list(Parameters(ListParam::default())));
+	let list_json = extract_json(&server.list(None, &ValidationOptions::default(), false));
 	let providers = list_json["providers"]
 		.as_array()
 		.unwrap_or_else(|| panic!("providers"));
@@ -4123,10 +3944,7 @@ fn mcp_template_namespaces_list_get_preview_update_and_find_reuse() {
 	assert_eq!(providers[0]["consumer_count"], 1);
 
 	// 2. `mdt_get_block` returns qualified name and renders namespace `vars`
-	let get_json = extract_json(&server.get_block(Parameters(BlockParam {
-		path: None,
-		block_name: "cli.install".to_string(),
-	})));
+	let get_json = extract_json(&server.get_block(None, "cli.install"));
 	assert_eq!(get_json["provider"]["name"], "cli.install");
 	assert_eq!(get_json["provider"]["namespace"], "cli");
 	assert_eq!(get_json["provider"]["consumer_count"], 1);
@@ -4138,10 +3956,7 @@ fn mcp_template_namespaces_list_get_preview_update_and_find_reuse() {
 	);
 
 	// 3. `mdt_preview` renders consumer with namespace `vars`
-	let preview_json = extract_json(&server.preview(Parameters(BlockParam {
-		path: None,
-		block_name: "cli.install".to_string(),
-	})));
+	let preview_json = extract_json(&server.preview(None, "cli.install"));
 	assert_eq!(preview_json["provider"]["name"], "cli.install");
 	assert!(
 		preview_json["consumers"][0]["rendered_content"]
@@ -4151,10 +3966,7 @@ fn mcp_template_namespaces_list_get_preview_update_and_find_reuse() {
 	);
 
 	// 4. `mdt_find_reuse` matches leaf name `install` to `cli.install` and `lsp.install`
-	let reuse_json = extract_json(&server.find_reuse(Parameters(ReuseParam {
-		block_name: Some("install".to_string()),
-		..ReuseParam::default()
-	})));
+	let reuse_json = extract_json(&server.find_reuse(None, Some("install"), None, 5));
 	let names: Vec<_> = reuse_json["candidates"]
 		.as_array()
 		.unwrap_or_else(|| panic!("candidates"))
@@ -4164,14 +3976,282 @@ fn mcp_template_namespaces_list_get_preview_update_and_find_reuse() {
 	assert_eq!(names, vec!["cli.install", "lsp.install"]);
 
 	// 5. `mdt_update` supports wildcard `block_names: ["cli.*"]`
-	let update_json = extract_json(&server.update(Parameters(UpdateParam {
-		block_names: Some(vec!["cli.*".to_string()]),
-		..UpdateParam::default()
-	})));
+	let update_json = extract_json(&server.update(
+		None,
+		&ValidationOptions::default(),
+		false,
+		&["cli.*".to_string()],
+	));
 	assert_eq!(update_json["ok"], true);
 	assert_eq!(update_json["updated_count"], 1);
 	let readme = std::fs::read_to_string(tmp.path().join("README.md"))
 		.unwrap_or_else(|e| panic!("read: {e}"));
 	assert!(readme.contains("cargo install mdt"));
 	assert!(readme.contains("old lsp"));
+}
+
+// ===========================================================================
+// Protocol framing, strict parameter validation, and single-block evaluation
+// ===========================================================================
+fn run_rpc(root: &Path, lines: &[&str]) -> Vec<Value> {
+	let mut input = String::new();
+	for line in lines {
+		input.push_str(line);
+		input.push('\n');
+	}
+	let mut output = Vec::new();
+	serve_in(
+		root.to_path_buf(),
+		std::io::Cursor::new(input.into_bytes()),
+		&mut output,
+	);
+	let out_str = String::from_utf8(output).unwrap_or_else(|e| panic!("utf8: {e}"));
+	out_str
+		.lines()
+		.map(|line| {
+			serde_json::from_str::<Value>(line)
+				.unwrap_or_else(|e| panic!("invalid JSON-RPC line `{line}`: {e}"))
+		})
+		.collect()
+}
+
+#[test]
+fn rpc_validates_tool_arguments_and_protocol_errors() {
+	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	create_synced_project(tmp.path());
+
+	let responses = run_rpc(
+		tmp.path(),
+		&[
+			// Malformed JSON -> -32700
+			"{not json",
+			// Missing method with id -> -32600
+			r#"{"jsonrpc":"2.0","id":1}"#,
+			// Unknown method -> -32601
+			r#"{"jsonrpc":"2.0","id":2,"method":"unknown/method"}"#,
+			// Missing params -> -32602
+			r#"{"jsonrpc":"2.0","id":3,"method":"tools/call"}"#,
+			// Missing tool name -> -32602
+			r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{}}"#,
+			// Non-object arguments -> -32602
+			r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mdt_check","arguments":[]}}"#,
+			// Unknown tool -> -32602
+			r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mdt_nope","arguments":{}}}"#,
+			// Missing required block_name -> -32602
+			r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mdt_get_block","arguments":{}}}"#,
+			// Null required block_name -> -32602
+			r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mdt_preview","arguments":{"block_name":null}}}"#,
+			// Wrong type for dry_run -> -32602
+			r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mdt_update","arguments":{"dry_run":"yes"}}}"#,
+			// Wrong type for block_names element -> -32602
+			r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mdt_update","arguments":{"block_names":[123]}}}"#,
+			// Negative limit -> -32602
+			r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"mdt_find_reuse","arguments":{"limit":-1}}}"#,
+			// Wrong type for path -> -32602
+			r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mdt_info","arguments":{"path":42}}}"#,
+			// Wrong type for include_content -> -32602
+			r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"mdt_list","arguments":{"include_content":1}}}"#,
+			// Wrong type for ignore flag -> -32602
+			r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"mdt_doctor","arguments":{"ignore_unclosed_blocks":"true"}}}"#,
+		],
+	);
+
+	assert_eq!(responses.len(), 15, "got: {responses:?}");
+	assert_eq!(responses[0]["error"]["code"], -32700);
+	assert_eq!(responses[1]["error"]["code"], -32600);
+	assert_eq!(responses[2]["error"]["code"], -32601);
+	for resp in &responses[3..] {
+		assert_eq!(resp["error"]["code"], -32602, "got: {resp}");
+	}
+}
+
+#[test]
+fn rpc_dispatches_all_nine_tools_and_emits_compact_matching_json() {
+	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	create_synced_project(tmp.path());
+
+	let responses = run_rpc(
+		tmp.path(),
+		&[
+			r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mdt_check","arguments":null}}"#,
+			r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mdt_doctor"}}"#,
+			r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mdt_info","arguments":{}}}"#,
+			r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mdt_update","arguments":{"dry_run":true}}}"#,
+			r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mdt_list","arguments":{"include_content":true}}}"#,
+			r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mdt_find_reuse","arguments":{"block_name":"greeting","limit":3}}}"#,
+			r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mdt_get_block","arguments":{"block_name":"greeting"}}}"#,
+			r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mdt_preview","arguments":{"block_name":"greeting"}}}"#,
+			r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mdt_init","arguments":{}}}"#,
+		],
+	);
+
+	assert_eq!(responses.len(), 9, "got: {responses:?}");
+	let expected_actions = [
+		"check",
+		"doctor",
+		"info",
+		"update",
+		"list",
+		"find_reuse",
+		"get_block",
+		"preview",
+		"init",
+	];
+	for (resp, action) in responses.iter().zip(expected_actions) {
+		let result = &resp["result"];
+		assert_eq!(result["isError"], false, "{action}: {resp}");
+		let text = result["content"][0]["text"]
+			.as_str()
+			.unwrap_or_else(|| panic!("{action}: expected text content: {resp}"));
+		assert!(
+			!text.contains('\n'),
+			"{action}: wire JSON should be compact without pretty newlines: {text}"
+		);
+		let parsed: Value = serde_json::from_str(text)
+			.unwrap_or_else(|e| panic!("{action}: text must be valid JSON: {e}"));
+		assert_eq!(
+			parsed, result["structuredContent"],
+			"{action}: text and structuredContent must match"
+		);
+		assert_eq!(parsed["action"], action, "{resp}");
+		assert_eq!(parsed["ok"], true, "{resp}");
+	}
+}
+
+#[test]
+fn get_block_and_preview_evaluate_only_requested_block_without_running_formatters() {
+	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	create_stale_project(tmp.path());
+	// Add a failing formatter that would fail `check_project`, plus an unrelated
+	// broken block in another file.
+	std::fs::write(
+		tmp.path().join("mdt.toml"),
+		"[data]\npkg = \"package.json\"\n[[formatters]]\ncommand = \"exit 3\"\npatterns = \
+		 [\"**/*.md\"]\n",
+	)
+	.unwrap_or_else(|e| panic!("write config: {e}"));
+	std::fs::write(tmp.path().join("package.json"), r#"{"name": "x"}"#)
+		.unwrap_or_else(|e| panic!("write package: {e}"));
+	std::fs::write(
+		tmp.path().join("broken.t.md"),
+		"<!-- {@broken} -->\n\n{{ pkg.name \n\n<!-- {/broken} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write broken template: {e}"));
+	std::fs::write(
+		tmp.path().join("other.md"),
+		"<!-- {=broken} -->\n\nold\n\n<!-- {/broken} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write other: {e}"));
+
+	let server = MdtMcpServer::with_base_root(tmp.path());
+
+	let get_res = server.get_block(None, "greeting");
+	assert!(!get_res.is_error, "got: {}", get_res.payload);
+	assert_eq!(get_res.payload["ok"], true);
+	assert_eq!(get_res.payload["consumers"][0]["status"], "stale");
+	assert_eq!(get_res.payload["consumers"][0]["is_stale"], true);
+
+	let preview_res = server.preview(None, "greeting");
+	assert!(!preview_res.is_error, "got: {}", preview_res.payload);
+	assert_eq!(preview_res.payload["ok"], true);
+	assert_eq!(preview_res.payload["consumers"][0]["status"], "stale");
+	assert!(
+		preview_res.payload["consumers"][0]["rendered_content"]
+			.as_str()
+			.is_some_and(|s| s.contains("Hello from mdt!")),
+		"got: {}",
+		preview_res.payload
+	);
+}
+
+#[test]
+fn get_block_evaluates_inline_block_status() {
+	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+	std::fs::write(
+		tmp.path().join("mdt.toml"),
+		"[data]\npkg = \"package.json\"\n",
+	)
+	.unwrap_or_else(|e| panic!("write config: {e}"));
+	std::fs::write(tmp.path().join("package.json"), r#"{"version": "2.0.0"}"#)
+		.unwrap_or_else(|e| panic!("write package: {e}"));
+	std::fs::write(
+		tmp.path().join("readme.md"),
+		"Version <!-- {~version:\"{{ pkg.version }}\"} -->1.0.0<!-- {/version} -->\n",
+	)
+	.unwrap_or_else(|e| panic!("write readme: {e}"));
+
+	let server = MdtMcpServer::with_base_root(tmp.path());
+	let res = server.get_block(None, "version");
+	assert!(!res.is_error, "got: {}", res.payload);
+	assert_eq!(res.payload["ok"], true, "got: {}", res.payload);
+	assert!(res.payload["provider"].is_null());
+	assert_eq!(res.payload["consumers"][0]["type"], "inline");
+	assert_eq!(res.payload["consumers"][0]["status"], "stale");
+	assert_eq!(res.payload["consumers"][0]["is_stale"], true);
+}
+
+#[test]
+fn tools_list_json_is_valid_compact_and_complete() {
+	let raw = tools_list_json();
+	assert!(
+		!raw.contains('\n'),
+		"TOOLS_LIST_RESULT_JSON should be compact"
+	);
+	let tools = tools_list();
+	let names: Vec<&str> = tools
+		.iter()
+		.filter_map(|tool| tool["name"].as_str())
+		.collect();
+	assert_eq!(
+		names,
+		[
+			"mdt_check",
+			"mdt_doctor",
+			"mdt_info",
+			"mdt_update",
+			"mdt_list",
+			"mdt_find_reuse",
+			"mdt_get_block",
+			"mdt_preview",
+			"mdt_init",
+		]
+	);
+
+	for name in ["mdt_get_block", "mdt_preview"] {
+		let tool = tools
+			.iter()
+			.find(|t| t["name"] == name)
+			.unwrap_or_else(|| panic!("missing {name}"));
+		assert_eq!(
+			tool["inputSchema"]["required"],
+			serde_json::json!(["block_name"]),
+			"{name}"
+		);
+	}
+
+	let update = tools
+		.iter()
+		.find(|t| t["name"] == "mdt_update")
+		.unwrap_or_else(|| panic!("missing mdt_update"));
+	assert_eq!(
+		update["annotations"],
+		serde_json::json!({
+			"readOnlyHint": false,
+			"destructiveHint": true,
+			"idempotentHint": true,
+		})
+	);
+
+	let init = tools
+		.iter()
+		.find(|t| t["name"] == "mdt_init")
+		.unwrap_or_else(|| panic!("missing mdt_init"));
+	assert_eq!(
+		init["annotations"],
+		serde_json::json!({
+			"readOnlyHint": false,
+			"destructiveHint": false,
+			"idempotentHint": true,
+		})
+	);
 }

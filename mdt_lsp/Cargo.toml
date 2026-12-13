@@ -14,7 +14,6 @@ description = "LSP server for mdt — editor diagnostics, completions, and code 
 
 [dependencies]
 mdt_core = { workspace = true }
-serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = { workspace = true, default-features = true }
 tracing = { workspace = true, default-features = true }
 

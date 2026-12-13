@@ -14,9 +14,10 @@
 <link rel="icon" href="assets/mdt-icon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap"></noscript>
 <script>try{const t=localStorage.getItem("mdt-theme");if(t)document.documentElement.dataset.theme=t}catch{}</script>
+<link rel="stylesheet" href="assets/style.css">
 <script src="assets/app.js" defer></script>
 </head>
 <body>
@@ -269,7 +270,7 @@ Stale consumers:
 	<section class="closing">
 		<div class="wrap">
 			<p class="kicker">Get started</p>
-			<h2 class="band-title" style="font-family:var(--serif);font-weight:400;font-size:clamp(44px,6vw,80px);line-height:1">Stop updating docs<br><em style="color:var(--red-ink)">in five places.</em></h2>
+			<h2>Stop updating docs<br><em>in five places.</em></h2>
 			<div class="ctas">
 				<button class="btn btn-copy" type="button" data-copy="npx -y @m-d-t/cli init"><span class="cmd">npx -y @m-d-t/cli init</span><span class="copied">copied to clipboard</span></button>
 				<a class="btn btn-ink" href="docs/index.html">Read the docs →</a>

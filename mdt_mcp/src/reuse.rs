@@ -1,11 +1,9 @@
 //! Ranking of existing providers for `mdt_find_reuse`.
 
 use mdt_core::project::levenshtein_distance;
-use serde::Serialize;
 
 /// How a provider matched a `mdt_find_reuse` query, best first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum MatchKind {
 	/// The provider has exactly the requested name.
 	Exact,
@@ -21,6 +19,19 @@ pub(crate) enum MatchKind {
 	/// The name does not match, but the provider body contains the
 	/// requested content.
 	Content,
+}
+
+impl MatchKind {
+	pub(crate) const fn as_str(self) -> &'static str {
+		match self {
+			Self::Exact => "exact",
+			Self::Normalized => "normalized",
+			Self::Prefix => "prefix",
+			Self::Substring => "substring",
+			Self::Similar => "similar",
+			Self::Content => "content",
+		}
+	}
 }
 
 /// A name match: its kind and the edit distance between the normalized
