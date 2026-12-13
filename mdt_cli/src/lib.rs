@@ -12,14 +12,18 @@ use std::io;
 use std::path::PathBuf;
 
 const VERSION_TEXT: &str = concat!("mdt ", env!("CARGO_PKG_VERSION"), "\n");
+const TOP_USAGE: &str = "mdt [OPTIONS] <COMMAND>";
 
 const MISSING_SUBCOMMAND_ERR: &str = concat!(
 	"error: 'mdt' requires a subcommand but one was not provided\n",
 	"  [subcommands: init, check, update, fetch, list, info, doctor, assist, skill, completions, hook, lsp, mcp, help]\n",
-	"\n",
-	"Usage: mdt [OPTIONS] <COMMAND>\n",
-	"\n",
-	"For more information, try '--help'.\n",
+	"\nUsage: mdt [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
+);
+
+const MISSING_HOOK_SUBCOMMAND_ERR: &str = concat!(
+	"error: 'mdt hook' requires a subcommand but one was not provided\n",
+	"  [subcommands: install, help]\n",
+	"\nUsage: mdt hook [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
 );
 
 /// Parsed top-level CLI options and subcommand.
@@ -27,28 +31,20 @@ const MISSING_SUBCOMMAND_ERR: &str = concat!(
 #[allow(clippy::struct_excessive_bools)]
 pub struct MdtCli {
 	pub command: Commands,
-
 	/// Path to the project root directory.
 	pub path: Option<PathBuf>,
-
 	/// Enable verbose output.
 	pub verbose: bool,
-
 	/// Disable colored output.
 	pub no_color: bool,
-
 	/// Ignore unclosed block errors during validation.
 	pub ignore_unclosed_blocks: bool,
-
 	/// Silence warnings about provider blocks that have no consumers.
 	pub ignore_unused_blocks: bool,
-
 	/// Ignore markdown comments that look like mdt tags but cannot be parsed.
 	pub ignore_invalid_names: bool,
-
 	/// Ignore unknown transformer names and invalid transformer argument errors.
 	pub ignore_invalid_transformers: bool,
-
 	/// Do not access the network when resolving remote `[templates.namespaces]`.
 	pub offline: bool,
 }
@@ -186,12 +182,6 @@ impl ParseError {
 		}
 	}
 
-	fn usage(detail: impl fmt::Display, usage: &str) -> Self {
-		Self::err(format!(
-			"error: {detail}\n\nUsage: {usage}\n\nFor more information, try '--help'.\n"
-		))
-	}
-
 	/// Process exit status (`0` for `--help`/`--version`, `2` for usage errors).
 	pub fn exit_code(&self) -> i32 {
 		self.exit_code
@@ -251,89 +241,42 @@ impl MdtCli {
 	{
 		let mut raw_iter = iter.into_iter().map(Into::into);
 		let _bin = raw_iter.next();
-		let args: Vec<OsString> = raw_iter.collect();
-
-		if args.is_empty() {
-			return Err(ParseError::err(render_top_help()));
-		}
-
-		let mut cursor = ArgCursor::new(args);
-		let mut globals = GlobalOpts::default();
-		let top_usage = "mdt [OPTIONS] <COMMAND>";
-
-		while let Some(raw) = cursor.next_os() {
-			if !cursor.after_double_dash {
-				if raw == "--" {
-					cursor.after_double_dash = true;
-					continue;
-				}
-				if let Some(arg) = raw.to_str() {
-					if let Some(rest) = arg.strip_prefix("--") {
-						let (name, inline) = split_long(rest);
-						match name {
-							"help" => {
-								reject_inline_value("--help", inline, top_usage)?;
-								return Err(ParseError::ok(render_top_help()));
-							}
-							"version" => {
-								reject_inline_value("--version", inline, top_usage)?;
-								return Err(ParseError::ok(VERSION_TEXT.to_string()));
-							}
-							_ => {
-								if try_parse_global_long(
-									&mut globals,
-									&mut cursor,
-									name,
-									inline,
-									top_usage,
-								)? {
-									continue;
-								}
-								return Err(ParseError::usage(
-									format!("unexpected argument '--{name}' found"),
-									top_usage,
-								));
-							}
-						}
-					}
-					if arg.len() > 1 && arg.starts_with('-') {
-						parse_short_cluster(
-							&mut globals,
-							&mut cursor,
-							&arg[1..],
-							true,
-							top_usage,
-							render_top_help,
-						)?;
-						continue;
-					}
-				}
-			}
-
-			let Some(cmd_name) = raw.to_str() else {
-				return Err(ParseError::usage(
-					format!("unrecognized subcommand '{}'", raw.to_string_lossy()),
-					top_usage,
-				));
-			};
-
-			if cmd_name == "help" {
-				return Err(parse_help_subcommand(&mut cursor));
-			}
-
-			let command = parse_subcommand(cmd_name, &mut globals, &mut cursor)?;
-			return Ok(globals.into_cli(command));
-		}
-
-		Err(ParseError::err(MISSING_SUBCOMMAND_ERR.to_string()))
+		parse_args(raw_iter.collect())
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Declarative command/option table (drives `--help` and all 5 completions)
+// Declarative command/option table (drives parsing, `--help`, and completions)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum OptId {
+	Path,
+	Verbose,
+	NoColor,
+	IgnoreUnclosed,
+	IgnoreUnused,
+	IgnoreInvalidNames,
+	IgnoreInvalidTransformers,
+	Offline,
+	Diff,
+	Watch,
+	DryRun,
+	Refresh,
+	Frozen,
+	Reference,
+	Force,
+	CheckFormat,
+	ModeFormat,
+	Block,
+	File,
+	Namespace,
+	Install,
+}
+
+#[derive(Clone, Copy)]
 struct OptSpec {
+	id: OptId,
 	long: &'static str,
 	short: Option<char>,
 	value_name: Option<&'static str>,
@@ -342,19 +285,97 @@ struct OptSpec {
 	help: &'static str,
 }
 
+impl OptSpec {
+	const fn flag(id: OptId, long: &'static str, help: &'static str) -> Self {
+		Self {
+			id,
+			long,
+			short: None,
+			value_name: None,
+			possible_values: &[],
+			is_path: false,
+			help,
+		}
+	}
+
+	const fn val(id: OptId, long: &'static str, v: &'static str, is_path: bool, help: &'static str) -> Self {
+		Self {
+			value_name: Some(v),
+			is_path,
+			..Self::flag(id, long, help)
+		}
+	}
+
+	const fn choices(
+		id: OptId,
+		long: &'static str,
+		v: &'static str,
+		possible_values: &'static [&'static str],
+		help: &'static str,
+	) -> Self {
+		Self {
+			possible_values,
+			..Self::val(id, long, v, false, help)
+		}
+	}
+
+	const fn short(mut self, ch: char) -> Self {
+		self.short = Some(ch);
+		self
+	}
+}
+
+#[derive(Clone, Copy)]
 struct PosSpec {
 	name: &'static str,
 	possible_values: &'static [&'static str],
 	help: &'static str,
 }
 
+#[derive(Clone, Copy)]
+enum CmdId {
+	Init,
+	Check,
+	Update,
+	Fetch,
+	List,
+	Info,
+	Doctor,
+	Assist,
+	Skill,
+	Completions,
+	Hook,
+	HookInstall,
+	Lsp,
+	Mcp,
+}
+
 struct CmdSpec {
+	id: CmdId,
 	name: &'static str,
 	usage: &'static str,
 	about: &'static str,
 	options: &'static [OptSpec],
-	positionals: &'static [PosSpec],
+	positional: Option<&'static PosSpec>,
 	subcommands: &'static [CmdSpec],
+}
+
+const fn cmd(
+	id: CmdId,
+	name: &'static str,
+	usage: &'static str,
+	about: &'static str,
+	options: &'static [OptSpec],
+) -> CmdSpec {
+	CmdSpec {
+		id,
+		name,
+		usage,
+		about,
+		options,
+		positional: None,
+		subcommands: &[],
+	}
 }
 
 const CHECK_FORMATS: &[&str] = &["text", "json", "github"];
@@ -362,385 +383,146 @@ const TEXT_JSON_FORMATS: &[&str] = &["text", "json"];
 const ASSISTANTS: &[&str] = &["generic", "claude", "cursor", "copilot", "pi"];
 const SHELLS: &[&str] = &["bash", "elvish", "fish", "powershell", "zsh"];
 
+const CHECK_FORMAT_VARIANTS: [OutputFormat; 3] =
+	[OutputFormat::Text, OutputFormat::Json, OutputFormat::Github];
+const OUTPUT_MODE_VARIANTS: [OutputMode; 2] = [OutputMode::Text, OutputMode::Json];
+const ASSISTANT_VARIANTS: [Assistant; 5] = [
+	Assistant::Generic,
+	Assistant::Claude,
+	Assistant::Cursor,
+	Assistant::Copilot,
+	Assistant::Pi,
+];
+const SHELL_VARIANTS: [Shell; 5] = [
+	Shell::Bash,
+	Shell::Elvish,
+	Shell::Fish,
+	Shell::PowerShell,
+	Shell::Zsh,
+];
+
+const TEXT_JSON_OPT: OptSpec = OptSpec::choices(
+	OptId::ModeFormat,
+	"format",
+	"FORMAT",
+	TEXT_JSON_FORMATS,
+	"Output format [default: text] [possible values: text, json]",
+);
+const TEXT_JSON_OPTIONS: &[OptSpec] = &[TEXT_JSON_OPT];
+
 const GLOBAL_OPTIONS: &[OptSpec] = &[
-	OptSpec {
-		long: "path",
-		short: Some('p'),
-		value_name: Some("PATH"),
-		possible_values: &[],
-		is_path: true,
-		help: "Path to the project root directory",
-	},
-	OptSpec {
-		long: "verbose",
-		short: Some('v'),
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Enable verbose output",
-	},
-	OptSpec {
-		long: "no-color",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Disable colored output",
-	},
-	OptSpec {
-		long: "ignore-unclosed-blocks",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Ignore unclosed block errors during validation",
-	},
-	OptSpec {
-		long: "ignore-unused-blocks",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Silence warnings about unused provider blocks",
-	},
-	OptSpec {
-		long: "ignore-invalid-names",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Ignore malformed comments that look like mdt tags",
-	},
-	OptSpec {
-		long: "ignore-invalid-transformers",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Ignore unknown transformers and invalid transformer arguments",
-	},
-	OptSpec {
-		long: "offline",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Do not access the network for remote template namespaces",
-	},
+	OptSpec::val(OptId::Path, "path", "PATH", true, "Path to the project root directory").short('p'),
+	OptSpec::flag(OptId::Verbose, "verbose", "Enable verbose output").short('v'),
+	OptSpec::flag(OptId::NoColor, "no-color", "Disable colored output"),
+	OptSpec::flag(OptId::IgnoreUnclosed, "ignore-unclosed-blocks", "Ignore unclosed block errors during validation"),
+	OptSpec::flag(OptId::IgnoreUnused, "ignore-unused-blocks", "Silence warnings about unused provider blocks"),
+	OptSpec::flag(OptId::IgnoreInvalidNames, "ignore-invalid-names", "Ignore malformed comments that look like mdt tags"),
+	OptSpec::flag(OptId::IgnoreInvalidTransformers, "ignore-invalid-transformers", "Ignore unknown transformers and invalid transformer arguments"),
+	OptSpec::flag(OptId::Offline, "offline", "Do not access the network for remote template namespaces"),
 ];
 
 const CHECK_OPTIONS: &[OptSpec] = &[
-	OptSpec {
-		long: "diff",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Show a unified diff for each stale consumer block",
-	},
-	OptSpec {
-		long: "format",
-		short: None,
-		value_name: Some("FORMAT"),
-		possible_values: CHECK_FORMATS,
-		is_path: false,
-		help: "Output format [default: text] [possible values: text, json, github]",
-	},
-	OptSpec {
-		long: "watch",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Watch for file changes and re-run checks automatically",
-	},
+	OptSpec::flag(OptId::Diff, "diff", "Show a unified diff for each stale consumer block"),
+	OptSpec::choices(OptId::CheckFormat, "format", "FORMAT", CHECK_FORMATS, "Output format [default: text] [possible values: text, json, github]"),
+	OptSpec::flag(OptId::Watch, "watch", "Watch for file changes and re-run checks automatically"),
 ];
 
 const UPDATE_OPTIONS: &[OptSpec] = &[
-	OptSpec {
-		long: "dry-run",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Preview changes without writing to disk",
-	},
-	OptSpec {
-		long: "watch",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Watch for file changes and re-run updates automatically",
-	},
-	OptSpec {
-		long: "block",
-		short: None,
-		value_name: Some("NAME"),
-		possible_values: &[],
-		is_path: false,
-		help: "Only update consumers of the named block or namespace wildcard (repeatable)",
-	},
-	OptSpec {
-		long: "file",
-		short: None,
-		value_name: Some("PATH"),
-		possible_values: &[],
-		is_path: true,
-		help: "Only update consumers in the given file (repeatable)",
-	},
-	OptSpec {
-		long: "refresh",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Re-fetch cached remote template namespaces before updating",
-	},
-	OptSpec {
-		long: "format",
-		short: None,
-		value_name: Some("FORMAT"),
-		possible_values: TEXT_JSON_FORMATS,
-		is_path: false,
-		help: "Output format [default: text] [possible values: text, json]",
-	},
+	OptSpec::flag(OptId::DryRun, "dry-run", "Preview changes without writing to disk"),
+	OptSpec::flag(OptId::Watch, "watch", "Watch for file changes and re-run updates automatically"),
+	OptSpec::val(OptId::Block, "block", "NAME", false, "Only update consumers of the named block or namespace wildcard (repeatable)"),
+	OptSpec::val(OptId::File, "file", "PATH", true, "Only update consumers in the given file (repeatable)"),
+	OptSpec::flag(OptId::Refresh, "refresh", "Re-fetch cached remote template namespaces before updating"),
+	TEXT_JSON_OPT,
 ];
 
 const FETCH_OPTIONS: &[OptSpec] = &[
-	OptSpec {
-		long: "frozen",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Require remote namespaces to match mdt.lock without modifying it",
-	},
-	OptSpec {
-		long: "format",
-		short: None,
-		value_name: Some("FORMAT"),
-		possible_values: TEXT_JSON_FORMATS,
-		is_path: false,
-		help: "Output format [default: text] [possible values: text, json]",
-	},
+	OptSpec::flag(OptId::Frozen, "frozen", "Require remote namespaces to match mdt.lock without modifying it"),
+	TEXT_JSON_OPT,
 ];
 
 const LIST_OPTIONS: &[OptSpec] = &[
-	OptSpec {
-		long: "namespace",
-		short: None,
-		value_name: Some("NAMESPACE"),
-		possible_values: &[],
-		is_path: false,
-		help: "Only list blocks in the given namespace",
-	},
-	OptSpec {
-		long: "format",
-		short: None,
-		value_name: Some("FORMAT"),
-		possible_values: TEXT_JSON_FORMATS,
-		is_path: false,
-		help: "Output format [default: text] [possible values: text, json]",
-	},
+	OptSpec::val(OptId::Namespace, "namespace", "NAMESPACE", false, "Only list blocks in the given namespace"),
+	TEXT_JSON_OPT,
 ];
 
-const TEXT_JSON_OPTION: &[OptSpec] = &[OptSpec {
-	long: "format",
-	short: None,
-	value_name: Some("FORMAT"),
-	possible_values: TEXT_JSON_FORMATS,
-	is_path: false,
-	help: "Output format [default: text] [possible values: text, json]",
-}];
+const SKILL_OPTIONS: &[OptSpec] = &[
+	OptSpec::flag(OptId::Reference, "reference", "Print the detailed REFERENCE.md instead of SKILL.md"),
+	OptSpec::val(OptId::Install, "install", "DIR", true, "Write SKILL.md and REFERENCE.md to <DIR>/mdt/"),
+];
 
-const ASSIST_POSITIONALS: &[PosSpec] = &[PosSpec {
+const HOOK_INSTALL_OPTIONS: &[OptSpec] = &[OptSpec::flag(
+	OptId::Force,
+	"force",
+	"Replace an existing pre-commit hook even when it differs from the mdt hook",
+)];
+
+const HOOK_SUBCOMMANDS: &[CmdSpec] = &[cmd(
+	CmdId::HookInstall,
+	"install",
+	"mdt hook install [OPTIONS]",
+	"Write the `mdt check` pre-commit hook into `.git/hooks/pre-commit`",
+	HOOK_INSTALL_OPTIONS,
+)];
+
+const ASSIST_POS: PosSpec = PosSpec {
 	name: "ASSISTANT",
 	possible_values: ASSISTANTS,
 	help: "Assistant profile to print [possible values: generic, claude, cursor, copilot, pi]",
-}];
+};
 
-const SKILL_OPTIONS: &[OptSpec] = &[
-	OptSpec {
-		long: "reference",
-		short: None,
-		value_name: None,
-		possible_values: &[],
-		is_path: false,
-		help: "Print the detailed REFERENCE.md instead of SKILL.md",
-	},
-	OptSpec {
-		long: "install",
-		short: None,
-		value_name: Some("DIR"),
-		possible_values: &[],
-		is_path: true,
-		help: "Write SKILL.md and REFERENCE.md to <DIR>/mdt/",
-	},
-];
-
-const COMPLETIONS_POSITIONALS: &[PosSpec] = &[PosSpec {
+const COMPLETIONS_POS: PosSpec = PosSpec {
 	name: "SHELL",
 	possible_values: SHELLS,
 	help: "Shell to generate completions for [possible values: bash, elvish, fish, powershell, zsh]",
-}];
-
-const HOOK_INSTALL_OPTIONS: &[OptSpec] = &[OptSpec {
-	long: "force",
-	short: None,
-	value_name: None,
-	possible_values: &[],
-	is_path: false,
-	help: "Replace an existing pre-commit hook even when it differs from the mdt hook",
-}];
-
-const HOOK_SUBCOMMANDS: &[CmdSpec] = &[CmdSpec {
-	name: "install",
-	usage: "mdt hook install [OPTIONS]",
-	about: "Write the `mdt check` pre-commit hook into `.git/hooks/pre-commit`",
-	options: HOOK_INSTALL_OPTIONS,
-	positionals: &[],
-	subcommands: &[],
-}];
+};
 
 const COMMANDS: &[CmdSpec] = &[
+	cmd(CmdId::Init, "init", "mdt init [OPTIONS]", "Initialize mdt in a project, adding only what is missing", &[]),
+	cmd(CmdId::Check, "check", "mdt check [OPTIONS]", "Check that all consumer blocks are up to date", CHECK_OPTIONS),
+	cmd(CmdId::Update, "update", "mdt update [OPTIONS]", "Update all consumer blocks with the latest provider content", UPDATE_OPTIONS),
+	cmd(CmdId::Fetch, "fetch", "mdt fetch [OPTIONS]", "Fetch and cache remote template namespaces and update mdt.lock", FETCH_OPTIONS),
+	cmd(CmdId::List, "list", "mdt list [OPTIONS]", "List all provider and consumer blocks in the project", LIST_OPTIONS),
+	cmd(CmdId::Info, "info", "mdt info [OPTIONS]", "Print a diagnostic summary of the current project", TEXT_JSON_OPTIONS),
+	cmd(CmdId::Doctor, "doctor", "mdt doctor [OPTIONS]", "Run project health checks with actionable remediation hints", TEXT_JSON_OPTIONS),
 	CmdSpec {
-		name: "init",
-		usage: "mdt init [OPTIONS]",
-		about: "Initialize mdt in a project, adding only what is missing",
-		options: &[],
-		positionals: &[],
-		subcommands: &[],
+		positional: Some(&ASSIST_POS),
+		..cmd(CmdId::Assist, "assist", "mdt assist [OPTIONS] <ASSISTANT>", "Print an official assistant setup profile", TEXT_JSON_OPTIONS)
+	},
+	cmd(CmdId::Skill, "skill", "mdt skill [OPTIONS]", "Print or install the mdt agent skill for AI coding agents", SKILL_OPTIONS),
+	CmdSpec {
+		positional: Some(&COMPLETIONS_POS),
+		..cmd(CmdId::Completions, "completions", "mdt completions [OPTIONS] <SHELL>", "Generate shell completion scripts", &[])
 	},
 	CmdSpec {
-		name: "check",
-		usage: "mdt check [OPTIONS]",
-		about: "Check that all consumer blocks are up to date",
-		options: CHECK_OPTIONS,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "update",
-		usage: "mdt update [OPTIONS]",
-		about: "Update all consumer blocks with the latest provider content",
-		options: UPDATE_OPTIONS,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "fetch",
-		usage: "mdt fetch [OPTIONS]",
-		about: "Fetch and cache remote template namespaces and update mdt.lock",
-		options: FETCH_OPTIONS,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "list",
-		usage: "mdt list [OPTIONS]",
-		about: "List all provider and consumer blocks in the project",
-		options: LIST_OPTIONS,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "info",
-		usage: "mdt info [OPTIONS]",
-		about: "Print a diagnostic summary of the current project",
-		options: TEXT_JSON_OPTION,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "doctor",
-		usage: "mdt doctor [OPTIONS]",
-		about: "Run project health checks with actionable remediation hints",
-		options: TEXT_JSON_OPTION,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "assist",
-		usage: "mdt assist [OPTIONS] <ASSISTANT>",
-		about: "Print an official assistant setup profile",
-		options: TEXT_JSON_OPTION,
-		positionals: ASSIST_POSITIONALS,
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "skill",
-		usage: "mdt skill [OPTIONS]",
-		about: "Print or install the mdt agent skill for AI coding agents",
-		options: SKILL_OPTIONS,
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "completions",
-		usage: "mdt completions [OPTIONS] <SHELL>",
-		about: "Generate shell completion scripts",
-		options: &[],
-		positionals: COMPLETIONS_POSITIONALS,
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "hook",
-		usage: "mdt hook [OPTIONS] <COMMAND>",
-		about: "Install or manage the mdt git pre-commit hook",
-		options: &[],
-		positionals: &[],
 		subcommands: HOOK_SUBCOMMANDS,
+		..cmd(CmdId::Hook, "hook", "mdt hook [OPTIONS] <COMMAND>", "Install or manage the mdt git pre-commit hook", &[])
 	},
-	CmdSpec {
-		name: "lsp",
-		usage: "mdt lsp [OPTIONS]",
-		about: "Start the mdt language server (LSP)",
-		options: &[],
-		positionals: &[],
-		subcommands: &[],
-	},
-	CmdSpec {
-		name: "mcp",
-		usage: "mdt mcp [OPTIONS]",
-		about: "Start the mdt MCP (Model Context Protocol) server",
-		options: &[],
-		positionals: &[],
-		subcommands: &[],
-	},
+	cmd(CmdId::Lsp, "lsp", "mdt lsp [OPTIONS]", "Start the mdt language server (LSP)", &[]),
+	cmd(CmdId::Mcp, "mcp", "mdt mcp [OPTIONS]", "Start the mdt MCP (Model Context Protocol) server", &[]),
 ];
 
 // ---------------------------------------------------------------------------
-// Parser internals
+// Table-driven parser internals
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
-struct GlobalOpts {
-	path: Option<PathBuf>,
-	verbose: bool,
-	no_color: bool,
-	ignore_unclosed_blocks: bool,
-	ignore_unused_blocks: bool,
-	ignore_invalid_names: bool,
-	ignore_invalid_transformers: bool,
-	offline: bool,
-}
-
-impl GlobalOpts {
-	fn into_cli(self, command: Commands) -> MdtCli {
-		MdtCli {
-			command,
-			path: self.path,
-			verbose: self.verbose,
-			no_color: self.no_color,
-			ignore_unclosed_blocks: self.ignore_unclosed_blocks,
-			ignore_unused_blocks: self.ignore_unused_blocks,
-			ignore_invalid_names: self.ignore_invalid_names,
-			ignore_invalid_transformers: self.ignore_invalid_transformers,
-			offline: self.offline,
-		}
-	}
+struct LocalOpts {
+	diff: bool,
+	watch: bool,
+	dry_run: bool,
+	refresh: bool,
+	frozen: bool,
+	reference: bool,
+	force: bool,
+	check_format: Option<OutputFormat>,
+	mode_format: Option<OutputMode>,
+	block: Vec<String>,
+	file: Vec<PathBuf>,
+	namespace: Option<String>,
+	install: Option<PathBuf>,
+	positional: Option<usize>,
 }
 
 struct ArgCursor {
@@ -748,154 +530,167 @@ struct ArgCursor {
 	after_double_dash: bool,
 }
 
-impl ArgCursor {
-	fn new(args: Vec<OsString>) -> Self {
-		Self {
-			args: args.into_iter(),
-			after_double_dash: false,
-		}
-	}
-
-	fn next_os(&mut self) -> Option<OsString> {
-		self.args.next()
-	}
+#[inline(never)]
+fn usage_err(detail: fmt::Arguments<'_>, usage: &str) -> ParseError {
+	ParseError::err(format!(
+		"error: {detail}\n\nUsage: {usage}\n\nFor more information, try '--help'.\n"
+	))
 }
 
-fn split_long(rest: &str) -> (&str, Option<&str>) {
-	match rest.split_once('=') {
-		Some((name, value)) => (name, Some(value)),
-		None => (rest, None),
+#[inline(never)]
+fn conflict_err(first: &str, second: &str, usage: &str) -> ParseError {
+	usage_err(format_args!("the argument '{first}' cannot be used with '{second}'"), usage)
+}
+
+#[inline(never)]
+fn invalid_enum_error(value: &str, target: &str, possible: &[&str]) -> ParseError {
+	let mut out = format!("error: invalid value '{value}' for '{target}'\n  [possible values: ");
+	for (idx, item) in possible.iter().enumerate() {
+		if idx > 0 {
+			out.push_str(", ");
+		}
+		out.push_str(item);
 	}
+	out.push_str("]\n\nFor more information, try '--help'.\n");
+	ParseError::err(out)
+}
+
+fn unexpected_positional(raw: &OsStr, usage: &str) -> ParseError {
+	usage_err(format_args!("unexpected argument '{}' found", raw.to_string_lossy()), usage)
 }
 
 fn reject_inline_value(flag: &str, inline: Option<&str>, usage: &str) -> Result<(), ParseError> {
 	if let Some(value) = inline {
-		return Err(ParseError::usage(
-			format!("unexpected value '{value}' for '{flag}' found; no more were expected"),
+		return Err(usage_err(
+			format_args!("unexpected value '{value}' for '--{flag}' found; no more were expected"),
 			usage,
 		));
 	}
 	Ok(())
 }
 
-fn take_os_value(
-	cursor: &mut ArgCursor,
-	flag_display: &str,
+fn apply_opt(
+	opt: &OptSpec,
 	inline: Option<&str>,
+	cursor: &mut ArgCursor,
 	usage: &str,
-) -> Result<OsString, ParseError> {
-	if let Some(value) = inline {
-		return Ok(OsString::from(value));
-	}
-	cursor.next_os().ok_or_else(|| {
-		ParseError::usage(
-			format!("a value is required for '{flag_display}' but none was supplied"),
-			usage,
-		)
-	})
-}
+	cli: &mut MdtCli,
+	local: &mut LocalOpts,
+) -> Result<(), ParseError> {
+	let Some(val_name) = opt.value_name else {
+		reject_inline_value(opt.long, inline, usage)?;
+		match opt.id {
+			OptId::Verbose => cli.verbose = true,
+			OptId::NoColor => cli.no_color = true,
+			OptId::IgnoreUnclosed => cli.ignore_unclosed_blocks = true,
+			OptId::IgnoreUnused => cli.ignore_unused_blocks = true,
+			OptId::IgnoreInvalidNames => cli.ignore_invalid_names = true,
+			OptId::IgnoreInvalidTransformers => cli.ignore_invalid_transformers = true,
+			OptId::Offline => cli.offline = true,
+			OptId::Diff => local.diff = true,
+			OptId::Watch => local.watch = true,
+			OptId::DryRun => local.dry_run = true,
+			OptId::Refresh => local.refresh = true,
+			OptId::Frozen => local.frozen = true,
+			OptId::Reference => local.reference = true,
+			OptId::Force => local.force = true,
+			_ => unreachable!(),
+		}
+		return Ok(());
+	};
 
-fn take_str_value(
-	cursor: &mut ArgCursor,
-	flag_display: &str,
-	inline: Option<&str>,
-	usage: &str,
-) -> Result<String, ParseError> {
-	let raw = take_os_value(cursor, flag_display, inline, usage)?;
-	raw.into_string().map_err(|os| {
-		ParseError::usage(
-			format!(
-				"invalid UTF-8 value '{}' for '{flag_display}'",
-				os.to_string_lossy()
+	let raw = match inline {
+		Some(value) => OsString::from(value),
+		None => {
+			cursor.args.next().ok_or_else(|| {
+				usage_err(
+					format_args!(
+						"a value is required for '--{} <{val_name}>' but none was supplied",
+						opt.long
+					),
+					usage,
+				)
+			})?
+		}
+	};
+	if opt.is_path {
+		let path = PathBuf::from(raw);
+		match opt.id {
+			OptId::Path => cli.path = Some(path),
+			OptId::File => local.file.push(path),
+			OptId::Install => local.install = Some(path),
+			_ => unreachable!(),
+		}
+		return Ok(());
+	}
+
+	let value = raw.into_string().map_err(|os| {
+		usage_err(
+			format_args!(
+				"invalid UTF-8 value '{}' for '--{} <{val_name}>'",
+				os.to_string_lossy(),
+				opt.long
 			),
 			usage,
 		)
-	})
-}
+	})?;
 
-fn try_parse_global_long(
-	globals: &mut GlobalOpts,
-	cursor: &mut ArgCursor,
-	name: &str,
-	inline: Option<&str>,
-	usage: &str,
-) -> Result<bool, ParseError> {
-	match name {
-		"path" => {
-			let value = take_os_value(cursor, "--path <PATH>", inline, usage)?;
-			globals.path = Some(PathBuf::from(value));
-			Ok(true)
+	if !opt.possible_values.is_empty() {
+		let Some(idx) = opt.possible_values.iter().position(|&v| v == value) else {
+			return Err(invalid_enum_error(
+				&value,
+				&format!("--{} <{val_name}>", opt.long),
+				opt.possible_values,
+			));
+		};
+		match opt.id {
+			OptId::CheckFormat => local.check_format = Some(CHECK_FORMAT_VARIANTS[idx]),
+			OptId::ModeFormat => local.mode_format = Some(OUTPUT_MODE_VARIANTS[idx]),
+			_ => unreachable!(),
 		}
-		"verbose" => {
-			reject_inline_value("--verbose", inline, usage)?;
-			globals.verbose = true;
-			Ok(true)
-		}
-		"no-color" => {
-			reject_inline_value("--no-color", inline, usage)?;
-			globals.no_color = true;
-			Ok(true)
-		}
-		"ignore-unclosed-blocks" => {
-			reject_inline_value("--ignore-unclosed-blocks", inline, usage)?;
-			globals.ignore_unclosed_blocks = true;
-			Ok(true)
-		}
-		"ignore-unused-blocks" => {
-			reject_inline_value("--ignore-unused-blocks", inline, usage)?;
-			globals.ignore_unused_blocks = true;
-			Ok(true)
-		}
-		"ignore-invalid-names" => {
-			reject_inline_value("--ignore-invalid-names", inline, usage)?;
-			globals.ignore_invalid_names = true;
-			Ok(true)
-		}
-		"ignore-invalid-transformers" => {
-			reject_inline_value("--ignore-invalid-transformers", inline, usage)?;
-			globals.ignore_invalid_transformers = true;
-			Ok(true)
-		}
-		"offline" => {
-			reject_inline_value("--offline", inline, usage)?;
-			globals.offline = true;
-			Ok(true)
-		}
-		_ => Ok(false),
+		return Ok(());
 	}
+
+	match opt.id {
+		OptId::Block => local.block.push(value),
+		OptId::Namespace => local.namespace = Some(value),
+		_ => unreachable!(),
+	}
+	Ok(())
 }
 
 fn parse_short_cluster(
-	globals: &mut GlobalOpts,
+	cli: &mut MdtCli,
 	cursor: &mut ArgCursor,
 	cluster: &str,
-	allow_version: bool,
-	usage: &str,
-	help_fn: impl FnOnce() -> String,
+	spec: Option<&'static CmdSpec>,
 ) -> Result<(), ParseError> {
+	let usage = spec.map_or(TOP_USAGE, |s| s.usage);
 	for (idx, ch) in cluster.char_indices() {
 		match ch {
-			'h' => return Err(ParseError::ok(help_fn())),
-			'V' if allow_version => return Err(ParseError::ok(VERSION_TEXT.to_string())),
-			'v' => globals.verbose = true,
+			'h' => return Err(ParseError::ok(render_help(spec))),
+			'V' if spec.is_none() => return Err(ParseError::ok(VERSION_TEXT.to_string())),
+			'v' => cli.verbose = true,
 			'p' => {
 				let rest = &cluster[idx + ch.len_utf8()..];
 				let value = if rest.is_empty() {
-					cursor.next_os().ok_or_else(|| {
-						ParseError::usage(
-							"a value is required for '-p <PATH>' but none was supplied",
+					cursor.args.next().ok_or_else(|| {
+						usage_err(
+							format_args!(
+								"a value is required for '-p <PATH>' but none was supplied"
+							),
 							usage,
 						)
 					})?
 				} else {
 					OsString::from(rest)
 				};
-				globals.path = Some(PathBuf::from(value));
+				cli.path = Some(PathBuf::from(value));
 				break;
 			}
 			other => {
-				return Err(ParseError::usage(
-					format!("unexpected argument '-{other}' found"),
+				return Err(usage_err(
+					format_args!("unexpected argument '-{other}' found"),
 					usage,
 				));
 			}
@@ -904,672 +699,323 @@ fn parse_short_cluster(
 	Ok(())
 }
 
-fn parse_help_subcommand(cursor: &mut ArgCursor) -> ParseError {
-	let Some(first) = cursor.next_os() else {
-		return ParseError::ok(render_top_help());
+/// Advance `cursor`, consuming global and (when `spec` is `Some`) command-local
+/// options until the next positional token or end of input.
+#[inline(never)]
+fn parse_next_positional(
+	cursor: &mut ArgCursor,
+	cli: &mut MdtCli,
+	local: &mut LocalOpts,
+	spec: Option<&'static CmdSpec>,
+) -> Result<Option<OsString>, ParseError> {
+	let usage = spec.map_or(TOP_USAGE, |s| s.usage);
+	let cmd_opts: &[OptSpec] = spec.map_or(&[], |s| s.options);
+
+	while let Some(raw) = cursor.args.next() {
+		if !cursor.after_double_dash {
+			if raw == "--" {
+				cursor.after_double_dash = true;
+				continue;
+			}
+			if let Some(arg) = raw.to_str() {
+				if let Some(rest) = arg.strip_prefix("--") {
+					let (name, inline) = match rest.split_once('=') {
+						Some((n, v)) => (n, Some(v)),
+						None => (rest, None),
+					};
+					if name == "help" {
+						reject_inline_value("help", inline, usage)?;
+						return Err(ParseError::ok(render_help(spec)));
+					}
+					if spec.is_none() && name == "version" {
+						reject_inline_value("version", inline, usage)?;
+						return Err(ParseError::ok(VERSION_TEXT.to_string()));
+					}
+					let Some(opt) = GLOBAL_OPTIONS
+						.iter()
+						.chain(cmd_opts.iter())
+						.find(|opt| opt.long == name)
+					else {
+						return Err(usage_err(
+							format_args!("unexpected argument '--{name}' found"),
+							usage,
+						));
+					};
+					apply_opt(opt, inline, cursor, usage, cli, local)?;
+					continue;
+				}
+				if arg.len() > 1 && arg.starts_with('-') {
+					parse_short_cluster(cli, cursor, &arg[1..], spec)?;
+					continue;
+				}
+			}
+		}
+		return Ok(Some(raw));
+	}
+
+	Ok(None)
+}
+
+#[inline(never)]
+fn parse_args(args: Vec<OsString>) -> Result<MdtCli, ParseError> {
+	if args.is_empty() {
+		return Err(ParseError::err(render_help(None)));
+	}
+
+	let mut cursor = ArgCursor {
+		args: args.into_iter(),
+		after_double_dash: false,
 	};
-	let first_str = first.to_string_lossy();
-	if first_str == "help" {
+	let mut cli = MdtCli {
+		command: Commands::Init,
+		path: None,
+		verbose: false,
+		no_color: false,
+		ignore_unclosed_blocks: false,
+		ignore_unused_blocks: false,
+		ignore_invalid_names: false,
+		ignore_invalid_transformers: false,
+		offline: false,
+	};
+	let mut local = LocalOpts::default();
+
+	let Some(raw) = parse_next_positional(&mut cursor, &mut cli, &mut local, None)? else {
+		return Err(ParseError::err(MISSING_SUBCOMMAND_ERR.to_string()));
+	};
+	let Some(cmd_name) = raw.to_str() else {
+		return Err(usage_err(
+			format_args!("unrecognized subcommand '{}'", raw.to_string_lossy()),
+			TOP_USAGE,
+		));
+	};
+	if cmd_name == "help" {
+		return Err(resolve_help(&mut cursor, None));
+	}
+
+	cli.command = parse_subcommand(cmd_name, &mut cli, &mut local, &mut cursor)?;
+	Ok(cli)
+}
+
+#[inline(never)]
+fn resolve_help(cursor: &mut ArgCursor, parent: Option<&CmdSpec>) -> ParseError {
+	let Some(first) = cursor.args.next() else {
+		return ParseError::ok(render_help(parent));
+	};
+	let name = first.to_string_lossy();
+	if parent.is_none() && name == "help" {
 		return ParseError::ok(
 			"Print this message or the help of the given subcommand(s)\n\nUsage: mdt help \
 			 [COMMAND]\n"
 				.to_string(),
 		);
 	}
-	let Some(spec) = find_command(&first_str) else {
-		return ParseError::usage(
-			format!("unrecognized subcommand '{first_str}'"),
-			"mdt [OPTIONS] <COMMAND>",
-		);
+	let list = parent.map_or(COMMANDS, |p| p.subcommands);
+	let usage = parent.map_or(TOP_USAGE, |p| p.usage);
+	let Some(spec) = list.iter().find(|cmd| cmd.name == name.as_ref()) else {
+		return usage_err(format_args!("unrecognized subcommand '{name}'"), usage);
 	};
-	if let Some(second) = cursor.next_os() {
-		let second_str = second.to_string_lossy();
-		let Some(sub) = spec.subcommands.iter().find(|cmd| cmd.name == second_str) else {
-			return ParseError::usage(
-				format!("unrecognized subcommand '{second_str}'"),
-				spec.usage,
-			);
-		};
-		return ParseError::ok(render_cmd_help(sub));
+	if parent.is_none() {
+		if let Some(second) = cursor.args.next() {
+			let sub_name = second.to_string_lossy();
+			let Some(sub) = spec.subcommands.iter().find(|cmd| cmd.name == sub_name.as_ref())
+			else {
+				return usage_err(
+					format_args!("unrecognized subcommand '{sub_name}'"),
+					spec.usage,
+				);
+			};
+			return ParseError::ok(render_help(Some(sub)));
+		}
 	}
-	ParseError::ok(render_cmd_help(spec))
+	ParseError::ok(render_help(Some(spec)))
 }
 
-fn parse_subcommand(
-	name: &str,
-	globals: &mut GlobalOpts,
+fn parse_leaf(
+	spec: &'static CmdSpec,
+	cli: &mut MdtCli,
+	local: &mut LocalOpts,
 	cursor: &mut ArgCursor,
-) -> Result<Commands, ParseError> {
-	match name {
-		"init" => {
-			parse_no_options(spec_by_name("init"), globals, cursor)?;
-			Ok(Commands::Init)
-		}
-		"check" => parse_check(globals, cursor),
-		"update" => parse_update(globals, cursor),
-		"fetch" => parse_fetch(globals, cursor),
-		"list" => parse_list(globals, cursor),
-		"info" => parse_format_only(spec_by_name("info"), globals, cursor)
-			.map(|format| Commands::Info { format }),
-		"doctor" => parse_format_only(spec_by_name("doctor"), globals, cursor)
-			.map(|format| Commands::Doctor { format }),
-		"assist" => parse_assist(globals, cursor),
-		"skill" => parse_skill(globals, cursor),
-		"completions" => parse_completions(globals, cursor),
-		"hook" => parse_hook(globals, cursor),
-		"lsp" => {
-			parse_no_options(spec_by_name("lsp"), globals, cursor)?;
-			Ok(Commands::Lsp)
-		}
-		"mcp" => {
-			parse_no_options(spec_by_name("mcp"), globals, cursor)?;
-			Ok(Commands::Mcp)
-		}
-		_ => Err(ParseError::usage(
-			format!("unrecognized subcommand '{name}'"),
-			"mdt [OPTIONS] <COMMAND>",
-		)),
-	}
-}
-
-/// Shared token loop for subcommands. Handles `--`, `-h`/`--help`, global short
-/// and long options, then delegates subcommand-specific long flags and
-/// positional tokens to closures.
-fn parse_subcommand_tokens(
-	spec: &CmdSpec,
-	globals: &mut GlobalOpts,
-	cursor: &mut ArgCursor,
-	mut on_long: impl FnMut(&mut ArgCursor, &str, Option<&str>) -> Result<bool, ParseError>,
-	mut on_positional: impl FnMut(OsString) -> Result<(), ParseError>,
 ) -> Result<(), ParseError> {
-	while let Some(raw) = cursor.next_os() {
-		if !cursor.after_double_dash {
-			if raw == "--" {
-				cursor.after_double_dash = true;
-				continue;
-			}
-			if let Some(arg) = raw.to_str() {
-				if let Some(rest) = arg.strip_prefix("--") {
-					let (name, inline) = split_long(rest);
-					if name == "help" {
-						reject_inline_value("--help", inline, spec.usage)?;
-						return Err(ParseError::ok(render_cmd_help(spec)));
-					}
-					if try_parse_global_long(globals, cursor, name, inline, spec.usage)? {
-						continue;
-					}
-					if on_long(cursor, name, inline)? {
-						continue;
-					}
-					return Err(ParseError::usage(
-						format!("unexpected argument '--{name}' found"),
-						spec.usage,
-					));
-				}
-				if arg.len() > 1 && arg.starts_with('-') {
-					parse_short_cluster(
-						globals,
-						cursor,
-						&arg[1..],
-						false,
-						spec.usage,
-						|| render_cmd_help(spec),
-					)?;
-					continue;
-				}
-			}
+	while let Some(raw) = parse_next_positional(cursor, cli, local, Some(spec))? {
+		let Some(pos) = spec.positional else {
+			return Err(unexpected_positional(&raw, spec.usage));
+		};
+		if local.positional.is_some() {
+			return Err(unexpected_positional(&raw, spec.usage));
 		}
-
-		on_positional(raw)?;
+		let val = raw.to_string_lossy();
+		let Some(idx) = pos.possible_values.iter().position(|&v| v == val.as_ref()) else {
+			return Err(invalid_enum_error(
+				&val,
+				&format!("<{}>", pos.name),
+				pos.possible_values,
+			));
+		};
+		local.positional = Some(idx);
 	}
-
+	if let Some(pos) = spec.positional {
+		if local.positional.is_none() {
+			return Err(usage_err(
+				format_args!(
+					"the following required arguments were not provided:\n  <{}>",
+					pos.name
+				),
+				spec.usage,
+			));
+		}
+	}
 	Ok(())
 }
 
-fn unexpected_positional(raw: &OsStr, usage: &str) -> ParseError {
-	ParseError::usage(
-		format!("unexpected argument '{}' found", raw.to_string_lossy()),
-		usage,
-	)
-}
-
-fn parse_no_options(
-	spec: &CmdSpec,
-	globals: &mut GlobalOpts,
-	cursor: &mut ArgCursor,
-) -> Result<(), ParseError> {
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|_, _, _| Ok(false),
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)
-}
-
-fn parse_output_format(value: &str) -> Result<OutputFormat, ParseError> {
-	match value {
-		"text" => Ok(OutputFormat::Text),
-		"json" => Ok(OutputFormat::Json),
-		"github" => Ok(OutputFormat::Github),
-		_ => Err(invalid_enum_error(value, "--format <FORMAT>", CHECK_FORMATS)),
-	}
-}
-
-fn parse_output_mode(value: &str) -> Result<OutputMode, ParseError> {
-	match value {
-		"text" => Ok(OutputMode::Text),
-		"json" => Ok(OutputMode::Json),
-		_ => Err(invalid_enum_error(
-			value,
-			"--format <FORMAT>",
-			TEXT_JSON_FORMATS,
-		)),
-	}
-}
-
-fn parse_assistant(value: &str) -> Result<Assistant, ParseError> {
-	match value {
-		"generic" => Ok(Assistant::Generic),
-		"claude" => Ok(Assistant::Claude),
-		"cursor" => Ok(Assistant::Cursor),
-		"copilot" => Ok(Assistant::Copilot),
-		"pi" => Ok(Assistant::Pi),
-		_ => Err(invalid_enum_error(value, "<ASSISTANT>", ASSISTANTS)),
-	}
-}
-
-fn parse_shell(value: &str) -> Result<Shell, ParseError> {
-	match value {
-		"bash" => Ok(Shell::Bash),
-		"elvish" => Ok(Shell::Elvish),
-		"fish" => Ok(Shell::Fish),
-		"powershell" => Ok(Shell::PowerShell),
-		"zsh" => Ok(Shell::Zsh),
-		_ => Err(invalid_enum_error(value, "<SHELL>", SHELLS)),
-	}
-}
-
-fn invalid_enum_error(value: &str, target: &str, possible: &[&str]) -> ParseError {
-	ParseError::err(format!(
-		"error: invalid value '{value}' for '{target}'\n  [possible values: {}]\n\nFor more \
-		 information, try '--help'.\n",
-		possible.join(", ")
-	))
-}
-
-fn parse_check(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("check");
-	let mut diff = false;
-	let mut format = OutputFormat::Text;
-	let mut watch = false;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			match name {
-				"diff" => {
-					reject_inline_value("--diff", inline, spec.usage)?;
-					diff = true;
-					Ok(true)
-				}
-				"watch" => {
-					reject_inline_value("--watch", inline, spec.usage)?;
-					watch = true;
-					Ok(true)
-				}
-				"format" => {
-					let value = take_str_value(cursor, "--format <FORMAT>", inline, spec.usage)?;
-					format = parse_output_format(&value)?;
-					Ok(true)
-				}
-				_ => Ok(false),
-			}
-		},
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)?;
-
-	Ok(Commands::Check {
-		diff,
-		format,
-		watch,
-	})
-}
-
-fn parse_update(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("update");
-	let mut dry_run = false;
-	let mut watch = false;
-	let mut block = Vec::new();
-	let mut file = Vec::new();
-	let mut refresh = false;
-	let mut format = OutputMode::Text;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			match name {
-				"dry-run" => {
-					reject_inline_value("--dry-run", inline, spec.usage)?;
-					dry_run = true;
-					Ok(true)
-				}
-				"watch" => {
-					reject_inline_value("--watch", inline, spec.usage)?;
-					watch = true;
-					Ok(true)
-				}
-				"block" => {
-					let value = take_str_value(cursor, "--block <NAME>", inline, spec.usage)?;
-					block.push(value);
-					Ok(true)
-				}
-				"file" => {
-					let value = take_os_value(cursor, "--file <PATH>", inline, spec.usage)?;
-					file.push(PathBuf::from(value));
-					Ok(true)
-				}
-				"refresh" => {
-					reject_inline_value("--refresh", inline, spec.usage)?;
-					refresh = true;
-					Ok(true)
-				}
-				"format" => {
-					let value = take_str_value(cursor, "--format <FORMAT>", inline, spec.usage)?;
-					format = parse_output_mode(&value)?;
-					Ok(true)
-				}
-				_ => Ok(false),
-			}
-		},
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)?;
-
-	if dry_run && watch {
-		return Err(ParseError::usage(
-			"the argument '--dry-run' cannot be used with '--watch'",
-			spec.usage,
-		));
-	}
-	if refresh && globals.offline {
-		return Err(ParseError::usage(
-			"the argument '--refresh' cannot be used with '--offline'",
-			spec.usage,
-		));
-	}
-
-	Ok(Commands::Update {
-		dry_run,
-		watch,
-		block,
-		file,
-		refresh,
-		format,
-	})
-}
-
-fn parse_fetch(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("fetch");
-	let mut frozen = false;
-	let mut format = OutputMode::Text;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			match name {
-				"frozen" => {
-					reject_inline_value("--frozen", inline, spec.usage)?;
-					frozen = true;
-					Ok(true)
-				}
-				"format" => {
-					let value = take_str_value(cursor, "--format <FORMAT>", inline, spec.usage)?;
-					format = parse_output_mode(&value)?;
-					Ok(true)
-				}
-				_ => Ok(false),
-			}
-		},
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)?;
-
-	Ok(Commands::Fetch { frozen, format })
-}
-
-fn parse_list(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("list");
-	let mut namespace = None;
-	let mut format = OutputMode::Text;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			match name {
-				"namespace" => {
-					let value =
-						take_str_value(cursor, "--namespace <NAMESPACE>", inline, spec.usage)?;
-					namespace = Some(value);
-					Ok(true)
-				}
-				"format" => {
-					let value = take_str_value(cursor, "--format <FORMAT>", inline, spec.usage)?;
-					format = parse_output_mode(&value)?;
-					Ok(true)
-				}
-				_ => Ok(false),
-			}
-		},
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)?;
-
-	Ok(Commands::List { namespace, format })
-}
-
-fn parse_format_only(
-	spec: &CmdSpec,
-	globals: &mut GlobalOpts,
-	cursor: &mut ArgCursor,
-) -> Result<OutputMode, ParseError> {
-	let mut format = OutputMode::Text;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			if name == "format" {
-				let value = take_str_value(cursor, "--format <FORMAT>", inline, spec.usage)?;
-				format = parse_output_mode(&value)?;
-				Ok(true)
-			} else {
-				Ok(false)
-			}
-		},
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)?;
-
-	Ok(format)
-}
-
-fn parse_assist(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("assist");
-	let mut assistant = None;
-	let mut format = OutputMode::Text;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			if name == "format" {
-				let value = take_str_value(cursor, "--format <FORMAT>", inline, spec.usage)?;
-				format = parse_output_mode(&value)?;
-				Ok(true)
-			} else {
-				Ok(false)
-			}
-		},
-		|raw| {
-			if assistant.is_some() {
-				return Err(unexpected_positional(&raw, spec.usage));
-			}
-			let value = raw.to_string_lossy();
-			assistant = Some(parse_assistant(&value)?);
-			Ok(())
-		},
-	)?;
-
-	let Some(assistant) = assistant else {
-		return Err(ParseError::usage(
-			"the following required arguments were not provided:\n  <ASSISTANT>",
-			spec.usage,
-		));
-	};
-
-	Ok(Commands::Assist { assistant, format })
-}
-
-fn parse_skill(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("skill");
-	let mut reference = false;
-	let mut install = None;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|cursor, name, inline| {
-			match name {
-				"reference" => {
-					reject_inline_value("--reference", inline, spec.usage)?;
-					reference = true;
-					Ok(true)
-				}
-				"install" => {
-					let value = take_os_value(cursor, "--install <DIR>", inline, spec.usage)?;
-					install = Some(PathBuf::from(value));
-					Ok(true)
-				}
-				_ => Ok(false),
-			}
-		},
-		|raw| Err(unexpected_positional(&raw, spec.usage)),
-	)?;
-
-	if reference && install.is_some() {
-		return Err(ParseError::usage(
-			"the argument '--reference' cannot be used with '--install <DIR>'",
-			spec.usage,
-		));
-	}
-
-	Ok(Commands::Skill { reference, install })
-}
-
-fn parse_completions(
-	globals: &mut GlobalOpts,
+#[inline(never)]
+fn parse_subcommand(
+	name: &str,
+	cli: &mut MdtCli,
+	local: &mut LocalOpts,
 	cursor: &mut ArgCursor,
 ) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("completions");
-	let mut shell = None;
-
-	parse_subcommand_tokens(
-		spec,
-		globals,
-		cursor,
-		|_, _, _| Ok(false),
-		|raw| {
-			if shell.is_some() {
-				return Err(unexpected_positional(&raw, spec.usage));
-			}
-			let value = raw.to_string_lossy();
-			shell = Some(parse_shell(&value)?);
-			Ok(())
-		},
-	)?;
-
-	let Some(shell) = shell else {
-		return Err(ParseError::usage(
-			"the following required arguments were not provided:\n  <SHELL>",
-			spec.usage,
+	let Some(spec) = COMMANDS.iter().find(|cmd| cmd.name == name) else {
+		return Err(usage_err(
+			format_args!("unrecognized subcommand '{name}'"),
+			TOP_USAGE,
 		));
 	};
 
-	Ok(Commands::Completions { shell })
-}
-
-fn parse_hook(globals: &mut GlobalOpts, cursor: &mut ArgCursor) -> Result<Commands, ParseError> {
-	let spec = spec_by_name("hook");
-
-	while let Some(raw) = cursor.next_os() {
-		if !cursor.after_double_dash {
-			if raw == "--" {
-				cursor.after_double_dash = true;
-				continue;
-			}
-			if let Some(arg) = raw.to_str() {
-				if let Some(rest) = arg.strip_prefix("--") {
-					let (name, inline) = split_long(rest);
-					if name == "help" {
-						reject_inline_value("--help", inline, spec.usage)?;
-						return Err(ParseError::ok(render_cmd_help(spec)));
-					}
-					if try_parse_global_long(globals, cursor, name, inline, spec.usage)? {
-						continue;
-					}
-					return Err(ParseError::usage(
-						format!("unexpected argument '--{name}' found"),
-						spec.usage,
-					));
-				}
-				if arg.len() > 1 && arg.starts_with('-') {
-					parse_short_cluster(
-						globals,
-						cursor,
-						&arg[1..],
-						false,
-						spec.usage,
-						|| render_cmd_help(spec),
-					)?;
-					continue;
-				}
-			}
-		}
-
+	if matches!(spec.id, CmdId::Hook) {
+		let Some(raw) = parse_next_positional(cursor, cli, local, Some(spec))? else {
+			return Err(ParseError::err(MISSING_HOOK_SUBCOMMAND_ERR.to_string()));
+		};
 		let sub_name = raw.to_string_lossy();
-		match sub_name.as_ref() {
+		return match sub_name.as_ref() {
 			"install" => {
-				let install_spec = &HOOK_SUBCOMMANDS[0];
-				let mut force = false;
-				parse_subcommand_tokens(
-					install_spec,
-					globals,
-					cursor,
-					|_, name, inline| {
-						if name == "force" {
-							reject_inline_value("--force", inline, install_spec.usage)?;
-							force = true;
-							Ok(true)
-						} else {
-							Ok(false)
-						}
-					},
-					|arg| Err(unexpected_positional(&arg, install_spec.usage)),
-				)?;
-				return Ok(Commands::Hook {
-					command: HookCommand::Install { force },
-				});
+				parse_leaf(&HOOK_SUBCOMMANDS[0], cli, local, cursor)?;
+				Ok(Commands::Hook {
+					command: HookCommand::Install { force: local.force },
+				})
 			}
-			"help" => {
-				if let Some(next) = cursor.next_os() {
-					let next_str = next.to_string_lossy();
-					if next_str == "install" {
-						return Err(ParseError::ok(render_cmd_help(&HOOK_SUBCOMMANDS[0])));
-					}
-					return Err(ParseError::usage(
-						format!("unrecognized subcommand '{next_str}'"),
-						spec.usage,
-					));
-				}
-				return Err(ParseError::ok(render_cmd_help(spec)));
-			}
+			"help" => Err(resolve_help(cursor, Some(spec))),
 			_ => {
-				return Err(ParseError::usage(
-					format!("unrecognized subcommand '{sub_name}'"),
+				Err(usage_err(
+					format_args!("unrecognized subcommand '{sub_name}'"),
 					spec.usage,
-				));
+				))
 			}
-		}
+		};
 	}
 
-	Err(ParseError::err(
-		"error: 'mdt hook' requires a subcommand but one was not provided\n  [subcommands: \
-		 install, help]\n\nUsage: mdt hook [OPTIONS] <COMMAND>\n\nFor more information, try \
-		 '--help'.\n"
-			.to_string(),
-	))
-}
+	parse_leaf(spec, cli, local, cursor)?;
+	let mode = local.mode_format.unwrap_or(OutputMode::Text);
 
-fn find_command(name: &str) -> Option<&'static CmdSpec> {
-	COMMANDS.iter().find(|cmd| cmd.name == name)
-}
-
-fn spec_by_name(name: &str) -> &'static CmdSpec {
-	find_command(name).unwrap_or_else(|| panic!("unknown command spec: {name}"))
+	match spec.id {
+		CmdId::Init => Ok(Commands::Init),
+		CmdId::Check => {
+			Ok(Commands::Check {
+				diff: local.diff,
+				format: local.check_format.unwrap_or(OutputFormat::Text),
+				watch: local.watch,
+			})
+		}
+		CmdId::Update => {
+			if local.dry_run && local.watch {
+				return Err(conflict_err("--dry-run", "--watch", spec.usage));
+			}
+			if local.refresh && cli.offline {
+				return Err(conflict_err("--refresh", "--offline", spec.usage));
+			}
+			Ok(Commands::Update {
+				dry_run: local.dry_run,
+				watch: local.watch,
+				block: std::mem::take(&mut local.block),
+				file: std::mem::take(&mut local.file),
+				refresh: local.refresh,
+				format: mode,
+			})
+		}
+		CmdId::Fetch => Ok(Commands::Fetch { frozen: local.frozen, format: mode }),
+		CmdId::List => Ok(Commands::List { namespace: local.namespace.take(), format: mode }),
+		CmdId::Info => Ok(Commands::Info { format: mode }),
+		CmdId::Doctor => Ok(Commands::Doctor { format: mode }),
+		CmdId::Assist => {
+			Ok(Commands::Assist {
+				assistant: ASSISTANT_VARIANTS[local.positional.unwrap_or(0)],
+				format: mode,
+			})
+		}
+		CmdId::Skill => {
+			if local.reference && local.install.is_some() {
+				return Err(conflict_err("--reference", "--install <DIR>", spec.usage));
+			}
+			Ok(Commands::Skill {
+				reference: local.reference,
+				install: local.install.take(),
+			})
+		}
+		CmdId::Completions => {
+			Ok(Commands::Completions {
+				shell: SHELL_VARIANTS[local.positional.unwrap_or(0)],
+			})
+		}
+		CmdId::Lsp => Ok(Commands::Lsp),
+		CmdId::Mcp => Ok(Commands::Mcp),
+		CmdId::Hook | CmdId::HookInstall => unreachable!(),
+	}
 }
 
 // ---------------------------------------------------------------------------
 // Help rendering
 // ---------------------------------------------------------------------------
 
-fn render_top_help() -> String {
-	let mut out = String::with_capacity(1024);
-	out.push_str("Keep documentation synchronized across your project using template tags.\n\n");
-	out.push_str("Usage: mdt [OPTIONS] <COMMAND>\n\n");
-	out.push_str("Commands:\n");
-	for cmd in COMMANDS {
-		let _ = writeln!(out, "  {:<13}{}", cmd.name, cmd.about);
-	}
-	out.push_str("  help         Print this message or the help of the given subcommand(s)\n\n");
-	out.push_str("Options:\n");
-	write_option_list(&mut out, GLOBAL_OPTIONS, true);
-	out
-}
+#[inline(never)]
+fn render_help(spec: Option<&CmdSpec>) -> String {
+	let mut out = String::with_capacity(if spec.is_none() { 1024 } else { 512 });
+	let about = spec.map_or(
+		"Keep documentation synchronized across your project using template tags.",
+		|s| s.about,
+	);
+	let usage = spec.map_or(TOP_USAGE, |s| s.usage);
+	let _ = writeln!(out, "{about}\n\nUsage: {usage}\n");
 
-fn render_cmd_help(spec: &CmdSpec) -> String {
-	let mut out = String::with_capacity(512);
-	let _ = writeln!(out, "{}\n", spec.about);
-	let _ = writeln!(out, "Usage: {}\n", spec.usage);
-
-	if !spec.positionals.is_empty() {
-		out.push_str("Arguments:\n");
-		for pos in spec.positionals {
-			let label = format!("<{}>", pos.name);
-			let _ = writeln!(out, "  {label:<14} {}", pos.help);
-		}
-		out.push('\n');
+	if let Some(pos) = spec.and_then(|s| s.positional) {
+		let label = format!("<{}>", pos.name);
+		let _ = writeln!(out, "Arguments:\n  {label:<14} {}\n", pos.help);
 	}
 
-	if !spec.subcommands.is_empty() {
+	let subcommands = spec.map_or(COMMANDS, |s| s.subcommands);
+	if !subcommands.is_empty() {
 		out.push_str("Commands:\n");
-		for sub in spec.subcommands {
+		for sub in subcommands {
 			let _ = writeln!(out, "  {:<13}{}", sub.name, sub.about);
 		}
 		out.push_str("  help         Print this message or the help of the given subcommand(s)\n\n");
 	}
 
 	out.push_str("Options:\n");
-	write_option_list(&mut out, spec.options, false);
-	write_option_list(&mut out, GLOBAL_OPTIONS, false);
+	if let Some(s) = spec {
+		write_option_list(&mut out, s.options);
+	}
+	write_option_list(&mut out, GLOBAL_OPTIONS);
 	out.push_str("  -h, --help                         Print help\n");
+	if spec.is_none() {
+		out.push_str("  -V, --version                      Print version\n");
+	}
 	out
 }
 
-fn write_option_list(out: &mut String, options: &[OptSpec], include_help_version: bool) {
+fn write_option_list(out: &mut String, options: &[OptSpec]) {
+	let mut spec_str = String::with_capacity(40);
 	for opt in options {
-		let mut spec_str = String::new();
-		if let Some(short) = opt.short {
-			let _ = write!(spec_str, "-{short}, ");
-		} else {
-			spec_str.push_str("    ");
+		spec_str.clear();
+		match opt.short {
+			Some(short) => {
+				let _ = write!(spec_str, "-{short}, ");
+			}
+			None => spec_str.push_str("    "),
 		}
 		let _ = write!(spec_str, "--{}", opt.long);
 		if let Some(val) = opt.value_name {
 			let _ = write!(spec_str, " <{val}>");
 		}
 		let _ = writeln!(out, "  {spec_str:<34} {}", opt.help);
-	}
-	if include_help_version {
-		out.push_str("  -h, --help                         Print help\n");
-		out.push_str("  -V, --version                      Print version\n");
 	}
 }
 
@@ -1579,518 +1025,457 @@ fn write_option_list(out: &mut String, options: &[OptSpec], include_help_version
 
 /// Write a shell completion script for `mdt` to `out`.
 pub fn generate_completions(shell: Shell, out: &mut impl io::Write) -> io::Result<()> {
+	write_completions(shell, out)
+}
+
+#[inline(never)]
+fn write_completions(shell: Shell, out: &mut dyn io::Write) -> io::Result<()> {
 	match shell {
-		Shell::Bash => generate_bash(out),
-		Shell::Zsh => generate_zsh(out),
-		Shell::Fish => generate_fish(out),
-		Shell::PowerShell => generate_powershell(out),
-		Shell::Elvish => generate_elvish(out),
+		Shell::Bash => write_bash(out),
+		Shell::Zsh => write_zsh(out),
+		Shell::Fish => write_fish(out),
+		Shell::PowerShell => write_map_completions(out, true),
+		Shell::Elvish => write_map_completions(out, false),
 	}
 }
 
-fn format_opt_tokens(options: &[OptSpec]) -> String {
-	let mut tokens = String::new();
-	for opt in options {
-		if !tokens.is_empty() {
-			tokens.push(' ');
-		}
-		if let Some(short) = opt.short {
-			let _ = write!(tokens, "-{short} ");
-		}
-		let _ = write!(tokens, "--{}", opt.long);
+#[inline(never)]
+fn write_parts(out: &mut dyn io::Write, parts: &[&str]) -> io::Result<()> {
+	for part in parts {
+		out.write_all(part.as_bytes())?;
 	}
-	tokens
-}
-
-fn generate_bash(out: &mut impl io::Write) -> io::Result<()> {
-	let global_flags = format_opt_tokens(GLOBAL_OPTIONS);
-	let mut top_cmds = String::new();
-	for cmd in COMMANDS {
-		if !top_cmds.is_empty() {
-			top_cmds.push(' ');
-		}
-		top_cmds.push_str(cmd.name);
-	}
-	top_cmds.push_str(" help");
-
-	writeln!(out, "_mdt() {{")?;
-	writeln!(out, "    local i cur prev opts cmd")?;
-	writeln!(out, "    COMPREPLY=()")?;
-	writeln!(out, "    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"")?;
-	writeln!(out, "    prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"")?;
-	writeln!(out, "    cmd=\"mdt\"")?;
-	writeln!(out)?;
-	writeln!(out, "    for ((i=1; i<COMP_CWORD; i++)); do")?;
-	writeln!(out, "        case \"${{COMP_WORDS[i]}}\" in")?;
-	writeln!(
-		out,
-		"            -p|--path|--format|--block|--file|--namespace|--install) ((i++)) ;;"
-	)?;
-	writeln!(out, "            -*) ;;")?;
-	writeln!(out, "            *)")?;
-	writeln!(out, "                if [[ \"$cmd\" == \"mdt\" ]]; then")?;
-	writeln!(out, "                    cmd=\"mdt__${{COMP_WORDS[i]}}\"")?;
-	writeln!(
-		out,
-		"                elif [[ \"$cmd\" == \"mdt__hook\" ]]; then"
-	)?;
-	writeln!(
-		out,
-		"                    cmd=\"mdt__hook__${{COMP_WORDS[i]}}\""
-	)?;
-	writeln!(out, "                fi")?;
-	writeln!(out, "                ;;")?;
-	writeln!(out, "        esac")?;
-	writeln!(out, "    done")?;
-	writeln!(out)?;
-	writeln!(out, "    case \"$prev\" in")?;
-	writeln!(
-		out,
-		"        -p|--path|--install) COMPREPLY=($(compgen -d -- \"$cur\")); return 0 ;;"
-	)?;
-	writeln!(
-		out,
-		"        --file) COMPREPLY=($(compgen -f -- \"$cur\")); return 0 ;;"
-	)?;
-	writeln!(out, "        --format)")?;
-	writeln!(out, "            if [[ \"$cmd\" == \"mdt__check\" ]]; then")?;
-	writeln!(
-		out,
-		"                COMPREPLY=($(compgen -W \"text json github\" -- \"$cur\"))"
-	)?;
-	writeln!(out, "            else")?;
-	writeln!(
-		out,
-		"                COMPREPLY=($(compgen -W \"text json\" -- \"$cur\"))"
-	)?;
-	writeln!(out, "            fi")?;
-	writeln!(out, "            return 0")?;
-	writeln!(out, "            ;;")?;
-	writeln!(out, "    esac")?;
-	writeln!(out)?;
-	writeln!(out, "    case \"$cmd\" in")?;
-	writeln!(
-		out,
-		"        mdt) opts=\"{global_flags} -h --help -V --version {top_cmds}\" ;;"
-	)?;
-
-	for cmd in COMMANDS {
-		let mut words = format_opt_tokens(cmd.options);
-		if !words.is_empty() {
-			words.push(' ');
-		}
-		words.push_str(&global_flags);
-		words.push_str(" -h --help");
-		for pos in cmd.positionals {
-			for val in pos.possible_values {
-				let _ = write!(words, " {val}");
-			}
-		}
-		for sub in cmd.subcommands {
-			let _ = write!(words, " {}", sub.name);
-		}
-		if !cmd.subcommands.is_empty() {
-			words.push_str(" help");
-		}
-		writeln!(out, "        mdt__{}) opts=\"{words}\" ;;", cmd.name)?;
-
-		for sub in cmd.subcommands {
-			let mut sub_words = format_opt_tokens(sub.options);
-			if !sub_words.is_empty() {
-				sub_words.push(' ');
-			}
-			sub_words.push_str(&global_flags);
-			sub_words.push_str(" -h --help");
-			writeln!(
-				out,
-				"        mdt__{}__{}) opts=\"{sub_words}\" ;;",
-				cmd.name, sub.name
-			)?;
-		}
-	}
-
-	writeln!(out, "        *) opts=\"\" ;;")?;
-	writeln!(out, "    esac")?;
-	writeln!(out)?;
-	writeln!(out, "    COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\"))")?;
-	writeln!(out, "}}")?;
-	writeln!(out)?;
-	writeln!(out, "complete -F _mdt -o bashdefault -o default mdt")?;
 	Ok(())
 }
 
-fn write_zsh_opt(out: &mut impl io::Write, opt: &OptSpec) -> io::Result<()> {
-	let desc = opt.help.replace('\'', "'\\''").replace('[', "\\[").replace(']', "\\]");
-	let value_spec = if let Some(val) = opt.value_name {
-		if opt.possible_values.is_empty() {
-			if opt.is_path {
-				format!(":{val}:_files")
-			} else {
-				format!(":{val}: ")
-			}
-		} else {
-			format!(":{val}:({})", opt.possible_values.join(" "))
+#[inline(never)]
+fn write_joined(out: &mut dyn io::Write, vals: &[&str]) -> io::Result<()> {
+	for (idx, val) in vals.iter().enumerate() {
+		if idx > 0 {
+			out.write_all(b" ")?;
 		}
-	} else {
-		String::new()
-	};
+		out.write_all(val.as_bytes())?;
+	}
+	Ok(())
+}
 
-	if let Some(short) = opt.short {
-		writeln!(
-			out,
-			"        '(-{short} --{long})'{{-{short},--{long}}}'[{desc}]{value_spec}' \\",
-			long = opt.long
-		)
-	} else {
-		writeln!(
-			out,
-			"        '--{long}[{desc}]{value_spec}' \\",
-			long = opt.long
-		)
+#[inline(never)]
+fn write_escaped(
+	out: &mut dyn io::Write,
+	text: &str,
+	quote_repl: &str,
+	escape_brackets: bool,
+) -> io::Result<()> {
+	let mut start = 0;
+	for (idx, ch) in text.char_indices() {
+		let repl = match ch {
+			'\'' => Some(quote_repl),
+			'[' if escape_brackets => Some("\\["),
+			']' if escape_brackets => Some("\\]"),
+			_ => None,
+		};
+		if let Some(repl) = repl {
+			out.write_all(&text.as_bytes()[start..idx])?;
+			out.write_all(repl.as_bytes())?;
+			start = idx + ch.len_utf8();
+		}
+	}
+	out.write_all(&text.as_bytes()[start..])
+}
+
+fn push_opt_tokens(out: &mut String, options: &[OptSpec]) {
+	for opt in options {
+		if !out.is_empty() {
+			out.push(' ');
+		}
+		if let Some(short) = opt.short {
+			out.push('-');
+			out.push(short);
+			out.push(' ');
+		}
+		out.push_str("--");
+		out.push_str(opt.long);
 	}
 }
 
-fn generate_zsh(out: &mut impl io::Write) -> io::Result<()> {
-	writeln!(out, "#compdef mdt")?;
-	writeln!(out)?;
-	writeln!(out, "_mdt() {{")?;
-	writeln!(out, "    local -a commands")?;
-	writeln!(out, "    commands=(")?;
-	for cmd in COMMANDS {
-		let desc = cmd.about.replace('\'', "'\\''");
-		writeln!(out, "        '{}:{desc}'", cmd.name)?;
+const BASH_HEADER: &[u8] = b"\
+_mdt() {
+    local i cur prev opts cmd
+    COMPREPLY=()
+    cur=\"${COMP_WORDS[COMP_CWORD]}\"
+    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"
+    cmd=\"mdt\"
+    for ((i=1; i<COMP_CWORD; i++)); do
+        case \"${COMP_WORDS[i]}\" in
+            -p|--path|--format|--block|--file|--namespace|--install) ((i++)) ;;
+            -*) ;;
+            *)
+                if [[ \"$cmd\" == \"mdt\" ]]; then cmd=\"mdt__${COMP_WORDS[i]}\"
+                elif [[ \"$cmd\" == \"mdt__hook\" ]]; then cmd=\"mdt__hook__${COMP_WORDS[i]}\"
+                fi ;;
+        esac
+    done
+    case \"$prev\" in
+        -p|--path|--install) COMPREPLY=($(compgen -d -- \"$cur\")); return 0 ;;
+        --file) COMPREPLY=($(compgen -f -- \"$cur\")); return 0 ;;
+        --format)
+            if [[ \"$cmd\" == \"mdt__check\" ]]; then COMPREPLY=($(compgen -W \"text json github\" -- \"$cur\"))
+            else COMPREPLY=($(compgen -W \"text json\" -- \"$cur\"))
+            fi
+            return 0 ;;
+    esac
+    case \"$cmd\" in
+";
+
+const BASH_FOOTER: &[u8] =
+	b"        *) opts=\"\" ;;\n    esac\n    COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\"))\n}\ncomplete -F _mdt -o bashdefault -o default mdt\n";
+
+fn write_bash_case(
+	out: &mut dyn io::Write,
+	key_parts: &[&str],
+	spec: &CmdSpec,
+	global_flags: &str,
+	buf: &mut String,
+) -> io::Result<()> {
+	buf.clear();
+	push_opt_tokens(buf, spec.options);
+	if !buf.is_empty() {
+		buf.push(' ');
 	}
-	writeln!(
-		out,
-		"        'help:Print this message or the help of the given subcommand(s)'"
+	buf.push_str(global_flags);
+	buf.push_str(" -h --help");
+	if let Some(pos) = spec.positional {
+		for val in pos.possible_values {
+			buf.push(' ');
+			buf.push_str(val);
+		}
+	}
+	for sub in spec.subcommands {
+		buf.push(' ');
+		buf.push_str(sub.name);
+	}
+	if !spec.subcommands.is_empty() {
+		buf.push_str(" help");
+	}
+	out.write_all(b"        ")?;
+	write_parts(out, key_parts)?;
+	write_parts(out, &[") opts=\"", buf, "\" ;;\n"])
+}
+
+#[inline(never)]
+fn write_bash(out: &mut dyn io::Write) -> io::Result<()> {
+	let mut global_flags = String::new();
+	push_opt_tokens(&mut global_flags, GLOBAL_OPTIONS);
+	let mut buf = String::new();
+	out.write_all(BASH_HEADER)?;
+	write_parts(out, &["        mdt) opts=\"", &global_flags, " -h --help -V --version"])?;
+	for cmd in COMMANDS {
+		write_parts(out, &[" ", cmd.name])?;
+	}
+	out.write_all(b" help\" ;;\n")?;
+	for cmd in COMMANDS {
+		write_bash_case(out, &["mdt__", cmd.name], cmd, &global_flags, &mut buf)?;
+		for sub in cmd.subcommands {
+			write_bash_case(out, &["mdt__", cmd.name, "__", sub.name], sub, &global_flags, &mut buf)?;
+		}
+	}
+	out.write_all(BASH_FOOTER)
+}
+
+#[inline(never)]
+fn write_zsh_opt(out: &mut dyn io::Write, opt: &OptSpec) -> io::Result<()> {
+	let mut short_buf = [0u8; 4];
+	if let Some(short) = opt.short {
+		let s = short.encode_utf8(&mut short_buf);
+		write_parts(out, &["        '(-", s, " --", opt.long, ")'{-", s, ",--", opt.long, "}'["])?;
+	} else {
+		write_parts(out, &["        '--", opt.long, "["])?;
+	}
+	write_escaped(out, opt.help, "'\\''", true)?;
+	out.write_all(b"]")?;
+	if let Some(val) = opt.value_name {
+		write_parts(out, &[":", val, ":"])?;
+		if opt.possible_values.is_empty() {
+			out.write_all(if opt.is_path { b"_files" } else { b" " })?;
+		} else {
+			out.write_all(b"(")?;
+			write_joined(out, opt.possible_values)?;
+			out.write_all(b")")?;
+		}
+	}
+	out.write_all(b"' \\\n")
+}
+
+#[inline(never)]
+fn write_zsh(out: &mut dyn io::Write) -> io::Result<()> {
+	out.write_all(b"#compdef mdt\n\n_mdt() {\n    local -a commands\n    commands=(\n")?;
+	for cmd in COMMANDS {
+		write_parts(out, &["        '", cmd.name, ":"])?;
+		write_escaped(out, cmd.about, "'\\''", false)?;
+		out.write_all(b"'\n")?;
+	}
+	out.write_all(
+		b"        'help:Print this message or the help of the given subcommand(s)'\n    )\n\n    \
+		  _arguments -C \\\n",
 	)?;
-	writeln!(out, "    )")?;
-	writeln!(out)?;
-	writeln!(out, "    _arguments -C \\")?;
 	for opt in GLOBAL_OPTIONS {
 		write_zsh_opt(out, opt)?;
 	}
-	writeln!(out, "        '(-h --help)'{{-h,--help}}'[Print help]' \\")?;
-	writeln!(
-		out,
-		"        '(-V --version)'{{-V,--version}}'[Print version]' \\"
+	out.write_all(
+		b"        '(-h --help)'{-h,--help}'[Print help]' \\\n        '(-V \
+		  --version)'{-V,--version}'[Print version]' \\\n        '1:command:->cmds' \\\n        \
+		  '*::arg:->args'\n    case \"$state\" in\n        cmds) _describe -t commands 'mdt \
+		  commands' commands ;;\n        args) case \"$line[1]\" in\n",
 	)?;
-	writeln!(out, "        '1:command:->cmds' \\")?;
-	writeln!(out, "        '*::arg:->args'")?;
-	writeln!(out)?;
-	writeln!(out, "    case \"$state\" in")?;
-	writeln!(out, "        cmds)")?;
-	writeln!(out, "            _describe -t commands 'mdt commands' commands")?;
-	writeln!(out, "            ;;")?;
-	writeln!(out, "        args)")?;
-	writeln!(out, "            case \"$line[1]\" in")?;
 	for cmd in COMMANDS {
-		writeln!(out, "                {})", cmd.name)?;
-		writeln!(out, "                    _arguments \\")?;
-		for opt in cmd.options {
+		write_parts(out, &["            ", cmd.name, ")\n                _arguments \\\n"])?;
+		for opt in cmd.options.iter().chain(GLOBAL_OPTIONS.iter()) {
 			write_zsh_opt(out, opt)?;
 		}
-		for opt in GLOBAL_OPTIONS {
-			write_zsh_opt(out, opt)?;
-		}
-		for (idx, pos) in cmd.positionals.iter().enumerate() {
-			let n = idx + 1;
-			if !pos.possible_values.is_empty() {
-				writeln!(
-					out,
-					"                        '{n}:{}:({})' \\",
-					pos.name,
-					pos.possible_values.join(" ")
-				)?;
-			}
+		if let Some(pos) = cmd.positional {
+			write_parts(out, &["                    '1:", pos.name, ":("])?;
+			write_joined(out, pos.possible_values)?;
+			out.write_all(b")' \\\n")?;
 		}
 		if !cmd.subcommands.is_empty() {
-			let subs: Vec<&str> = cmd.subcommands.iter().map(|sub| sub.name).collect();
-			writeln!(out, "                        '1:subcommand:({} help)' \\", subs.join(" "))?;
+			out.write_all(b"                    '1:subcommand:(")?;
+			for sub in cmd.subcommands {
+				write_parts(out, &[sub.name, " "])?;
+			}
+			out.write_all(b"help)' \\\n")?;
 			for sub in cmd.subcommands {
 				for opt in sub.options {
 					write_zsh_opt(out, opt)?;
 				}
 			}
 		}
-		writeln!(out, "                        '(-h --help)'{{-h,--help}}'[Print help]'")?;
-		writeln!(out, "                    ;;")?;
+		out.write_all(b"                    '(-h --help)'{-h,--help}'[Print help]'\n                ;;\n")?;
 	}
-	writeln!(out, "            esac")?;
-	writeln!(out, "            ;;")?;
-	writeln!(out, "    esac")?;
-	writeln!(out, "}}")?;
-	writeln!(out)?;
-	writeln!(
-		out,
-		"if [ \"$funcstack[1]\" = \"_mdt\" ]; then _mdt \"$@\"; else compdef _mdt mdt; fi"
-	)?;
-	Ok(())
+	out.write_all(
+		b"        esac ;;\n    esac\n}\nif [ \"$funcstack[1]\" = \"_mdt\" ]; then _mdt \"$@\"; else \
+		  compdef _mdt mdt; fi\n",
+	)
 }
 
-fn write_fish_opt(out: &mut impl io::Write, cond: &str, opt: &OptSpec) -> io::Result<()> {
-	let desc = opt.help.replace('\'', "\\'");
-	write!(out, "complete -c mdt")?;
+#[inline(never)]
+fn write_fish_opt(out: &mut dyn io::Write, cond: &[&str], opt: &OptSpec) -> io::Result<()> {
+	let mut short_buf = [0u8; 4];
+	out.write_all(b"complete -c mdt")?;
 	if !cond.is_empty() {
-		write!(out, " -n \"{cond}\"")?;
+		out.write_all(b" -n \"")?;
+		write_parts(out, cond)?;
+		out.write_all(b"\"")?;
 	}
 	if let Some(short) = opt.short {
-		write!(out, " -s {short}")?;
+		write_parts(out, &[" -s ", short.encode_utf8(&mut short_buf)])?;
 	}
-	write!(out, " -l {}", opt.long)?;
+	write_parts(out, &[" -l ", opt.long])?;
 	if opt.value_name.is_some() {
-		write!(out, " -r")?;
+		out.write_all(b" -r")?;
 		if opt.possible_values.is_empty() {
 			if opt.is_path {
-				write!(out, " -F")?;
+				out.write_all(b" -F")?;
 			}
 		} else {
-			write!(out, " -f -a \"{}\"", opt.possible_values.join(" "))?;
+			out.write_all(b" -f -a \"")?;
+			write_joined(out, opt.possible_values)?;
+			out.write_all(b"\"")?;
 		}
 	}
-	writeln!(out, " -d '{desc}'")
+	out.write_all(b" -d '")?;
+	write_escaped(out, opt.help, "\\'", false)?;
+	out.write_all(b"'\n")
 }
 
-fn generate_fish(out: &mut impl io::Write) -> io::Result<()> {
+#[inline(never)]
+fn write_fish(out: &mut dyn io::Write) -> io::Result<()> {
 	for opt in GLOBAL_OPTIONS {
-		write_fish_opt(out, "", opt)?;
+		write_fish_opt(out, &[], opt)?;
 	}
-	writeln!(
-		out,
-		"complete -c mdt -n \"__fish_use_subcommand\" -s h -l help -d 'Print help'"
+	out.write_all(
+		b"complete -c mdt -n \"__fish_use_subcommand\" -s h -l help -d 'Print help'\n\
+		  complete -c mdt -n \"__fish_use_subcommand\" -s V -l version -d 'Print version'\n",
 	)?;
-	writeln!(
-		out,
-		"complete -c mdt -n \"__fish_use_subcommand\" -s V -l version -d 'Print version'"
-	)?;
-
 	for cmd in COMMANDS {
-		let desc = cmd.about.replace('\'', "\\'");
-		writeln!(
-			out,
-			"complete -c mdt -n \"__fish_use_subcommand\" -f -a \"{}\" -d '{desc}'",
-			cmd.name
-		)?;
+		write_parts(out, &["complete -c mdt -n \"__fish_use_subcommand\" -f -a \"", cmd.name, "\" -d '"])?;
+		write_escaped(out, cmd.about, "\\'", false)?;
+		out.write_all(b"'\n")?;
 	}
-	writeln!(
-		out,
-		"complete -c mdt -n \"__fish_use_subcommand\" -f -a \"help\" -d 'Print help for a \
-		 subcommand'"
-	)?;
-
+	out.write_all(b"complete -c mdt -n \"__fish_use_subcommand\" -f -a \"help\" -d 'Print help'\n")?;
 	for cmd in COMMANDS {
-		let cond = format!("__fish_seen_subcommand_from {}", cmd.name);
+		let cond = ["__fish_seen_subcommand_from ", cmd.name];
 		for opt in cmd.options {
 			write_fish_opt(out, &cond, opt)?;
 		}
-		for pos in cmd.positionals {
-			if !pos.possible_values.is_empty() {
-				writeln!(
-					out,
-					"complete -c mdt -n \"{cond}\" -f -a \"{}\"",
-					pos.possible_values.join(" ")
-				)?;
-			}
+		if let Some(pos) = cmd.positional {
+			write_parts(out, &["complete -c mdt -n \"__fish_seen_subcommand_from ", cmd.name, "\" -f -a \""])?;
+			write_joined(out, pos.possible_values)?;
+			out.write_all(b"\"\n")?;
 		}
 		for sub in cmd.subcommands {
-			let desc = sub.about.replace('\'', "\\'");
-			writeln!(
+			write_parts(
 				out,
-				"complete -c mdt -n \"{cond}; and not __fish_seen_subcommand_from {}\" -f -a \
-				 \"{}\" -d '{desc}'",
-				sub.name, sub.name
+				&[
+					"complete -c mdt -n \"__fish_seen_subcommand_from ",
+					cmd.name,
+					"; and not __fish_seen_subcommand_from ",
+					sub.name,
+					"\" -f -a \"",
+					sub.name,
+					"\" -d '",
+				],
 			)?;
-			let sub_cond = format!(
-				"__fish_seen_subcommand_from {}; and __fish_seen_subcommand_from {}",
-				cmd.name, sub.name
-			);
+			write_escaped(out, sub.about, "\\'", false)?;
+			out.write_all(b"'\n")?;
+			let sub_cond = [
+				"__fish_seen_subcommand_from ",
+				cmd.name,
+				"; and __fish_seen_subcommand_from ",
+				sub.name,
+			];
 			for opt in sub.options {
 				write_fish_opt(out, &sub_cond, opt)?;
 			}
 		}
-		writeln!(
+		write_parts(
 			out,
-			"complete -c mdt -n \"{cond}\" -s h -l help -d 'Print help'"
+			&[
+				"complete -c mdt -n \"__fish_seen_subcommand_from ",
+				cmd.name,
+				"\" -s h -l help -d 'Print help'\n",
+			],
 		)?;
 	}
 	Ok(())
 }
 
-fn write_ps_cand(
-	out: &mut impl io::Write,
+const PS_HEADER: &[u8] = b"\
+using namespace System.Management.Automation
+using namespace System.Management.Automation.Language
+Register-ArgumentCompleter -Native -CommandName 'mdt' -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $command = 'mdt'
+    for ($i = 1; $i -lt $commandAst.CommandElements.Count; $i++) {
+        $el = $commandAst.CommandElements[$i].ToString()
+        if ($el.StartsWith('-')) { continue }
+        if ($el -eq $wordToComplete) { break }
+        $command = \"$command;$el\"
+    }
+    $completions = @(switch ($command) {
+";
+const PS_FOOTER: &[u8] =
+	b"    })\n    $completions.Where{ $_.CompletionText -like \"$wordToComplete*\" }\n}\n";
+
+const ELVISH_HEADER: &[u8] = b"\
+use builtin; use str;
+set edit:completion:arg-completer[mdt] = {|@words|
+    fn spaces {|n| builtin:repeat $n ' ' | str:join '' }
+    fn cand {|text desc| edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc }
+    var command = 'mdt'
+    for word $words[1..-1] {
+        if (str:has-prefix $word '-') { continue }
+        set command = $command';'$word
+    }
+    var completions = [
+";
+const ELVISH_FOOTER: &[u8] =
+	b"    ]\n    if (has-key $completions $command) { $completions[$command] }\n}\n";
+
+#[inline(never)]
+fn write_map_cand(
+	out: &mut dyn io::Write,
+	is_ps: bool,
+	prefix: &str,
 	text: &str,
 	kind: &str,
 	desc: &str,
 ) -> io::Result<()> {
-	let escaped = desc.replace('\'', "''");
-	writeln!(
-		out,
-		"            [CompletionResult]::new('{text}', '{text}', [CompletionResultType]::{kind}, \
-		 '{escaped}')"
-	)
+	if is_ps {
+		write_parts(
+			out,
+			&[
+				"            [CompletionResult]::new('",
+				prefix,
+				text,
+				"', '",
+				prefix,
+				text,
+				"', [CompletionResultType]::",
+				kind,
+				", '",
+			],
+		)?;
+		write_escaped(out, desc, "''", false)?;
+		out.write_all(b"')\n")
+	} else {
+		write_parts(out, &["            cand ", prefix, text, " '"])?;
+		write_escaped(out, desc, "''", false)?;
+		out.write_all(b"'\n")
+	}
 }
 
-fn write_ps_opts(out: &mut impl io::Write, options: &[OptSpec]) -> io::Result<()> {
+fn write_map_opts(out: &mut dyn io::Write, is_ps: bool, options: &[OptSpec]) -> io::Result<()> {
+	let mut short_buf = [0u8; 4];
 	for opt in options {
 		if let Some(short) = opt.short {
-			write_ps_cand(out, &format!("-{short}"), "ParameterName", opt.help)?;
+			write_map_cand(out, is_ps, "-", short.encode_utf8(&mut short_buf), "ParameterName", opt.help)?;
 		}
-		write_ps_cand(out, &format!("--{}", opt.long), "ParameterName", opt.help)?;
+		write_map_cand(out, is_ps, "--", opt.long, "ParameterName", opt.help)?;
 	}
 	Ok(())
 }
 
-fn generate_powershell(out: &mut impl io::Write) -> io::Result<()> {
-	writeln!(out, "using namespace System.Management.Automation")?;
-	writeln!(out, "using namespace System.Management.Automation.Language")?;
-	writeln!(out)?;
-	writeln!(
-		out,
-		"Register-ArgumentCompleter -Native -CommandName 'mdt' -ScriptBlock {{"
-	)?;
-	writeln!(out, "    param($wordToComplete, $commandAst, $cursorPosition)")?;
-	writeln!(out, "    $commandElements = $commandAst.CommandElements")?;
-	writeln!(out, "    $command = 'mdt'")?;
-	writeln!(out, "    for ($i = 1; $i -lt $commandElements.Count; $i++) {{")?;
-	writeln!(out, "        $el = $commandElements[$i].ToString()")?;
-	writeln!(out, "        if ($el.StartsWith('-')) {{ continue }}")?;
-	writeln!(out, "        if ($el -eq $wordToComplete) {{ break }}")?;
-	writeln!(out, "        $command = \"$command;$el\"")?;
-	writeln!(out, "    }}")?;
-	writeln!(out, "    $completions = @(switch ($command) {{")?;
-
-	writeln!(out, "        'mdt' {{")?;
-	write_ps_opts(out, GLOBAL_OPTIONS)?;
-	write_ps_cand(out, "-h", "ParameterName", "Print help")?;
-	write_ps_cand(out, "--help", "ParameterName", "Print help")?;
-	write_ps_cand(out, "-V", "ParameterName", "Print version")?;
-	write_ps_cand(out, "--version", "ParameterName", "Print version")?;
-	for cmd in COMMANDS {
-		write_ps_cand(out, cmd.name, "ParameterValue", cmd.about)?;
+fn write_map_block(
+	out: &mut dyn io::Write,
+	is_ps: bool,
+	key_parts: &[&str],
+	cmd: Option<&CmdSpec>,
+	sub: Option<&CmdSpec>,
+) -> io::Result<()> {
+	out.write_all(if is_ps { b"        '" } else { b"        &'" })?;
+	write_parts(out, key_parts)?;
+	out.write_all(if is_ps { b"' {\n" } else { b"'= {\n" })?;
+	if let Some(active) = sub.or(cmd) {
+		write_map_opts(out, is_ps, active.options)?;
 	}
-	write_ps_cand(out, "help", "ParameterValue", "Print help for a subcommand")?;
-	writeln!(out, "            break")?;
-	writeln!(out, "        }}")?;
-
-	for cmd in COMMANDS {
-		writeln!(out, "        'mdt;{}' {{", cmd.name)?;
-		write_ps_opts(out, cmd.options)?;
-		write_ps_opts(out, GLOBAL_OPTIONS)?;
-		write_ps_cand(out, "-h", "ParameterName", "Print help")?;
-		write_ps_cand(out, "--help", "ParameterName", "Print help")?;
-		for pos in cmd.positionals {
-			for val in pos.possible_values {
-				write_ps_cand(out, val, "ParameterValue", pos.help)?;
+	write_map_opts(out, is_ps, GLOBAL_OPTIONS)?;
+	write_map_cand(out, is_ps, "-", "h", "ParameterName", "Print help")?;
+	write_map_cand(out, is_ps, "--", "help", "ParameterName", "Print help")?;
+	match (cmd, sub) {
+		(None, _) => {
+			write_map_cand(out, is_ps, "-", "V", "ParameterName", "Print version")?;
+			write_map_cand(out, is_ps, "--", "version", "ParameterName", "Print version")?;
+			for entry in COMMANDS {
+				write_map_cand(out, is_ps, "", entry.name, "ParameterValue", entry.about)?;
+			}
+			write_map_cand(out, is_ps, "", "help", "ParameterValue", "Print help")?;
+		}
+		(Some(cmd), None) => {
+			if let Some(pos) = cmd.positional {
+				for val in pos.possible_values {
+					write_map_cand(out, is_ps, "", val, "ParameterValue", pos.help)?;
+				}
+			}
+			for entry in cmd.subcommands {
+				write_map_cand(out, is_ps, "", entry.name, "ParameterValue", entry.about)?;
 			}
 		}
-		for sub in cmd.subcommands {
-			write_ps_cand(out, sub.name, "ParameterValue", sub.about)?;
-		}
-		writeln!(out, "            break")?;
-		writeln!(out, "        }}")?;
-
-		for sub in cmd.subcommands {
-			writeln!(out, "        'mdt;{};{}' {{", cmd.name, sub.name)?;
-			write_ps_opts(out, sub.options)?;
-			write_ps_opts(out, GLOBAL_OPTIONS)?;
-			write_ps_cand(out, "-h", "ParameterName", "Print help")?;
-			write_ps_cand(out, "--help", "ParameterName", "Print help")?;
-			writeln!(out, "            break")?;
-			writeln!(out, "        }}")?;
-		}
+		(Some(_), Some(_)) => {}
 	}
-
-	writeln!(out, "    }})")?;
-	writeln!(
-		out,
-		"    $completions.Where{{ $_.CompletionText -like \"$wordToComplete*\" }}"
-	)?;
-	writeln!(out, "}}")?;
-	Ok(())
+	out.write_all(if is_ps { b"            break\n        }\n" } else { b"        }\n" })
 }
 
-fn write_elvish_opt(out: &mut impl io::Write, opt: &OptSpec) -> io::Result<()> {
-	let desc = opt.help.replace('\'', "''");
-	if let Some(short) = opt.short {
-		writeln!(out, "            cand -{short} '{desc}'")?;
-	}
-	writeln!(out, "            cand --{} '{desc}'", opt.long)
-}
-
-fn generate_elvish(out: &mut impl io::Write) -> io::Result<()> {
-	writeln!(out, "use builtin;")?;
-	writeln!(out, "use str;")?;
-	writeln!(out)?;
-	writeln!(
-		out,
-		"set edit:completion:arg-completer[mdt] = {{|@words|"
-	)?;
-	writeln!(out, "    fn spaces {{|n| builtin:repeat $n ' ' | str:join '' }}")?;
-	writeln!(out, "    fn cand {{|text desc| edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc }}")?;
-	writeln!(out, "    var command = 'mdt'")?;
-	writeln!(out, "    for word $words[1..-1] {{")?;
-	writeln!(out, "        if (str:has-prefix $word '-') {{ continue }}")?;
-	writeln!(out, "        set command = $command';'$word")?;
-	writeln!(out, "    }}")?;
-	writeln!(out, "    var completions = [")?;
-
-	writeln!(out, "        &'mdt'= {{")?;
-	for opt in GLOBAL_OPTIONS {
-		write_elvish_opt(out, opt)?;
-	}
-	writeln!(out, "            cand -h 'Print help'")?;
-	writeln!(out, "            cand --help 'Print help'")?;
-	writeln!(out, "            cand -V 'Print version'")?;
-	writeln!(out, "            cand --version 'Print version'")?;
+/// Shared generator for `PowerShell` (`is_ps = true`) and Elvish (`is_ps = false`).
+#[inline(never)]
+fn write_map_completions(out: &mut dyn io::Write, is_ps: bool) -> io::Result<()> {
+	out.write_all(if is_ps { PS_HEADER } else { ELVISH_HEADER })?;
+	write_map_block(out, is_ps, &["mdt"], None, None)?;
 	for cmd in COMMANDS {
-		let desc = cmd.about.replace('\'', "''");
-		writeln!(out, "            cand {} '{desc}'", cmd.name)?;
-	}
-	writeln!(out, "            cand help 'Print help for a subcommand'")?;
-	writeln!(out, "        }}")?;
-
-	for cmd in COMMANDS {
-		writeln!(out, "        &'mdt;{}'= {{", cmd.name)?;
-		for opt in cmd.options {
-			write_elvish_opt(out, opt)?;
-		}
-		for opt in GLOBAL_OPTIONS {
-			write_elvish_opt(out, opt)?;
-		}
-		writeln!(out, "            cand -h 'Print help'")?;
-		writeln!(out, "            cand --help 'Print help'")?;
-		for pos in cmd.positionals {
-			for val in pos.possible_values {
-				let desc = pos.help.replace('\'', "''");
-				writeln!(out, "            cand {val} '{desc}'")?;
-			}
-		}
+		write_map_block(out, is_ps, &["mdt;", cmd.name], Some(cmd), None)?;
 		for sub in cmd.subcommands {
-			let desc = sub.about.replace('\'', "''");
-			writeln!(out, "            cand {} '{desc}'", sub.name)?;
-		}
-		writeln!(out, "        }}")?;
-
-		for sub in cmd.subcommands {
-			writeln!(out, "        &'mdt;{};{}'= {{", cmd.name, sub.name)?;
-			for opt in sub.options {
-				write_elvish_opt(out, opt)?;
-			}
-			for opt in GLOBAL_OPTIONS {
-				write_elvish_opt(out, opt)?;
-			}
-			writeln!(out, "            cand -h 'Print help'")?;
-			writeln!(out, "            cand --help 'Print help'")?;
-			writeln!(out, "        }}")?;
+			write_map_block(out, is_ps, &["mdt;", cmd.name, ";", sub.name], Some(cmd), Some(sub))?;
 		}
 	}
-
-	writeln!(out, "    ]")?;
-	writeln!(out, "    if (has-key $completions $command) {{")?;
-	writeln!(out, "        $completions[$command]")?;
-	writeln!(out, "    }}")?;
-	writeln!(out, "}}")?;
-	Ok(())
+	out.write_all(if is_ps { PS_FOOTER } else { ELVISH_FOOTER })
 }
 
 #[cfg(test)]
@@ -2209,11 +1594,7 @@ mod tests {
 				.err()
 				.unwrap_or_else(|| panic!("expected conflict"));
 		assert_eq!(refresh_offline_after.exit_code(), 2);
-		assert!(
-			refresh_offline_after
-				.message()
-				.contains("cannot be used with")
-		);
+		assert!(refresh_offline_after.message().contains("cannot be used with"));
 
 		let skill_conflict =
 			MdtCli::try_parse_from(["mdt", "skill", "--reference", "--install", "skills"])

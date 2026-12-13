@@ -101,6 +101,7 @@ mod position;
 pub mod project;
 pub mod remote;
 pub mod source_scanner;
+mod template;
 
 #[cfg(test)]
 mod __tests;

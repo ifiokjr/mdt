@@ -33,8 +33,6 @@
 
 use std::borrow::Cow;
 
-use unicode_width::UnicodeWidthStr;
-
 /// Alignment of one table column, taken from its delimiter-row cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColumnAlignment {
@@ -530,16 +528,95 @@ fn push_dashes(out: &mut String, mut count: usize) {
 	}
 }
 
-/// Display width of a single table cell, using a fast printable-ASCII path
-/// that matches `unicode_width::UnicodeWidthStr::width` identically for all
-/// inputs.
+/// Display width of a single table cell in terminal columns, using a fast
+/// printable-ASCII path and compact UAX #11 / Emoji width ranges for
+/// non-ASCII scalar values.
 #[inline]
 fn display_width(cell: &str) -> usize {
 	if cell.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-		cell.len()
-	} else {
-		cell.width()
+		return cell.len();
 	}
+	cell.chars().map(char_display_width).sum()
+}
+
+/// Display width of a single Unicode scalar value in terminal columns.
+const fn char_display_width(ch: char) -> usize {
+	let cp = ch as u32;
+	if matches!(cp, 0x20..=0x7E) {
+		return 1;
+	}
+	// Control characters and zero-width characters (combining marks,
+	// variation selectors, joiners, BOM, soft hyphen).
+	if matches!(
+		cp,
+		0x0000..=0x001F
+			| 0x007F..=0x009F
+			| 0x00AD
+			| 0x0300..=0x036F
+			| 0x1AB0..=0x1AFF
+			| 0x1DC0..=0x1DFF
+			| 0x200B..=0x200D
+			| 0x20D0..=0x20FF
+			| 0x3099..=0x309A
+			| 0xFE00..=0xFE0F
+			| 0xFE20..=0xFE2F
+			| 0xFEFF
+			| 0xE_0100..=0xE_01EF
+	) {
+		return 0;
+	}
+	// East Asian Wide / Fullwidth (UAX #11) and Emoji presentation ranges.
+	if matches!(
+		cp,
+		0x1100..=0x115F
+			| 0x231A..=0x231B
+			| 0x2329..=0x232A
+			| 0x23E9..=0x23EC
+			| 0x23F0
+			| 0x23F3
+			| 0x25FD..=0x25FE
+			| 0x2614..=0x2615
+			| 0x2648..=0x2653
+			| 0x267F
+			| 0x2693
+			| 0x26A1
+			| 0x26AA..=0x26AB
+			| 0x26BD..=0x26BE
+			| 0x26C4..=0x26C5
+			| 0x26CE
+			| 0x26D4
+			| 0x26EA
+			| 0x26F2..=0x26F3
+			| 0x26F5
+			| 0x26FA
+			| 0x26FD
+			| 0x2705
+			| 0x270A..=0x270B
+			| 0x2728
+			| 0x274C
+			| 0x274E
+			| 0x2753..=0x2755
+			| 0x2757
+			| 0x2795..=0x2797
+			| 0x27B0
+			| 0x27BF
+			| 0x2B1B..=0x2B1C
+			| 0x2B50
+			| 0x2B55
+			| 0x2E80..=0x303E
+			| 0x3040..=0xA4CF
+			| 0xAC00..=0xD7A3
+			| 0xF900..=0xFAFF
+			| 0xFE10..=0xFE19
+			| 0xFE30..=0xFE6F
+			| 0xFF00..=0xFF60
+			| 0xFFE0..=0xFFE6
+			| 0x1_F300..=0x1_FAFF
+			| 0x2_0000..=0x3_FFFD
+	) {
+		return 2;
+	}
+	1
 }
 
 #[inline]
@@ -704,9 +781,25 @@ mod tests {
 	}
 
 	#[test]
-	fn display_width_matches_unicode_width_for_ascii_control_and_cjk() {
-		for sample in ["", "hello", "日本語", "a\tb", "x\x7fy", "a \\| b"] {
-			assert_eq!(display_width(sample), sample.width(), "sample: {sample:?}");
+	fn display_width_handles_ascii_control_combining_cjk_hangul_and_emoji() {
+		let cases = [
+			("", 0),
+			("hello", 5),
+			("a \\| b", 6),
+			("a\tb", 2),
+			("x\x7fy", 2),
+			("café", 4),
+			("e\u{0301}", 1),
+			("a\u{200B}b", 2),
+			("a\u{00AD}b", 2),
+			("日本語", 6),
+			("日本語の長いテキスト", 20),
+			("한글", 4),
+			("🚀", 2),
+			("✅", 2),
+		];
+		for (sample, expected) in cases {
+			assert_eq!(display_width(sample), expected, "sample: {sample:?}");
 		}
 	}
 }

@@ -192,6 +192,11 @@ pub(crate) struct CacheManifest {
 	pub project_key: String,
 	pub generation: u64,
 	pub telemetry: CacheTelemetry,
+	/// Optional 32-character hex SHA-256 signature recorded after a clean
+	/// `mdt check` with zero visible diagnostics or template warnings, so
+	/// subsequent checks can short-circuit when all scanned files, `[data]`
+	/// files, config settings, and validation flags match.
+	pub clean_check_sig: Option<String>,
 }
 
 impl CacheManifest {
@@ -207,16 +212,21 @@ impl CacheManifest {
 			Some(v) => CacheTelemetry::from_json_value(v)?,
 			None => CacheTelemetry::default(),
 		};
+		let clean_check_sig = match obj.get("clean_check_sig") {
+			None | Some(Value::Null) => None,
+			Some(v) => Some(v.as_str()?.to_string()),
+		};
 		Some(Self {
 			schema_version,
 			project_key,
 			generation,
 			telemetry,
+			clean_check_sig,
 		})
 	}
 
 	pub(crate) fn to_json_string(&self) -> String {
-		let mut out = String::with_capacity(320);
+		let mut out = String::with_capacity(384);
 		let _ = write!(
 			out,
 			"{{\"schema_version\":{},\"project_key\":\"",
@@ -248,7 +258,13 @@ impl CacheManifest {
 			}
 			None => out.push_str("null"),
 		}
-		out.push_str("}}");
+		out.push('}');
+		if let Some(sig) = &self.clean_check_sig {
+			out.push_str(",\"clean_check_sig\":\"");
+			push_json_escaped(&mut out, sig);
+			out.push('"');
+		}
+		out.push('}');
 		out
 	}
 }
@@ -296,6 +312,7 @@ impl ProjectIndexCache {
 				project_key,
 				generation,
 				telemetry: previous_telemetry.unwrap_or_default(),
+				clean_check_sig: None,
 			},
 			entries,
 		}
@@ -311,7 +328,7 @@ pub(crate) fn hash_project_key(raw_key: &str) -> ([u8; 16], String) {
 	(digest, encode_hex_16(digest))
 }
 
-fn encode_hex_16(bytes: [u8; 16]) -> String {
+pub(crate) fn encode_hex_16(bytes: [u8; 16]) -> String {
 	const HEX: &[u8; 16] = b"0123456789abcdef";
 	let mut out = String::with_capacity(32);
 	for byte in bytes {
@@ -477,6 +494,26 @@ pub(crate) fn load_headers(
 		}),
 		true,
 	)
+}
+
+/// Read and parse `.mdt/cache/index-v2.json` without reading `index-v3.bin`.
+pub(crate) fn load_manifest(root: &Path) -> Option<CacheManifest> {
+	let manifest_bytes = std::fs::read(cache_path(root)).ok()?;
+	let value = serde_json::from_slice::<Value>(&manifest_bytes).ok()?;
+	CacheManifest::from_json_value(&value)
+}
+
+/// Read `.mdt/cache/index-v3.bin` and decode only Section 1 (file headers and
+/// fingerprints), dropping the raw buffer immediately without decoding
+/// Section 2 string/transformer pools or block payloads.
+pub(crate) fn load_binary_headers(
+	root: &Path,
+	project_key_hash: [u8; 16],
+	generation: u64,
+) -> Option<Vec<CachedFileHeader>> {
+	let bin_bytes = std::fs::read(binary_cache_path(root)).ok()?;
+	let (headers, _, _) = decode_binary_headers(&bin_bytes, project_key_hash, generation)?;
+	Some(headers)
 }
 
 #[cfg(test)]

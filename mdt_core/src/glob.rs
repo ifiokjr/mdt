@@ -269,7 +269,7 @@ impl CompiledBranch {
 				if *forbid_sep && memchr::memchr(b'/', path.as_bytes()).is_some() {
 					return false;
 				}
-				memchr::memmem::find(path.as_bytes(), needle.as_bytes()).is_some()
+				contains_bytes(path.as_bytes(), needle.as_bytes())
 			}
 			Self::PrefixStarSuffix {
 				text,
@@ -297,6 +297,26 @@ impl CompiledBranch {
 			Self::Nfa(nfa) => nfa.is_match(path),
 		}
 	}
+}
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+	let Some((&first, rest)) = needle.split_first() else {
+		return true;
+	};
+	let Some(max_start) = haystack.len().checked_sub(needle.len()) else {
+		return false;
+	};
+	let search_end = max_start + 1;
+	let mut pos = 0;
+	while let Some(rel) = memchr::memchr(first, &haystack[pos..search_end]) {
+		let start = pos + rel;
+		if &haystack[start + 1..start + needle.len()] == rest {
+			return true;
+		}
+		pos = start + 1;
+	}
+	false
 }
 
 fn compile_branch(pattern: &str, literal_separator: bool) -> Result<CompiledBranch, GlobError> {
@@ -1534,5 +1554,20 @@ mod tests {
 			dir_gi.matched(Path::new("/repo/node_modules"), true),
 			IgnoreMatch::Ignore
 		);
+	}
+
+	#[test]
+	fn contains_bytes_handles_boundaries_and_overlaps() {
+		assert!(contains_bytes(b"", b""));
+		assert!(contains_bytes(b"abc", b""));
+		assert!(!contains_bytes(b"", b"a"));
+		assert!(!contains_bytes(b"ab", b"abc"));
+		assert!(contains_bytes(b"a", b"a"));
+		assert!(!contains_bytes(b"a", b"b"));
+		assert!(contains_bytes(b"abc", b"ab"));
+		assert!(contains_bytes(b"abc", b"bc"));
+		assert!(!contains_bytes(b"ab", b"ac"));
+		assert!(contains_bytes(b"aaab", b"aab"));
+		assert!(!contains_bytes(b"aaac", b"aab"));
 	}
 }

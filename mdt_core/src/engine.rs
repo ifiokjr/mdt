@@ -1,15 +1,12 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
-use std::sync::OnceLock;
 
 use crate::Argument;
 use crate::BlockType;
@@ -25,6 +22,7 @@ use crate::project::ConsumerEntry;
 use crate::project::NamespaceRenderConfig;
 use crate::project::ProjectContext;
 use crate::project::ProviderEntry;
+use crate::project::RetainedFile;
 use crate::project::TemplateOrigin;
 use crate::project::extract_content_between_tags;
 use crate::project::is_markdown_path;
@@ -35,6 +33,12 @@ use crate::project::suggest_similar_provider_names;
 use crate::source_scanner::extract_comment_prefix;
 use crate::source_scanner::extract_line_comment_prefix;
 use crate::source_scanner::parse_source_with_diagnostics;
+use crate::template::find_double_close_brace;
+use crate::template::has_template_syntax;
+use crate::template::is_simple_ident_segment;
+use crate::template::render;
+use crate::template::render_with_overlay;
+use crate::template::undeclared_variables;
 
 /// A warning about undefined template variables in a provider block.
 #[derive(Debug, Clone)]
@@ -323,1193 +327,25 @@ fn validate_scope(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<()> {
 	})
 }
 
-/// Check whether `segment` is a valid ASCII Jinja identifier segment
-/// (`[A-Za-z_][A-Za-z0-9_]*`).
-#[inline]
-fn is_simple_ident_segment(segment: &str) -> bool {
-	let bytes = segment.as_bytes();
-	let Some((&first, rest)) = bytes.split_first() else {
-		return false;
-	};
-	(first.is_ascii_alphabetic() || first == b'_')
-		&& rest
-			.iter()
-			.all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Check whether `ident` is a Jinja keyword or builtin that must go through
-/// full `minijinja` evaluation rather than the simple dotted-path fast path.
-#[inline]
-fn is_jinja_reserved_root(ident: &str) -> bool {
-	matches!(
-		ident,
-		"true"
-			| "True"
-			| "false"
-			| "False"
-			| "none"
-			| "None"
-			| "not"
-			| "and"
-			| "or"
-			| "in"
-			| "is"
-			| "loop"
-			| "self"
-			| "super"
-			| "namespace"
-			| "range"
-			| "dict"
-			| "debug"
-	)
-}
-
-/// Parse a `{{ ... }}` tag body as a simple dotted variable path
-/// (`ident(.ident)*`), returning `None` for any expression needing full
-/// `minijinja` evaluation (filters, operators, whitespace trim markers,
-/// reserved keywords, or syntax errors).
-fn parse_simple_dotted_path(raw: &str) -> Option<&str> {
-	let trimmed = raw.trim();
-	let mut parts = trimmed.split('.');
-	let first = parts.next()?;
-	if !is_simple_ident_segment(first) || is_jinja_reserved_root(first) {
-		return None;
-	}
-	for part in parts {
-		if !is_simple_ident_segment(part) {
-			return None;
-		}
-	}
-	Some(trimmed)
-}
-
-/// Find the byte index of the closing `}}` starting at `start`, if present.
-#[inline]
-fn find_double_close_brace(bytes: &[u8], mut scan: usize) -> Option<usize> {
-	while let Some(rel) = memchr::memchr(b'}', &bytes[scan..]) {
-		let idx = scan + rel;
-		if bytes.get(idx + 1) == Some(&b'}') {
-			return Some(idx);
-		}
-		scan = idx + 1;
-	}
-	None
-}
-
-/// Resolve a dotted path against `data`, returning `None` when any segment is
-/// absent or traverses a non-object value.
-fn resolve_json_path<'a>(
-	data: &'a HashMap<String, serde_json::Value>,
-	path: &str,
-) -> Option<&'a serde_json::Value> {
-	let mut parts = path.split('.');
-	let root = parts.next()?;
-	let mut current = data.get(root)?;
-	for part in parts {
-		match current {
-			serde_json::Value::Object(map) => current = map.get(part)?,
-			_ => return None,
-		}
-	}
-	Some(current)
-}
-
-/// Fast path for rendering templates consisting solely of literal text and
-/// simple `{{ ident(.ident)* }}` interpolations, avoiding `minijinja`
-/// initialization and value conversion altogether.
-///
-/// Returns `None` if `content` contains statements (`{%`), comments (`{#`),
-/// non-trivial expressions, unclosed tags, or resolves to a non-scalar/float
-/// JSON value whose exact formatting should come from `minijinja`.
-fn try_render_simple_template(
-	content: &str,
-	data: &HashMap<String, serde_json::Value>,
-	overlay: Option<(&[String], &[String])>,
-) -> Option<String> {
-	let bytes = content.as_bytes();
-	let mut out = String::with_capacity(content.len());
-	let mut last_literal = 0usize;
-	let mut scan = 0usize;
-
-	while let Some(rel) = memchr::memchr(b'{', &bytes[scan..]) {
-		let idx = scan + rel;
-		match bytes.get(idx + 1) {
-			Some(b'%' | b'#') => return None,
-			Some(b'{') => {
-				let close_idx = find_double_close_brace(bytes, idx + 2)?;
-				let path = parse_simple_dotted_path(&content[idx + 2..close_idx])?;
-				out.push_str(&content[last_literal..idx]);
-
-				let mut handled_by_overlay = false;
-				if let Some((params, args)) = overlay {
-					let root = path.split('.').next().unwrap_or(path);
-					if let Some((_, arg)) = params
-						.iter()
-						.zip(args.iter())
-						.rfind(|(param, _)| param.as_str() == root)
-					{
-						if root.len() == path.len() {
-							out.push_str(arg);
-						}
-						handled_by_overlay = true;
-					}
-				}
-
-				if !handled_by_overlay {
-					match resolve_json_path(data, path) {
-						None => {}
-						Some(serde_json::Value::String(s)) => out.push_str(s),
-						Some(serde_json::Value::Number(n)) => {
-							if n.as_i64().is_some() || n.as_u64().is_some() {
-								let _ = write!(out, "{n}");
-							} else {
-								return None;
-							}
-						}
-						Some(serde_json::Value::Bool(b)) => {
-							out.push_str(if *b { "True" } else { "False" });
-						}
-						Some(
-							serde_json::Value::Null
-							| serde_json::Value::Array(_)
-							| serde_json::Value::Object(_),
-						) => return None,
-					}
-				}
-
-				last_literal = close_idx + 2;
-				scan = close_idx + 2;
-			}
-			_ => scan = idx + 1,
-		}
-	}
-
-	out.push_str(&content[last_literal..]);
-	Some(out)
-}
-
-/// Fast path for collecting sorted, deduplicated dotted variable paths from
-/// templates that only use simple `{{ ident(.ident)* }}` interpolations.
-///
-/// Returns `None` for statements (`{%`), comments (`{#`), complex expressions,
-/// reserved roots, or syntax errors so callers fall back to `minijinja`.
-fn try_collect_simple_template_paths(content: &str) -> Option<Vec<&str>> {
-	let bytes = content.as_bytes();
-	let mut paths = Vec::new();
-	let mut scan = 0usize;
-
-	while let Some(rel) = memchr::memchr(b'{', &bytes[scan..]) {
-		let idx = scan + rel;
-		match bytes.get(idx + 1) {
-			Some(b'%' | b'#') => return None,
-			Some(b'{') => {
-				let close_idx = find_double_close_brace(bytes, idx + 2)?;
-				let path = parse_simple_dotted_path(&content[idx + 2..close_idx])?;
-				paths.push(path);
-				scan = close_idx + 2;
-			}
-			_ => scan = idx + 1,
-		}
-	}
-
-	paths.sort_unstable();
-	paths.dedup();
-	Some(paths)
-}
-
-/// Convert a `serde_json::Value` directly into a `minijinja::Value` without
-/// needing `minijinja`'s `serde` or `std_collections` features.
-#[cold]
-#[inline(never)]
-fn json_to_minijinja(value: &serde_json::Value) -> minijinja::Value {
-	match value {
-		serde_json::Value::Null => minijinja::Value::from(()),
-		serde_json::Value::Bool(b) => minijinja::Value::from(*b),
-		serde_json::Value::Number(n) => {
-			if let Some(i) = n.as_i64() {
-				minijinja::Value::from(i)
-			} else if let Some(u) = n.as_u64() {
-				minijinja::Value::from(u)
-			} else if let Some(f) = n.as_f64() {
-				minijinja::Value::from(f)
-			} else {
-				minijinja::Value::from(())
-			}
-		}
-		serde_json::Value::String(s) => minijinja::Value::from(s.as_str()),
-		serde_json::Value::Array(arr) => {
-			minijinja::Value::from(arr.iter().map(json_to_minijinja).collect::<Vec<_>>())
-		}
-		serde_json::Value::Object(map) => {
-			let converted: BTreeMap<String, minijinja::Value> = map
-				.iter()
-				.map(|(k, v)| (k.clone(), json_to_minijinja(v)))
-				.collect();
-			minijinja::Value::from(converted)
-		}
-	}
-}
-
-/// Convert a project data map into a `minijinja::Value` object.
-#[cold]
-#[inline(never)]
-fn data_to_minijinja_value(data: &HashMap<String, serde_json::Value>) -> minijinja::Value {
-	let converted: BTreeMap<String, minijinja::Value> = data
-		.iter()
-		.map(|(k, v)| (k.clone(), json_to_minijinja(v)))
-		.collect();
-	minijinja::Value::from(converted)
-}
-
-/// Curated markdown-relevant Jinja filters, tests, and functions registered on
-/// `minijinja::Environment::empty()` so `minijinja` needs zero optional features.
-#[allow(clippy::needless_pass_by_value)]
-mod jinja_builtins {
-	use std::borrow::Cow;
-	use std::cmp::Ordering;
-	use std::collections::BTreeMap;
-	use std::fmt::Write as _;
-	use std::sync::Arc;
-
-	use minijinja::Error;
-	use minijinja::ErrorKind;
-	use minijinja::Value;
-	use minijinja::value::Kwargs;
-	use minijinja::value::Rest;
-	use minijinja::value::StringInput;
-	use minijinja::value::ValueKind;
-
-	pub(super) fn register(env: &mut minijinja::Environment<'static>) {
-		// Filters
-		env.add_filter("safe", minijinja::filters::safe);
-		env.add_filter("escape", minijinja::filters::escape);
-		env.add_filter("e", minijinja::filters::escape);
-		env.add_filter("upper", upper);
-		env.add_filter("lower", lower);
-		env.add_filter("title", title);
-		env.add_filter("capitalize", capitalize);
-		env.add_filter("trim", trim);
-		env.add_filter("replace", replace);
-		env.add_filter("join", join);
-		env.add_filter("split", split);
-		env.add_filter("length", length);
-		env.add_filter("count", length);
-		env.add_filter("default", default);
-		env.add_filter("d", default);
-		env.add_filter("first", first);
-		env.add_filter("last", last);
-		env.add_filter("reverse", reverse);
-		env.add_filter("sort", sort);
-		env.add_filter("int", int);
-		env.add_filter("float", float);
-		env.add_filter("string", string);
-		env.add_filter("bool", to_bool);
-		env.add_filter("abs", abs);
-		env.add_filter("round", round);
-		env.add_filter("list", list);
-		env.add_filter("items", items);
-		env.add_filter("indent", indent);
-		env.add_filter("tojson", tojson);
-
-		// Tests
-		env.add_test("defined", minijinja::tests::is_defined);
-		env.add_test("undefined", minijinja::tests::is_undefined);
-		env.add_test("none", minijinja::tests::is_none);
-		env.add_test("safe", minijinja::tests::is_safe);
-		env.add_test("escaped", minijinja::tests::is_safe);
-		env.add_test("string", is_string);
-		env.add_test("number", is_number);
-		env.add_test("integer", is_integer);
-		env.add_test("int", is_integer);
-		env.add_test("float", is_float);
-		env.add_test("boolean", is_boolean);
-		env.add_test("sequence", is_sequence);
-		env.add_test("mapping", is_mapping);
-		env.add_test("iterable", is_iterable);
-		env.add_test("startingwith", is_startingwith);
-		env.add_test("endingwith", is_endingwith);
-		env.add_test("in", is_in);
-		env.add_test("eq", is_eq);
-		env.add_test("equalto", is_eq);
-		env.add_test("==", is_eq);
-		env.add_test("ne", is_ne);
-		env.add_test("!=", is_ne);
-		env.add_test("lt", is_lt);
-		env.add_test("lessthan", is_lt);
-		env.add_test("<", is_lt);
-		env.add_test("le", is_le);
-		env.add_test("<=", is_le);
-		env.add_test("gt", is_gt);
-		env.add_test("greaterthan", is_gt);
-		env.add_test(">", is_gt);
-		env.add_test("ge", is_ge);
-		env.add_test(">=", is_ge);
-		env.add_test("odd", is_odd);
-		env.add_test("even", is_even);
-		env.add_test("divisibleby", is_divisibleby);
-		env.add_test("true", is_true_bool);
-		env.add_test("false", is_false_bool);
-
-		// Functions
-		env.add_function("range", range);
-		env.add_function("dict", dict);
-	}
-
-	fn upper(value: StringInput<'_>) -> Value {
-		value.preserve_safety(value.as_str().to_uppercase())
-	}
-
-	fn lower(value: StringInput<'_>) -> Value {
-		value.preserve_safety(value.as_str().to_lowercase())
-	}
-
-	fn title(value: Cow<'_, str>) -> String {
-		let mut out = String::with_capacity(value.len());
-		let mut start_word = true;
-		for ch in value.chars() {
-			if ch.is_alphanumeric() {
-				if start_word {
-					for up in ch.to_uppercase() {
-						out.push(up);
-					}
-					start_word = false;
-				} else {
-					for lo in ch.to_lowercase() {
-						out.push(lo);
-					}
-				}
-			} else {
-				out.push(ch);
-				start_word = true;
-			}
-		}
-		out
-	}
-
-	fn capitalize(value: StringInput<'_>) -> Value {
-		let s = value.as_str();
-		let mut chars = s.chars();
-		let out = match chars.next() {
-			Some(first) => {
-				let mut buf = String::with_capacity(s.len());
-				for up in first.to_uppercase() {
-					buf.push(up);
-				}
-				for ch in chars {
-					for lo in ch.to_lowercase() {
-						buf.push(lo);
-					}
-				}
-				buf
-			}
-			None => String::new(),
-		};
-		value.preserve_safety(out)
-	}
-
-	fn trim(value: StringInput<'_>, chars: Option<Cow<'_, str>>) -> Value {
-		let s = value.as_str();
-		let trimmed = match chars.as_deref() {
-			Some(pat) => s.trim_matches(|ch| pat.contains(ch)),
-			None => s.trim(),
-		};
-		value.preserve_safety(trimmed.to_string())
-	}
-
-	fn replace(
-		value: StringInput<'_>,
-		from: Cow<'_, str>,
-		to: Cow<'_, str>,
-		count: Option<isize>,
-	) -> Value {
-		let s = value.as_str();
-		let replaced = match count {
-			Some(n) if n >= 0 => s.replacen(from.as_ref(), to.as_ref(), n as usize),
-			_ => s.replace(from.as_ref(), to.as_ref()),
-		};
-		value.preserve_safety(replaced)
-	}
-
-	fn join(value: &Value, sep: Option<Cow<'_, str>>) -> Result<String, Error> {
-		let sep = sep.as_deref().unwrap_or("");
-		let mut out = String::new();
-		for (idx, item) in value.try_iter()?.checked().enumerate() {
-			let item = item?;
-			if idx > 0 {
-				out.push_str(sep);
-			}
-			let _ = write!(out, "{item}");
-		}
-		Ok(out)
-	}
-
-	fn split_whitespace_n(s: &str, max: usize) -> Vec<&str> {
-		if max == 0 {
-			return Vec::new();
-		}
-		let mut out = Vec::new();
-		let mut rest = s.trim_start();
-		while !rest.is_empty() {
-			if out.len() + 1 == max {
-				out.push(rest);
-				break;
-			}
-			if let Some(idx) = rest.find(char::is_whitespace) {
-				out.push(&rest[..idx]);
-				rest = rest[idx..].trim_start();
-			} else {
-				out.push(rest);
-				break;
-			}
-		}
-		out
-	}
-
-	fn split(
-		value: &Value,
-		sep: Option<Cow<'_, str>>,
-		maxsplits: Option<i64>,
-	) -> Result<Value, Error> {
-		let s = Arc::<str>::try_from(value.clone())?;
-		let preserve_safety = value.kind() == ValueKind::String && value.is_safe();
-		let wrap = |part: &str| {
-			if preserve_safety {
-				Value::from_safe_string(part.to_string())
-			} else {
-				Value::from(part)
-			}
-		};
-		let limit = maxsplits.and_then(|n| (n >= 0).then_some(n as usize + 1));
-		let parts: Vec<Value> = match (sep.as_deref(), limit) {
-			(None, None) => s.split_whitespace().map(wrap).collect(),
-			(Some(sep), None) => s.split(sep).map(wrap).collect(),
-			(Some(sep), Some(n)) => s.splitn(n, sep).map(wrap).collect(),
-			(None, Some(n)) => split_whitespace_n(&s, n).into_iter().map(wrap).collect(),
-		};
-		Ok(Value::from(parts))
-	}
-
-	fn length(v: &Value) -> Result<usize, Error> {
-		if v.is_undefined() || v.is_none() {
-			return Ok(0);
-		}
-		if let Some(len) = v.len() {
-			return Ok(len);
-		}
-		let mut count = 0usize;
-		for item in v.try_iter()?.checked() {
-			item?;
-			count += 1;
-		}
-		Ok(count)
-	}
-
-	fn default(value: &Value, args: Rest<Value>) -> Result<Value, Error> {
-		if args.len() > 2 {
-			return Err(Error::from(ErrorKind::TooManyArguments));
-		}
-		let other = args.first().cloned().unwrap_or_else(|| Value::from(""));
-		let lax = args.get(1).is_some_and(Value::is_true);
-		if value.is_undefined() || (lax && !value.is_true()) {
-			Ok(other)
-		} else {
-			Ok(value.clone())
-		}
-	}
-
-	fn first(value: &Value) -> Result<Value, Error> {
-		if value.is_undefined() {
-			Ok(value.clone())
-		} else if let Some(s) = value.as_str() {
-			Ok(s.chars().next().map_or(Value::UNDEFINED, Value::from))
-		} else {
-			value
-				.try_iter()?
-				.checked()
-				.next()
-				.transpose()
-				.map(Option::unwrap_or_default)
-		}
-	}
-
-	fn last(value: &Value) -> Result<Value, Error> {
-		if value.is_undefined() {
-			Ok(value.clone())
-		} else if let Some(s) = value.as_str() {
-			Ok(s.chars().next_back().map_or(Value::UNDEFINED, Value::from))
-		} else {
-			value
-				.reverse()?
-				.try_iter()?
-				.checked()
-				.next()
-				.transpose()
-				.map(Option::unwrap_or_default)
-		}
-	}
-
-	fn reverse(value: &Value) -> Result<Value, Error> {
-		value.reverse()
-	}
-
-	fn lookup_attr_path<'a>(value: &'a Value, attr: Option<&str>) -> Cow<'a, Value> {
-		let Some(path) = attr else {
-			return Cow::Borrowed(value);
-		};
-		let mut current = value.clone();
-		for part in path.split('.') {
-			let next = if let Ok(idx) = part.parse::<usize>() {
-				current.get_item_by_index(idx)
-			} else {
-				current.get_attr(part)
-			};
-			current = next.unwrap_or(Value::UNDEFINED);
-		}
-		Cow::Owned(current)
-	}
-
-	fn sort(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
-		let reverse = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
-		let case_sensitive = kwargs
-			.get::<Option<bool>>("case_sensitive")?
-			.unwrap_or(false);
-		let attribute = kwargs.get::<Option<&str>>("attribute")?;
-		kwargs.assert_all_used()?;
-
-		let mut items: Vec<Value> = value
-			.try_iter()?
-			.checked()
-			.collect::<Result<Vec<_>, _>>()?;
-
-		items.sort_by(|a, b| {
-			let key_a = lookup_attr_path(a, attribute);
-			let key_b = lookup_attr_path(b, attribute);
-			let ord = if case_sensitive {
-				key_a.cmp(&key_b)
-			} else if let (Some(sa), Some(sb)) = (key_a.as_str(), key_b.as_str()) {
-				sa.bytes()
-					.map(|byte| byte.to_ascii_lowercase())
-					.cmp(sb.bytes().map(|byte| byte.to_ascii_lowercase()))
-			} else {
-				key_a.cmp(&key_b)
-			};
-			if reverse { ord.reverse() } else { ord }
-		});
-
-		Ok(Value::from(items))
-	}
-
-	fn int(value: &Value, default: Option<Value>, kwargs: Kwargs) -> Result<Value, Error> {
-		let default = match default {
-			Some(v) => Some(v),
-			None => kwargs.get::<Option<Value>>("default")?,
-		};
-		let base = kwargs.get::<Option<u32>>("base")?.unwrap_or(10);
-		kwargs.assert_all_used()?;
-		if !(2..=36).contains(&base) {
-			return Err(Error::new(
-				ErrorKind::InvalidOperation,
-				"int() base must be between 2 and 36",
-			));
-		}
-		let fallback = || {
-			default.clone().ok_or_else(|| {
-				Error::new(
-					ErrorKind::InvalidOperation,
-					format!("cannot convert {} to int", value.kind()),
-				)
-			})
-		};
-		if value.is_none() || value.is_undefined() {
-			return Ok(default.unwrap_or_else(|| Value::from(0i64)));
-		}
-		if value.is_integer() {
-			return Ok(value.clone());
-		}
-		if value.kind() == ValueKind::Bool {
-			return Ok(Value::from(i64::from(value.is_true())));
-		}
-		if value.is_number() {
-			if let Ok(f) = f64::try_from(value.clone()) {
-				if f.is_finite() {
-					return Ok(Value::from(f as i64));
-				}
-			}
-			return fallback();
-		}
-		if let Some(s) = value.as_str() {
-			let trimmed = s.trim();
-			let stripped = match base {
-				2 => {
-					trimmed
-						.strip_prefix("0b")
-						.or_else(|| trimmed.strip_prefix("0B"))
-						.unwrap_or(trimmed)
-				}
-				8 => {
-					trimmed
-						.strip_prefix("0o")
-						.or_else(|| trimmed.strip_prefix("0O"))
-						.unwrap_or(trimmed)
-				}
-				16 => {
-					trimmed
-						.strip_prefix("0x")
-						.or_else(|| trimmed.strip_prefix("0X"))
-						.unwrap_or(trimmed)
-				}
-				_ => trimmed,
-			};
-			if let Ok(i) = i64::from_str_radix(stripped, base) {
-				return Ok(Value::from(i));
-			}
-			if base == 10 {
-				if let Ok(f) = trimmed.parse::<f64>() {
-					if f.is_finite() {
-						return Ok(Value::from(f as i64));
-					}
-				}
-			}
-		}
-		fallback()
-	}
-
-	fn float(value: &Value, default: Option<Value>, kwargs: Kwargs) -> Result<Value, Error> {
-		let default = match default {
-			Some(v) => Some(v),
-			None => kwargs.get::<Option<Value>>("default")?,
-		};
-		kwargs.assert_all_used()?;
-		if value.is_none() || value.is_undefined() {
-			return Ok(default.unwrap_or_else(|| Value::from(0.0f64)));
-		}
-		if value.kind() == ValueKind::Bool {
-			return Ok(Value::from(if value.is_true() { 1.0f64 } else { 0.0f64 }));
-		}
-		if let Ok(f) = f64::try_from(value.clone()) {
-			return Ok(Value::from(f));
-		}
-		if let Some(s) = value.as_str() {
-			if let Ok(f) = s.trim().parse::<f64>() {
-				return Ok(Value::from(f));
-			}
-		}
-		default.ok_or_else(|| {
-			Error::new(
-				ErrorKind::InvalidOperation,
-				format!("cannot convert {} to float", value.kind()),
-			)
-		})
-	}
-
-	fn string(value: &Value) -> Value {
-		if value.kind() == ValueKind::String {
-			value.clone()
-		} else {
-			Value::from(value.to_string())
-		}
-	}
-
-	fn to_bool(value: &Value) -> bool {
-		value.is_true()
-	}
-
-	fn abs(value: &Value) -> Result<Value, Error> {
-		if value.is_integer() {
-			if let Ok(i) = i64::try_from(value.clone()) {
-				return Ok(match i.checked_abs() {
-					Some(v) => Value::from(v),
-					None => Value::from(i128::from(i).abs()),
-				});
-			}
-			if let Ok(u) = u64::try_from(value.clone()) {
-				return Ok(Value::from(u));
-			}
-			if let Ok(i) = i128::try_from(value.clone()) {
-				return i
-					.checked_abs()
-					.map(Value::from)
-					.ok_or_else(|| Error::new(ErrorKind::InvalidOperation, "overflow on abs"));
-			}
-			return Ok(value.clone());
-		}
-		if value.is_number() {
-			let f = f64::try_from(value.clone())?;
-			return Ok(Value::from(f.abs()));
-		}
-		Err(Error::new(
-			ErrorKind::InvalidOperation,
-			"cannot get absolute value",
-		))
-	}
-
-	fn round(
-		value: &Value,
-		precision: Option<i32>,
-		method: Option<&str>,
-		kwargs: Kwargs,
-	) -> Result<Value, Error> {
-		let precision = match precision {
-			Some(p) => p,
-			None => kwargs.get::<Option<i32>>("precision")?.unwrap_or(0),
-		};
-		let method = match method {
-			Some(m) => m,
-			None => kwargs.get::<Option<&str>>("method")?.unwrap_or("common"),
-		};
-		kwargs.assert_all_used()?;
-		if !matches!(method, "common" | "ceil" | "floor") {
-			return Err(Error::new(
-				ErrorKind::InvalidOperation,
-				"method must be common, ceil or floor",
-			));
-		}
-		if !value.is_number() {
-			return Err(Error::new(
-				ErrorKind::InvalidOperation,
-				format!("cannot round value ({})", value.kind()),
-			));
-		}
-		if value.is_integer() && precision >= 0 {
-			return Ok(value.clone());
-		}
-		let f = f64::try_from(value.clone())?;
-		let factor = 10_f64.powi(precision);
-		let scaled = f * factor;
-		let rounded = match method {
-			"ceil" => scaled.ceil(),
-			"floor" => scaled.floor(),
-			_ => scaled.round(),
-		} / factor;
-		if value.is_integer() {
-			Ok(Value::from(rounded as i64))
-		} else {
-			Ok(Value::from(rounded))
-		}
-	}
-
-	fn list(value: &Value) -> Result<Value, Error> {
-		let items: Vec<Value> = value
-			.try_iter()?
-			.checked()
-			.collect::<Result<Vec<_>, _>>()?;
-		Ok(Value::from(items))
-	}
-
-	fn items(value: &Value) -> Result<Value, Error> {
-		if value.is_undefined() || value.is_none() {
-			return Ok(Value::from(Vec::<Value>::new()));
-		}
-		if value.kind() == ValueKind::Map {
-			if let Some(pairs) = value.as_object().and_then(minijinja::value::DynObject::try_iter_pairs) {
-				let out: Vec<Value> = pairs.map(|(k, v)| Value::from((k, v))).collect();
-				return Ok(Value::from(out));
-			}
-		}
-		Err(Error::new(
-			ErrorKind::InvalidOperation,
-			"cannot get items from non-mapping",
-		))
-	}
-
-	fn indent(
-		value: StringInput<'_>,
-		width: Option<usize>,
-		indent_first_line: Option<bool>,
-		indent_blank_lines: Option<bool>,
-		kwargs: Kwargs,
-	) -> Result<Value, Error> {
-		fn strip_trailing_newline(mut input: &str) -> &str {
-			if let Some(stripped) = input.strip_suffix('\n') {
-				input = stripped;
-			}
-			if let Some(stripped) = input.strip_suffix('\r') {
-				input = stripped;
-			}
-			input
-		}
-
-		let width = match width {
-			Some(w) => w,
-			None => kwargs.get::<Option<usize>>("width")?.unwrap_or(4),
-		};
-		let first = match indent_first_line {
-			Some(b) => b,
-			None => kwargs.get::<Option<bool>>("first")?.unwrap_or(false),
-		};
-		let blank = match indent_blank_lines {
-			Some(b) => b,
-			None => kwargs.get::<Option<bool>>("blank")?.unwrap_or(false),
-		};
-		kwargs.assert_all_used()?;
-
-		let input = strip_trailing_newline(value.as_str());
-		let indent_with = " ".repeat(width);
-		let mut output = String::with_capacity(input.len() + width * 4);
-		let mut lines = input.split('\n');
-		if !first {
-			if let Some(first_line) = lines.next() {
-				output.push_str(first_line);
-				output.push('\n');
-			}
-		}
-		for line in lines {
-			if line.is_empty() || line == "\r" {
-				if blank {
-					output.push_str(&indent_with);
-				}
-				output.push_str(line);
-			} else {
-				output.push_str(&indent_with);
-				output.push_str(line);
-			}
-			output.push('\n');
-		}
-		output.truncate(strip_trailing_newline(&output).len());
-		Ok(value.preserve_safety(output))
-	}
-
-	fn minijinja_to_json(value: &Value) -> serde_json::Value {
-		match value.kind() {
-			ValueKind::Undefined | ValueKind::None | ValueKind::Invalid => serde_json::Value::Null,
-			ValueKind::Bool => serde_json::Value::Bool(value.is_true()),
-			ValueKind::Number => {
-				if value.is_integer() {
-					if let Ok(i) = i64::try_from(value.clone()) {
-						return serde_json::Value::Number(i.into());
-					}
-					if let Ok(u) = u64::try_from(value.clone()) {
-						return serde_json::Value::Number(u.into());
-					}
-				}
-				f64::try_from(value.clone())
-					.ok()
-					.and_then(serde_json::Number::from_f64)
-					.map_or(serde_json::Value::Null, serde_json::Value::Number)
-			}
-			ValueKind::String | ValueKind::Bytes | ValueKind::Plain => {
-				serde_json::Value::String(value.to_string())
-			}
-			ValueKind::Seq | ValueKind::Iterable => {
-				let items = value
-					.try_iter()
-					.map(|iter| iter.map(|v| minijinja_to_json(&v)).collect())
-					.unwrap_or_default();
-				serde_json::Value::Array(items)
-			}
-			ValueKind::Map => {
-				let mut map = serde_json::Map::new();
-				if let Some(pairs) = value.as_object().and_then(minijinja::value::DynObject::try_iter_pairs) {
-					for (k, v) in pairs {
-						map.insert(k.to_string(), minijinja_to_json(&v));
-					}
-				}
-				serde_json::Value::Object(map)
-			}
-			_ => serde_json::Value::String(value.to_string()),
-		}
-	}
-
-	fn tojson(value: &Value, indent: Option<Value>, kwargs: Kwargs) -> Result<Value, Error> {
-		let indent = match indent {
-			Some(v) => Some(v),
-			None => kwargs.get::<Option<Value>>("indent")?,
-		};
-		kwargs.assert_all_used()?;
-		let json_val = minijinja_to_json(value);
-		let pretty = match indent {
-			None => false,
-			Some(v) if v.kind() == ValueKind::Bool => v.is_true(),
-			Some(v) => v.as_usize().is_some_and(|n| n > 0),
-		};
-		let rendered = if pretty {
-			serde_json::to_string_pretty(&json_val)
-		} else {
-			serde_json::to_string(&json_val)
-		}
-		.map_err(|err| {
-			Error::new(
-				ErrorKind::BadSerialization,
-				format!("unable to format to JSON: {err}"),
-			)
-		})?;
-		Ok(Value::from_safe_string(rendered))
-	}
-
-	fn is_string(v: &Value) -> bool {
-		v.kind() == ValueKind::String
-	}
-
-	fn is_number(v: &Value) -> bool {
-		matches!(v.kind(), ValueKind::Number | ValueKind::Bool)
-	}
-
-	fn is_integer(v: &Value) -> bool {
-		v.is_integer()
-	}
-
-	fn is_float(v: &Value) -> bool {
-		v.kind() == ValueKind::Number && !v.is_integer()
-	}
-
-	fn is_boolean(v: &Value) -> bool {
-		v.kind() == ValueKind::Bool
-	}
-
-	fn is_sequence(v: &Value) -> bool {
-		v.is_undefined() || v.kind() == ValueKind::Seq
-	}
-
-	fn is_mapping(v: &Value) -> bool {
-		v.kind() == ValueKind::Map
-	}
-
-	fn is_iterable(v: &Value) -> bool {
-		v.try_iter().is_ok()
-	}
-
-	fn is_startingwith(v: Cow<'_, str>, other: Cow<'_, str>) -> bool {
-		v.starts_with(other.as_ref())
-	}
-
-	fn is_endingwith(v: Cow<'_, str>, other: Cow<'_, str>) -> bool {
-		v.ends_with(other.as_ref())
-	}
-
-	fn is_in(value: &Value, other: &Value) -> Result<bool, Error> {
-		if let Some(haystack) = other.as_str() {
-			return Ok(value.as_str().is_some_and(|needle| haystack.contains(needle)));
-		}
-		if other.kind() == ValueKind::Map {
-			return Ok(other.get_item(value).is_ok_and(|found| !found.is_undefined()));
-		}
-		for item in other.try_iter()?.checked() {
-			if item? == *value {
-				return Ok(true);
-			}
-		}
-		Ok(false)
-	}
-
-	fn is_eq(a: &Value, b: &Value) -> bool {
-		a == b
-	}
-
-	fn is_ne(a: &Value, b: &Value) -> bool {
-		a != b
-	}
-
-	fn is_lt(a: &Value, b: &Value) -> bool {
-		a < b
-	}
-
-	fn is_le(a: &Value, b: &Value) -> bool {
-		a <= b
-	}
-
-	fn is_gt(a: &Value, b: &Value) -> bool {
-		a > b
-	}
-
-	fn is_ge(a: &Value, b: &Value) -> bool {
-		a >= b
-	}
-
-	fn int_is_odd(v: &Value) -> Option<bool> {
-		if v.is_integer() {
-			if let Ok(i) = i128::try_from(v.clone()) {
-				return Some(i % 2 != 0);
-			}
-			if let Ok(u) = u128::try_from(v.clone()) {
-				return Some(u % 2 != 0);
-			}
-			return None;
-		}
-		if v.is_number() {
-			return f64::try_from(v.clone())
-				.ok()
-				.and_then(|x| (x.fract() == 0.0).then(|| x % 2.0 != 0.0));
-		}
-		None
-	}
-
-	fn is_odd(v: &Value) -> bool {
-		int_is_odd(v) == Some(true)
-	}
-
-	fn is_even(v: &Value) -> bool {
-		int_is_odd(v) == Some(false)
-	}
-
-	fn is_divisibleby(v: &Value, other: &Value) -> Result<bool, Error> {
-		let is_num = |val: &Value| matches!(val.kind(), ValueKind::Number | ValueKind::Bool);
-		if !is_num(v) || !is_num(other) {
-			return Ok(false);
-		}
-		if !other.is_true() {
-			return Err(Error::new(ErrorKind::InvalidOperation, "division by zero"));
-		}
-		if v.is_integer() && other.is_integer() {
-			if let (Ok(a), Ok(b)) = (i128::try_from(v.clone()), i128::try_from(other.clone())) {
-				return Ok(b != 0 && a.wrapping_rem(b) == 0);
-			}
-		}
-		if let (Ok(a), Ok(b)) = (f64::try_from(v.clone()), f64::try_from(other.clone())) {
-			return Ok(b != 0.0 && (a % b) == 0.0);
-		}
-		Ok(false)
-	}
-
-	fn is_true_bool(v: &Value) -> bool {
-		v.kind() == ValueKind::Bool && v.is_true()
-	}
-
-	fn is_false_bool(v: &Value) -> bool {
-		v.kind() == ValueKind::Bool && !v.is_true()
-	}
-
-	fn range(lower: isize, upper: Option<isize>, step: Option<isize>) -> Result<Value, Error> {
-		fn to_result<I: ExactSizeIterator<Item = isize> + Send + Sync + Clone + 'static>(
-			i: I,
-		) -> Result<Value, Error> {
-			if i.len() > 100_000 {
-				Err(Error::new(
-					ErrorKind::InvalidOperation,
-					"range has too many elements",
-				))
-			} else {
-				Ok(Value::make_iterable(move || i.clone()))
-			}
-		}
-
-		let rng = match upper {
-			Some(upper) => lower..upper,
-			None => 0..lower,
-		};
-
-		let Some(step) = step else {
-			return to_result(rng);
-		};
-
-		match step.cmp(&0) {
-			Ordering::Equal => {
-				Err(Error::new(
-					ErrorKind::InvalidOperation,
-					"cannot create range with step of 0",
-				))
-			}
-			Ordering::Greater => to_result(rng.step_by(step as usize)),
-			Ordering::Less => {
-				let (start, end) = match upper {
-					Some(upper) => (lower, upper),
-					None => (0, lower),
-				};
-				let len = if start <= end {
-					0
-				} else {
-					((start - end + (-step) - 1) / (-step)) as usize
-				};
-				let iter = (0..len).map(move |i| start + (i as isize) * step);
-				to_result(iter)
-			}
-		}
-	}
-
-	fn dict(value: Option<Value>, kwargs: Kwargs) -> Result<Value, Error> {
-		let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-		if let Some(val) = value {
-			if !val.is_undefined() {
-				if val.kind() != ValueKind::Map {
-					return Err(Error::from(ErrorKind::InvalidOperation));
-				}
-				if let Some(pairs) = val.as_object().and_then(minijinja::value::DynObject::try_iter_pairs) {
-					for (k, v) in pairs {
-						map.insert(k, v);
-					}
-				}
-			}
-		}
-		for key in kwargs.args() {
-			let val: Value = kwargs.get(key)?;
-			map.insert(Value::from(key), val);
-		}
-		Ok(Value::from(map))
-	}
-}
-
-/// Build the shared `minijinja` environment once on first fallback from the
-/// zero-`minijinja` simple interpolation fast path.
-///
-/// Uses `Environment::empty()` with curated markdown-relevant filters, tests,
-/// and functions, `keep_trailing_newline(true)`, and `Chainable` undefined
-/// behavior.
-#[cold]
-#[inline(never)]
-fn build_template_environment() -> minijinja::Environment<'static> {
-	let mut env = minijinja::Environment::empty();
-	let syntax = minijinja::syntax::SyntaxConfig::builder()
-		.keep_trailing_newline(true)
-		.build()
-		.unwrap_or_else(|error| {
-			panic!("minijinja rejected the trailing-newline syntax config: {error}")
-		});
-	env.set_syntax(syntax);
-	env.set_undefined_behavior(minijinja::UndefinedBehavior::Chainable);
-	jinja_builtins::register(&mut env);
-	env
-}
-
-/// Return the lazily initialized process-wide `minijinja` environment.
-fn shared_template_env() -> &'static minijinja::Environment<'static> {
-	static ENV: OnceLock<minijinja::Environment<'static>> = OnceLock::new();
-	ENV.get_or_init(build_template_environment)
-}
-
-/// Render provider content through `minijinja` using the shared environment and
-/// a pre-built `minijinja::Value` context.
-#[cold]
-#[inline(never)]
-fn render_with_minijinja(content: &str, ctx: &minijinja::Value) -> MdtResult<String> {
-	let env = shared_template_env();
-	let template = env
-		.template_from_str(content)
-		.map_err(template_render_error)?;
-	template.render(ctx).map_err(template_render_error)
-}
-
-/// Render provider content through `minijinja` using the given data context.
-/// If data is empty or the content has no template syntax, returns the
+/// Render provider content through the template engine using the given data
+/// context. If data is empty or the content has no template syntax, returns the
 /// content unchanged.
 #[allow(clippy::implicit_hasher)]
 pub fn render_template(
 	content: &str,
 	data: &HashMap<String, serde_json::Value>,
 ) -> MdtResult<String> {
-	crate::mdt_trace!("rendering template content_len={} data_keys={}", content.len(), data.len());
+	crate::mdt_trace!(
+		"rendering template content_len={} data_keys={}",
+		content.len(),
+		data.len()
+	);
 
 	if data.is_empty() || !has_template_syntax(content) {
 		return Ok(content.to_string());
 	}
 
-	if let Some(fast) = try_render_simple_template(content, data, None) {
-		return Ok(fast);
-	}
-
-	let ctx = data_to_minijinja_value(data);
-	render_with_minijinja(content, &ctx)
-}
-
-/// Describe a `minijinja` failure by kind, detail, and line within the
-/// template, leaving out the internal template name.
-#[allow(clippy::needless_pass_by_value)] // Matches `map_err`'s by-value closure.
-fn template_render_error(error: minijinja::Error) -> MdtError {
-	let detail = error
-		.detail()
-		.map_or_else(String::new, |detail| format!(": {detail}"));
-	let line = error
-		.line()
-		.map_or_else(String::new, |line| format!(" (template line {line})"));
-	MdtError::TemplateRender(format!("{}{detail}{line}", error.kind()))
+	render(content, data)
 }
 
 /// Find template variables referenced in `content` that are not defined in
@@ -1529,48 +365,13 @@ pub fn find_undefined_variables(
 		return Vec::new();
 	}
 
-	if let Some(paths) = try_collect_simple_template_paths(content) {
-		return paths
-			.into_iter()
-			.filter(|var| !data.contains_key(var.split('.').next().unwrap_or(var)))
-			.map(str::to_string)
-			.collect();
-	}
-
-	undeclared_variables_minijinja(content)
+	undeclared_variables(content)
+		.unwrap_or_default()
 		.into_iter()
 		// A variable is truly undefined if its top-level namespace is not
 		// present in the data context.
 		.filter(|var| !data.contains_key(var.split('.').next().unwrap_or(var)))
 		.collect()
-}
-
-/// Fallback static analysis through `minijinja` for templates with statements,
-/// filters, comments, or complex expressions.
-#[cold]
-#[inline(never)]
-fn undeclared_variables_minijinja(content: &str) -> Vec<String> {
-	let env = shared_template_env();
-	let Ok(template) = env.template_from_str(content) else {
-		return Vec::new();
-	};
-
-	let mut undeclared: Vec<String> = template
-		.undeclared_variables(true)
-		.into_iter()
-		.filter(|var| !is_builtin_variable(var.split('.').next().unwrap_or(var)))
-		.collect();
-	undeclared.sort();
-	undeclared
-}
-
-/// Check whether a variable name is a `minijinja` builtin that should not
-/// trigger an "undefined variable" warning.
-fn is_builtin_variable(name: &str) -> bool {
-	matches!(
-		name,
-		"loop" | "self" | "super" | "true" | "false" | "none" | "namespace" | "range" | "dict"
-	)
 }
 
 /// Normalize content for lenient comparison by collapsing insignificant
@@ -1626,22 +427,6 @@ pub fn content_matches(
 	}
 }
 
-/// Check whether content contains `minijinja` template syntax.
-#[inline]
-fn has_template_syntax(content: &str) -> bool {
-	let bytes = content.as_bytes();
-	let mut scan = 0usize;
-	while let Some(rel) = memchr::memchr(b'{', &bytes[scan..]) {
-		let idx = scan + rel;
-		if let Some(&next) = bytes.get(idx + 1) {
-			if matches!(next, b'{' | b'%' | b'#') {
-				return true;
-			}
-		}
-		scan = idx + 1;
-	}
-	false
-}
 
 /// Build a data context that merges base project data with block-specific
 /// positional arguments. Returns `None` if the argument count doesn't match.
@@ -1749,11 +534,9 @@ struct RenderCore<'a> {
 	namespace_contexts: &'a HashMap<String, NamespaceRenderConfig>,
 	format: crate::config::ResolvedFormatRules,
 	padding: &'a PaddingConfig,
-	base_ctx: Option<minijinja::Value>,
-	/// Lazily built `(effective_data, minijinja_ctx)` per namespace that has
-	/// custom `vars` or a `data` allowlist.
-	namespace_data:
-		HashMap<&'a str, (HashMap<String, serde_json::Value>, Option<minijinja::Value>)>,
+	/// Lazily built effective data map per namespace that has custom `vars` or
+	/// a `data` allowlist.
+	namespace_data: HashMap<&'a str, HashMap<String, serde_json::Value>>,
 	/// Normalized rendered content per non-parameterized qualified provider name.
 	normalized_providers: HashMap<&'a str, Result<String, String>>,
 }
@@ -1765,7 +548,6 @@ impl<'a> RenderCore<'a> {
 			namespace_contexts: &ctx.namespace_contexts,
 			format: ctx.format,
 			padding: effective_padding(ctx),
-			base_ctx: None,
 			namespace_data: HashMap::new(),
 			normalized_providers: HashMap::new(),
 		}
@@ -1775,7 +557,7 @@ impl<'a> RenderCore<'a> {
 		if !self.namespace_data.contains_key(namespace) {
 			if let Some(ns_cfg) = self.namespace_contexts.get(namespace) {
 				let merged = effective_data_for_namespace(self.data, ns_cfg);
-				self.namespace_data.insert(namespace, (merged, None));
+				self.namespace_data.insert(namespace, merged);
 			}
 		}
 	}
@@ -1800,34 +582,20 @@ impl<'a> RenderCore<'a> {
 		}
 		if let Some(ns) = namespace {
 			self.ensure_namespace_data(ns);
-			let (scoped_data, scoped_ctx) = self
-				.namespace_data
-				.get_mut(ns)
-				.unwrap_or_else(|| panic!("missing initialized namespace data for `{ns}`"));
+			let scoped_data = &self.namespace_data[ns];
 			if scoped_data.is_empty() {
 				return Ok(content.to_string());
 			}
-			if let Some(fast) = try_render_simple_template(content, scoped_data, None) {
-				return Ok(fast);
-			}
-			let ctx = scoped_ctx.get_or_insert_with(|| data_to_minijinja_value(scoped_data));
-			return render_with_minijinja(content, ctx).map_err(render_error_message);
+			return render(content, scoped_data).map_err(render_error_message);
 		}
 		self.render_with_base_data(content)
 	}
 
-	fn render_with_base_data(&mut self, content: &str) -> Result<String, String> {
+	fn render_with_base_data(&self, content: &str) -> Result<String, String> {
 		if self.data.is_empty() || !has_template_syntax(content) {
 			return Ok(content.to_string());
 		}
-		if let Some(fast) = try_render_simple_template(content, self.data, None) {
-			return Ok(fast);
-		}
-		let data = self.data;
-		let base_ctx = self
-			.base_ctx
-			.get_or_insert_with(|| data_to_minijinja_value(data));
-		render_with_minijinja(content, base_ctx).map_err(render_error_message)
+		render(content, self.data).map_err(render_error_message)
 	}
 
 	fn render_parameterized(
@@ -1843,40 +611,21 @@ impl<'a> RenderCore<'a> {
 
 		if let Some(ns) = namespace {
 			self.ensure_namespace_data(ns);
-			let (scoped_data, scoped_ctx) = self
-				.namespace_data
-				.get_mut(ns)
-				.unwrap_or_else(|| panic!("missing initialized namespace data for `{ns}`"));
-			if scoped_data.is_empty() && params.is_empty() {
-				return Ok(content.to_string());
-			}
-			if let Some(fast) =
-				try_render_simple_template(content, scoped_data, Some((params, args)))
-			{
-				return Ok(fast);
-			}
-			let base = scoped_ctx
-				.get_or_insert_with(|| data_to_minijinja_value(scoped_data))
-				.clone();
-			let overlay = build_param_overlay_value(params, args);
-			let merged = minijinja::value::merge_maps([base, overlay]);
-			return render_with_minijinja(content, &merged).map_err(render_error_message);
 		}
+		let active_data = namespace
+			.and_then(|ns| self.namespace_data.get(ns))
+			.unwrap_or(self.data);
 
-		if self.data.is_empty() && params.is_empty() {
+		if active_data.is_empty() && params.is_empty() {
 			return Ok(content.to_string());
 		}
-		if let Some(fast) = try_render_simple_template(content, self.data, Some((params, args))) {
-			return Ok(fast);
-		}
-		let data = self.data;
-		let base = self
-			.base_ctx
-			.get_or_insert_with(|| data_to_minijinja_value(data))
-			.clone();
-		let overlay = build_param_overlay_value(params, args);
-		let merged = minijinja::value::merge_maps([base, overlay]);
-		render_with_minijinja(content, &merged).map_err(render_error_message)
+
+		let overlay: Vec<(&str, &str)> = params
+			.iter()
+			.zip(args.iter())
+			.map(|(k, v)| (k.as_str(), v.as_str()))
+			.collect();
+		render_with_overlay(content, active_data, &overlay).map_err(render_error_message)
 	}
 
 	fn render_non_parameterized_padded(
@@ -1901,7 +650,7 @@ impl<'a> RenderCore<'a> {
 			self.ensure_namespace_data(ns);
 		}
 		let active_data = active_ns
-			.and_then(|ns| self.namespace_data.get(ns).map(|(d, _)| d))
+			.and_then(|ns| self.namespace_data.get(ns))
 			.unwrap_or(self.data);
 
 		let normalized = match &self.normalized_providers[provider_name] {
@@ -1936,7 +685,7 @@ impl<'a> RenderCore<'a> {
 			self.ensure_namespace_data(ns);
 		}
 		let active_data = active_ns
-			.and_then(|ns| self.namespace_data.get(ns).map(|(d, _)| d))
+			.and_then(|ns| self.namespace_data.get(ns))
 			.unwrap_or(self.data);
 
 		let normalized = crate::format::normalize_cow(&rendered, self.format);
@@ -1953,7 +702,7 @@ impl<'a> RenderCore<'a> {
 		))
 	}
 
-	fn evaluate_inline(&mut self, consumer: &ConsumerEntry) -> ExpectedContent {
+	fn evaluate_inline(&self, consumer: &ConsumerEntry) -> ExpectedContent {
 		let Some(template) = consumer.block.arguments.first() else {
 			return ExpectedContent::RenderFailed(
 				"inline block requires one template argument, e.g. <!-- {~name:\"{{ \
@@ -1976,20 +725,6 @@ impl<'a> RenderCore<'a> {
 	}
 }
 
-/// Build a small `minijinja::Value` map containing only a consumer's positional
-/// arguments so `minijinja::value::merge_maps` can overlay them onto `base_ctx`
-/// without cloning the full project data map.
-#[cold]
-#[inline(never)]
-fn build_param_overlay_value(params: &[String], args: &[String]) -> minijinja::Value {
-	let overlay: BTreeMap<String, minijinja::Value> = params
-		.iter()
-		.zip(args.iter())
-		.map(|(name, value)| (name.clone(), minijinja::Value::from(value.as_str())))
-		.collect();
-	minijinja::Value::from(overlay)
-}
-
 fn argument_mismatch_error(block_name: &str, param_count: usize, arg_count: usize) -> String {
 	format!(
 		"argument count mismatch: provider `{block_name}` declares {param_count} parameter(s), \
@@ -1997,8 +732,8 @@ fn argument_mismatch_error(block_name: &str, param_count: usize, arg_count: usiz
 	)
 }
 
-/// Caches converted base context, normalized provider renders, and final
-/// transformed+padded consumer outputs across a single check/update run.
+/// Caches normalized provider renders and final transformed+padded consumer
+/// outputs across a single check/update run.
 struct RenderCache<'a> {
 	core: RenderCore<'a>,
 	/// Arena holding cached padded outputs so dirty edits can reference them by
@@ -2100,7 +835,7 @@ impl<'a> RenderCache<'a> {
 	}
 
 	/// Compute expected content for a temporary `ConsumerEntry` (whose lifetime
-	/// may be shorter than `'a`), reusing `base_ctx` and `normalized_providers`.
+	/// may be shorter than `'a`), reusing `normalized_providers`.
 	fn expected_content_owned(
 		&mut self,
 		ctx: &'a ProjectContext,
@@ -2178,8 +913,7 @@ pub enum ExpectedContent {
 }
 
 /// Reusable evaluator for computing expected consumer content across multiple
-/// blocks in a document without recreating the template environment or base
-/// context on every block.
+/// blocks in a document while caching rendered provider and namespace state.
 pub struct ConsumerEvaluator<'a> {
 	ctx: &'a ProjectContext,
 	cache: RenderCache<'a>,
@@ -2254,6 +988,7 @@ fn closing_tag_prefix<'a>(consumer: &ConsumerEntry, source: &'a str) -> &'a str 
 fn resolve_closing_prefix<'a>(
 	consumer: &'a ConsumerEntry,
 	file_cache: &'a mut HashMap<PathBuf, String>,
+	retained: Option<&'a HashMap<PathBuf, RetainedFile>>,
 ) -> MdtResult<&'a str> {
 	if consumer.block.r#type != BlockType::Consumer {
 		return Ok("");
@@ -2291,6 +1026,16 @@ fn resolve_closing_prefix<'a>(
 		{
 			return Ok("");
 		}
+	}
+
+	if let Some(ret) = retained.and_then(|map| map.get(&consumer.file)) {
+		if !ret.content.contains('\r') {
+			return Ok(closing_tag_prefix(consumer, &ret.content));
+		}
+		let source = file_cache
+			.entry(consumer.file.clone())
+			.or_insert_with(|| normalize_line_endings(&ret.content));
+		return Ok(closing_tag_prefix(consumer, source));
 	}
 
 	let source = match file_cache.entry(consumer.file.clone()) {
@@ -2654,6 +1399,19 @@ pub fn compute_and_write_updates(
 	ctx: &ProjectContext,
 	scope: &UpdateScope,
 ) -> MdtResult<UpdateSummary> {
+	compute_and_write_updates_with_sources(ctx, scope, &HashMap::new())
+}
+
+/// Like [`compute_and_write_updates`], reusing retained file contents and
+/// filesystem metadata captured during scanning so dirty files are spliced and
+/// atomically written without redundant `read_to_string` or `symlink_metadata`
+/// syscalls.
+#[allow(clippy::implicit_hasher)]
+pub fn compute_and_write_updates_with_sources(
+	ctx: &ProjectContext,
+	scope: &UpdateScope,
+	retained: &HashMap<PathBuf, RetainedFile>,
+) -> MdtResult<UpdateSummary> {
 	crate::mdt_debug!(
 		"computing and writing updates providers={} consumers={} has_formatters={}",
 		ctx.project.providers.len(),
@@ -2675,7 +1433,7 @@ pub fn compute_and_write_updates(
 	}
 
 	let (render_cache, dirty_by_file, render_errors, warnings) =
-		collect_dirty_consumer_edits(ctx, scope)?;
+		collect_dirty_consumer_edits(ctx, scope, Some(retained))?;
 	let padded_store = &render_cache.padded_store;
 	let pid = std::process::id();
 	let dirty_file_count = dirty_by_file.len();
@@ -2684,10 +1442,9 @@ pub fn compute_and_write_updates(
 
 	if dirty_file_count < 8 {
 		for (file, pending_edits) in dirty_by_file {
-			if let Some((content, count)) =
-				splice_file_updates_slice(file, &pending_edits, padded_store)?
+			if let Some(count) =
+				splice_and_write_file(file, &pending_edits, padded_store, retained, pid)?
 			{
-				write_file_atomically(file, &content, pid)?;
 				updated_count += count;
 				updated_paths.push(file.to_path_buf());
 			}
@@ -2703,10 +1460,9 @@ pub fn compute_and_write_updates(
 		if workers <= 1 {
 			for group in by_dir.into_values() {
 				for (file, pending_edits) in group {
-					if let Some((content, count)) =
-						splice_file_updates_slice(file, &pending_edits, padded_store)?
+					if let Some(count) =
+						splice_and_write_file(file, &pending_edits, padded_store, retained, pid)?
 					{
-						write_file_atomically(file, &content, pid)?;
 						updated_count += count;
 						updated_paths.push(file.to_path_buf());
 					}
@@ -2735,21 +1491,22 @@ pub fn compute_and_write_updates(
 							return Ok((local_paths, local_count));
 						};
 						for (file, pending_edits) in group {
-							let spliced =
-								match splice_file_updates_slice(file, pending_edits, padded_store) {
-									Ok(res) => res,
-									Err(err) => {
-										aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-										return Err(err);
-									}
-								};
-							if let Some((content, count)) = spliced {
-								if let Err(err) = write_file_atomically(file, &content, pid) {
+							match splice_and_write_file(
+								file,
+								pending_edits,
+								padded_store,
+								retained,
+								pid,
+							) {
+								Ok(Some(count)) => {
+									local_count += count;
+									local_paths.push(file.to_path_buf());
+								}
+								Ok(None) => {}
+								Err(err) => {
 									aborted.store(true, std::sync::atomic::Ordering::Relaxed);
 									return Err(err);
 								}
-								local_count += count;
-								local_paths.push(file.to_path_buf());
 							}
 						}
 					}
@@ -2780,7 +1537,11 @@ pub fn compute_and_write_updates(
 		let mut provider_files: HashMap<PathBuf, String> = HashMap::new();
 		apply_provider_table_updates(ctx, &mut provider_files, &mut updated_count)?;
 		for (path, content) in provider_files {
-			write_file_atomically(&path, &content, pid)?;
+			let (known_mode, known_not_symlink) = match retained.get(&path) {
+				Some(ret) => (ret.mode, !ret.is_symlink),
+				None => (None, false),
+			};
+			write_file_atomically_known(&path, &content, pid, known_mode, known_not_symlink)?;
 			if !updated_paths.contains(&path) {
 				updated_paths.push(path);
 			}
@@ -2795,6 +1556,26 @@ pub fn compute_and_write_updates(
 	})
 }
 
+fn splice_and_write_file(
+	file: &Path,
+	pending_edits: &[(&ConsumerEntry, ExpectedRef)],
+	padded_store: &[String],
+	retained: &HashMap<PathBuf, RetainedFile>,
+	pid: u32,
+) -> MdtResult<Option<usize>> {
+	let ret = retained.get(file);
+	let Some((content, count)) = splice_file_updates_slice(file, pending_edits, padded_store, ret)?
+	else {
+		return Ok(None);
+	};
+	let (known_mode, known_not_symlink) = match ret {
+		Some(ret) => (ret.mode, !ret.is_symlink),
+		None => (None, false),
+	};
+	write_file_atomically_known(file, &content, pid, known_mode, known_not_symlink)?;
+	Ok(Some(count))
+}
+
 fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	let mut stale = Vec::new();
 	let mut render_errors = Vec::new();
@@ -2807,7 +1588,7 @@ fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResu
 	let warnings = collect_template_warnings(ctx, &UpdateScope::all());
 
 	for consumer in &ctx.project.consumers {
-		let prefix = resolve_closing_prefix(consumer, &mut file_contents)?;
+		let prefix = resolve_closing_prefix(consumer, &mut file_contents, None)?;
 
 		match render_cache.expected_content_ref(ctx, consumer, prefix) {
 			ExpectedEval::Rendered(expected_ref) => {
@@ -2873,8 +1654,12 @@ fn splice_file_updates_slice(
 	file: &Path,
 	pending_edits: &[(&ConsumerEntry, ExpectedRef)],
 	padded_store: &[String],
+	retained: Option<&RetainedFile>,
 ) -> MdtResult<Option<(String, usize)>> {
-	let raw = std::fs::read_to_string(file)?;
+	let raw: Cow<'_, str> = match retained {
+		Some(ret) => Cow::Borrowed(ret.content.as_str()),
+		None => Cow::Owned(std::fs::read_to_string(file)?),
+	};
 	let original = normalize_line_endings_cow(&raw);
 	let mut ranges: Vec<(usize, usize, &str)> = pending_edits
 		.iter()
@@ -2904,6 +1689,7 @@ type DirtyConsumerMap<'a> = HashMap<&'a Path, Vec<(&'a ConsumerEntry, ExpectedRe
 fn collect_dirty_consumer_edits<'a>(
 	ctx: &'a ProjectContext,
 	scope: &UpdateScope,
+	retained: Option<&HashMap<PathBuf, RetainedFile>>,
 ) -> MdtResult<(
 	RenderCache<'a>,
 	DirtyConsumerMap<'a>,
@@ -2921,7 +1707,7 @@ fn collect_dirty_consumer_edits<'a>(
 			continue;
 		}
 
-		let prefix = resolve_closing_prefix(consumer, &mut lazy_file_cache)?;
+		let prefix = resolve_closing_prefix(consumer, &mut lazy_file_cache, retained)?;
 
 		let expected_ref = match render_cache.expected_content_ref(ctx, consumer, prefix) {
 			ExpectedEval::Rendered(expected_ref) => expected_ref,
@@ -2951,7 +1737,7 @@ fn compute_updates_without_formatters(
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
 	let mut updated_count = 0;
 	let (render_cache, dirty_by_file, render_errors, warnings) =
-		collect_dirty_consumer_edits(ctx, scope)?;
+		collect_dirty_consumer_edits(ctx, scope, None)?;
 	let padded_store = &render_cache.padded_store;
 
 	let dirty_files: Vec<DirtyFileEdits<'_>> = dirty_by_file.into_iter().collect();
@@ -2965,7 +1751,7 @@ fn compute_updates_without_formatters(
 	if workers <= 1 {
 		for (file, pending_edits) in dirty_files {
 			if let Some((content, count)) =
-				splice_file_updates_slice(file, &pending_edits, padded_store)?
+				splice_file_updates_slice(file, &pending_edits, padded_store, None)?
 			{
 				updated_count += count;
 				file_contents.insert(file.to_path_buf(), content);
@@ -2993,7 +1779,7 @@ fn compute_updates_without_formatters(
 							let mut out = Vec::with_capacity(chunk.len());
 							for (file, edits) in chunk {
 								if let Some((content, count)) =
-									splice_file_updates_slice(file, &edits, padded_store)?
+									splice_file_updates_slice(file, &edits, padded_store, None)?
 								{
 									out.push((file.to_path_buf(), content, count));
 								}
@@ -3009,7 +1795,7 @@ fn compute_updates_without_formatters(
 						let mut out = Vec::with_capacity(chunk.len());
 						for (file, edits) in chunk {
 							if let Some((content, count)) =
-								splice_file_updates_slice(file, &edits, padded_store)?
+								splice_file_updates_slice(file, &edits, padded_store, None)?
 							{
 								out.push((file.to_path_buf(), content, count));
 							}
@@ -3353,7 +2139,7 @@ fn run_formatter_command(
 
 /// Directly substitute the three supported formatter placeholders
 /// (`{{ filePath }}`, `{{ relativeFilePath }}`, `{{ rootDirectory }}`) with
-/// shell environment-variable references without initializing `minijinja`.
+/// shell environment-variable references.
 fn interpolate_formatter_command(command: &str) -> Result<String, String> {
 	if !has_template_syntax(command) {
 		return Ok(command.to_string());
@@ -3525,19 +2311,11 @@ fn collect_template_warnings(
 			}
 		};
 
-		let undefined: Vec<String> =
-			if let Some(paths) = try_collect_simple_template_paths(&provider.content) {
-				paths
-					.into_iter()
-					.filter(|var| is_undefined(var))
-					.map(str::to_string)
-					.collect()
-			} else {
-				undeclared_variables_minijinja(&provider.content)
-					.into_iter()
-					.filter(|var| is_undefined(var))
-					.collect()
-			};
+		let undefined: Vec<String> = undeclared_variables(&provider.content)
+			.unwrap_or_default()
+			.into_iter()
+			.filter(|var| is_undefined(var))
+			.collect();
 
 		if !undefined.is_empty() {
 			warnings.push(TemplateWarning {
@@ -3646,20 +2424,62 @@ pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
 /// A writer whose destination is a symlink writes through to the resolved
 /// file, matching `fs::write` semantics.
 fn write_file_atomically(path: &Path, content: &str, pid: u32) -> MdtResult<()> {
+	write_file_atomically_known(path, content, pid, None, false)
+}
+
+/// Replace `path` with `content` atomically, skipping `symlink_metadata` when
+/// the caller already knows `path` is not a symlink and provides its Unix mode.
+fn write_file_atomically_known(
+	path: &Path,
+	content: &str,
+	pid: u32,
+	known_mode: Option<u32>,
+	known_not_symlink: bool,
+) -> MdtResult<()> {
 	// One `lstat` decides the destination and preserves permissions: a
 	// symlink writes through to the resolved file (matching `fs::write`), a
 	// regular file reuses the same metadata for the permission carry-over,
-	// and a missing path means a new file. Avoids `canonicalize`, which
-	// walks every path component and measurably slows large updates.
-	let (destination, permissions): (Cow<'_, Path>, _) = match std::fs::symlink_metadata(path) {
-		Ok(metadata) if metadata.file_type().is_symlink() => {
-			let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-			let permissions = std::fs::symlink_metadata(&resolved).map(|m| m.permissions());
-			(Cow::Owned(resolved), permissions.ok())
+	// and a missing path means a new file. When the caller already proved
+	// `path` is not a symlink and supplied its permission mode from scanning,
+	// skip the redundant `lstat` completely.
+	#[cfg(unix)]
+	let (destination, mode): (Cow<'_, Path>, Option<u32>) = if known_not_symlink
+		&& known_mode.is_some()
+	{
+		(Cow::Borrowed(path), known_mode)
+	} else {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		match std::fs::symlink_metadata(path) {
+			Ok(metadata) if metadata.file_type().is_symlink() => {
+				let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+				let mode = std::fs::symlink_metadata(&resolved)
+					.ok()
+					.map(|m| m.permissions().mode());
+				(Cow::Owned(resolved), mode)
+			}
+			Ok(metadata) => (Cow::Borrowed(path), Some(metadata.permissions().mode())),
+			Err(_) => (Cow::Borrowed(path), None),
 		}
-		Ok(metadata) => (Cow::Borrowed(path), Some(metadata.permissions())),
-		Err(_) => (Cow::Borrowed(path), None),
 	};
+
+	#[cfg(not(unix))]
+	let destination: Cow<'_, Path> = {
+		let _ = known_mode;
+		if known_not_symlink {
+			Cow::Borrowed(path)
+		} else {
+			match std::fs::symlink_metadata(path) {
+				Ok(metadata) if metadata.file_type().is_symlink() => {
+					let resolved =
+						std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+					Cow::Owned(resolved)
+				}
+				_ => Cow::Borrowed(path),
+			}
+		}
+	};
+
 	let file_name = destination
 		.file_name()
 		.unwrap_or_default()
@@ -3673,12 +2493,11 @@ fn write_file_atomically(path: &Path, content: &str, pid: u32) -> MdtResult<()> 
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::OpenOptionsExt as _;
-			use std::os::unix::fs::PermissionsExt as _;
 
 			let mut options = std::fs::File::options();
 			options.write(true).create(true).truncate(true);
-			if let Some(permissions) = &permissions {
-				options.mode(permissions.mode() & 0o7777);
+			if let Some(mode) = mode {
+				options.mode(mode & 0o7777);
 			}
 			let mut file = options.open(&temporary)?;
 			file.write_all(content.as_bytes())

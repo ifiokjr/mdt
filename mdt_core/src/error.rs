@@ -317,9 +317,10 @@ mod tests {
 		assert_eq!(missing_provider.code(), "mdt::missing_provider");
 		assert_eq!(
 			missing_provider.help().as_deref(),
-			Some(
-				"define a provider block `<!-- {@badge} -->...<!-- {/badge} -->` in a *.t.md file"
-			)
+			Some(concat!(
+				"define a provider block `<!-- {",
+				"@badge} -->...<!-- {/badge} -->` in a *.t.md file",
+			))
 		);
 
 		let unknown_block = MdtError::UnknownBlock {
