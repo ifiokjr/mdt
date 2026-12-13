@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -7,6 +6,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use crate::Argument;
 use crate::BlockType;
@@ -302,8 +304,14 @@ fn validate_scope(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<()> {
 		return Ok(());
 	}
 
+	Err(unknown_blocks_error(ctx, &unknown))
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_blocks_error(ctx: &ProjectContext, unknown: &[&str]) -> MdtError {
 	let mut suggestions: Vec<String> = Vec::new();
-	for name in &unknown {
+	for name in unknown {
 		for suggestion in
 			suggest_similar_provider_names(name, ctx.project.providers.keys().map(String::as_str))
 		{
@@ -321,10 +329,10 @@ fn validate_scope(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<()> {
 	};
 	help.push_str("run `mdt list` to see every block name");
 
-	Err(MdtError::UnknownBlock {
+	MdtError::UnknownBlock {
 		names: unknown.join(", "),
 		help,
-	})
+	}
 }
 
 /// Render provider content through the template engine using the given data
@@ -526,6 +534,16 @@ enum ExpectedEval {
 	RenderFailed(String),
 }
 
+impl From<ExpectedContent> for ExpectedEval {
+	fn from(value: ExpectedContent) -> Self {
+		match value {
+			ExpectedContent::Rendered(s) => Self::Rendered(ExpectedRef::Owned(s)),
+			ExpectedContent::NoProvider => Self::NoProvider,
+			ExpectedContent::RenderFailed(msg) => Self::RenderFailed(msg),
+		}
+	}
+}
+
 /// Core rendering state split out from `padded_consumers` so a single hash-map
 /// entry lookup on `padded_consumers` can hold its bucket mutably while
 /// rendering on a cache miss.
@@ -725,11 +743,23 @@ impl<'a> RenderCore<'a> {
 	}
 }
 
+#[cold]
+#[inline(never)]
 fn argument_mismatch_error(block_name: &str, param_count: usize, arg_count: usize) -> String {
 	format!(
 		"argument count mismatch: provider `{block_name}` declares {param_count} parameter(s), \
 		 but consumer passes {arg_count}"
 	)
+}
+
+enum ProviderLookup<'a> {
+	Ready {
+		name: &'a str,
+		provider: &'a ProviderEntry,
+		active_ns: Option<&'a str>,
+	},
+	NoProvider,
+	RenderFailed(String),
 }
 
 /// Caches normalized provider renders and final transformed+padded consumer
@@ -754,6 +784,49 @@ impl<'a> RenderCache<'a> {
 		}
 	}
 
+	fn resolve_provider(
+		&self,
+		ctx: &'a ProjectContext,
+		consumer: &ConsumerEntry,
+	) -> ProviderLookup<'a> {
+		let Some((provider_key, provider)) =
+			ctx.project.providers.get_key_value(&consumer.block.name)
+		else {
+			return ProviderLookup::NoProvider;
+		};
+		let param_count = provider.block.arguments.len();
+		let arg_count = consumer.block.arguments.len();
+
+		if param_count != arg_count && (param_count > 0 || arg_count > 0) {
+			return ProviderLookup::RenderFailed(argument_mismatch_error(
+				&consumer.block.name,
+				param_count,
+				arg_count,
+			));
+		}
+
+		ProviderLookup::Ready {
+			name: provider_key.as_str(),
+			provider,
+			active_ns: self.core.active_namespace(provider),
+		}
+	}
+
+	#[inline]
+	fn find_cached_padded(
+		&self,
+		provider_name: &str,
+		closing_prefix: &str,
+		transformers: &[Transformer],
+	) -> Option<usize> {
+		self.padded_consumers.get(provider_name).and_then(|bucket| {
+			bucket
+				.iter()
+				.find(|(p, t, _)| p == closing_prefix && *t == transformers)
+				.map(|(_, _, idx)| *idx)
+		})
+	}
+
 	/// Compute expected content for a project-owned `consumer`, returning an
 	/// arena index (`ExpectedRef::Cached`) for non-parameterized consumers so
 	/// callers can borrow `&str` without cloning across repeated occurrences.
@@ -765,38 +838,24 @@ impl<'a> RenderCache<'a> {
 	) -> ExpectedEval {
 		match consumer.block.r#type {
 			BlockType::Consumer => {
-				let Some((provider_key, provider)) =
-					ctx.project.providers.get_key_value(&consumer.block.name)
-				else {
-					return ExpectedEval::NoProvider;
+				let (name, provider, active_ns) = match self.resolve_provider(ctx, consumer) {
+					ProviderLookup::Ready {
+						name,
+						provider,
+						active_ns,
+					} => (name, provider, active_ns),
+					ProviderLookup::NoProvider => return ExpectedEval::NoProvider,
+					ProviderLookup::RenderFailed(msg) => return ExpectedEval::RenderFailed(msg),
 				};
-				let param_count = provider.block.arguments.len();
-				let arg_count = consumer.block.arguments.len();
-
-				if param_count != arg_count && (param_count > 0 || arg_count > 0) {
-					return ExpectedEval::RenderFailed(argument_mismatch_error(
-						&consumer.block.name,
-						param_count,
-						arg_count,
-					));
-				}
-
-				let active_ns = self.core.active_namespace(provider);
 
 				if provider.block.arguments.is_empty() {
-					let provider_name = provider_key.as_str();
 					let transformers = consumer.block.transformers.as_slice();
-					let bucket = self.padded_consumers.entry(provider_name).or_default();
-
-					if let Some((_, _, idx)) = bucket
-						.iter()
-						.find(|(p, t, _)| p == closing_prefix && *t == transformers)
-					{
-						return ExpectedEval::Rendered(ExpectedRef::Cached(*idx));
+					if let Some(idx) = self.find_cached_padded(name, closing_prefix, transformers) {
+						return ExpectedEval::Rendered(ExpectedRef::Cached(idx));
 					}
 
 					let padded = match self.core.render_non_parameterized_padded(
-						provider_name,
+						name,
 						provider,
 						active_ns,
 						transformers,
@@ -808,28 +867,19 @@ impl<'a> RenderCache<'a> {
 
 					let idx = self.padded_store.len();
 					self.padded_store.push(padded);
-					bucket.push((closing_prefix.to_string(), transformers, idx));
+					self.padded_consumers.entry(name).or_default().push((
+						closing_prefix.to_string(),
+						transformers,
+						idx,
+					));
 					return ExpectedEval::Rendered(ExpectedRef::Cached(idx));
 				}
 
-				match self.core.evaluate_parameterized_consumer(
-					provider,
-					consumer,
-					active_ns,
-					closing_prefix,
-				) {
-					ExpectedContent::Rendered(s) => ExpectedEval::Rendered(ExpectedRef::Owned(s)),
-					ExpectedContent::NoProvider => ExpectedEval::NoProvider,
-					ExpectedContent::RenderFailed(msg) => ExpectedEval::RenderFailed(msg),
-				}
+				self.core
+					.evaluate_parameterized_consumer(provider, consumer, active_ns, closing_prefix)
+					.into()
 			}
-			BlockType::Inline => {
-				match self.core.evaluate_inline(consumer) {
-					ExpectedContent::Rendered(s) => ExpectedEval::Rendered(ExpectedRef::Owned(s)),
-					ExpectedContent::NoProvider => ExpectedEval::NoProvider,
-					ExpectedContent::RenderFailed(msg) => ExpectedEval::RenderFailed(msg),
-				}
-			}
+			BlockType::Inline => self.core.evaluate_inline(consumer).into(),
 			BlockType::Provider => ExpectedEval::NoProvider,
 		}
 	}
@@ -844,37 +894,23 @@ impl<'a> RenderCache<'a> {
 	) -> ExpectedContent {
 		match consumer.block.r#type {
 			BlockType::Consumer => {
-				let Some((provider_key, provider)) =
-					ctx.project.providers.get_key_value(&consumer.block.name)
-				else {
-					return ExpectedContent::NoProvider;
+				let (name, provider, active_ns) = match self.resolve_provider(ctx, consumer) {
+					ProviderLookup::Ready {
+						name,
+						provider,
+						active_ns,
+					} => (name, provider, active_ns),
+					ProviderLookup::NoProvider => return ExpectedContent::NoProvider,
+					ProviderLookup::RenderFailed(msg) => return ExpectedContent::RenderFailed(msg),
 				};
-				let param_count = provider.block.arguments.len();
-				let arg_count = consumer.block.arguments.len();
-
-				if param_count != arg_count && (param_count > 0 || arg_count > 0) {
-					return ExpectedContent::RenderFailed(argument_mismatch_error(
-						&consumer.block.name,
-						param_count,
-						arg_count,
-					));
-				}
-
-				let active_ns = self.core.active_namespace(provider);
 
 				if provider.block.arguments.is_empty() {
-					let provider_name = provider_key.as_str();
 					let transformers = consumer.block.transformers.as_slice();
-					if let Some(bucket) = self.padded_consumers.get(provider_name) {
-						if let Some((_, _, idx)) = bucket
-							.iter()
-							.find(|(p, t, _)| p == closing_prefix && *t == transformers)
-						{
-							return ExpectedContent::Rendered(self.padded_store[*idx].clone());
-						}
+					if let Some(idx) = self.find_cached_padded(name, closing_prefix, transformers) {
+						return ExpectedContent::Rendered(self.padded_store[idx].clone());
 					}
 					match self.core.render_non_parameterized_padded(
-						provider_name,
+						name,
 						provider,
 						active_ns,
 						transformers,
@@ -1050,6 +1086,8 @@ fn resolve_closing_prefix<'a>(
 
 /// The template engine's explanation of a render failure, without the
 /// generic "template rendering failed" prefix callers add themselves.
+#[cold]
+#[inline(never)]
 fn render_error_message(error: MdtError) -> String {
 	match error {
 		MdtError::TemplateRender(message) => message,
@@ -1057,6 +1095,8 @@ fn render_error_message(error: MdtError) -> String {
 	}
 }
 
+#[cold]
+#[inline(never)]
 fn render_error(consumer: &ConsumerEntry, message: String) -> RenderError {
 	RenderError {
 		file: consumer.file.clone(),
@@ -1067,6 +1107,8 @@ fn render_error(consumer: &ConsumerEntry, message: String) -> RenderError {
 	}
 }
 
+#[cold]
+#[inline(never)]
 fn orphan_consumer(ctx: &ProjectContext, consumer: &ConsumerEntry) -> OrphanConsumer {
 	OrphanConsumer {
 		file: consumer.file.clone(),
@@ -1083,6 +1125,8 @@ fn orphan_consumer(ctx: &ProjectContext, consumer: &ConsumerEntry) -> OrphanCons
 	}
 }
 
+#[cold]
+#[inline(never)]
 fn stale_entry(consumer: &ConsumerEntry, expected_content: String) -> StaleEntry {
 	StaleEntry {
 		file: consumer.file.clone(),
@@ -1101,7 +1145,7 @@ struct FormattedFileEval<'a> {
 	original: String,
 	candidate: String,
 	ordered_consumers: Vec<&'a ConsumerEntry>,
-	eligible: Vec<bool>,
+	/// `Some(...)` marks an eligible consumer whose expected content rendered.
 	raw_expected: Vec<Option<ExpectedRef>>,
 	formatter_commands: Vec<String>,
 }
@@ -1122,19 +1166,17 @@ fn evaluate_and_format_file<'a>(
 	let raw = std::fs::read_to_string(file)?;
 	let original = normalize_line_endings(&raw);
 	let ordered_consumers = sort_consumers_in_file(consumers);
-	let mut eligible = vec![false; ordered_consumers.len()];
-	let mut raw_expected: Vec<Option<ExpectedRef>> =
-		(0..ordered_consumers.len()).map(|_| None).collect();
+	let mut raw_expected: Vec<Option<ExpectedRef>> = Vec::with_capacity(ordered_consumers.len());
 
-	for (index, consumer) in ordered_consumers.iter().enumerate() {
+	for consumer in &ordered_consumers {
 		let prefix = closing_tag_prefix(consumer, &original);
-		let expected = match render_cache.expected_content_ref(ctx, consumer, prefix) {
-			ExpectedEval::Rendered(expected) => expected,
+		match render_cache.expected_content_ref(ctx, consumer, prefix) {
+			ExpectedEval::Rendered(expected) => raw_expected.push(Some(expected)),
 			ExpectedEval::NoProvider => {
 				if let Some(orphans) = orphans.as_deref_mut() {
 					orphans.push(orphan_consumer(ctx, consumer));
 				}
-				continue;
+				raw_expected.push(None);
 			}
 			ExpectedEval::RenderFailed(message) => {
 				crate::mdt_warn!(
@@ -1143,17 +1185,14 @@ fn evaluate_and_format_file<'a>(
 					consumer.block.name
 				);
 				render_errors.push(render_error(consumer, message));
-				continue;
+				raw_expected.push(None);
 			}
-		};
-
-		eligible[index] = true;
-		raw_expected[index] = Some(expected);
+		}
 	}
 
 	let mut edits: Vec<(usize, usize, &str)> = Vec::new();
-	for (index, consumer) in ordered_consumers.iter().enumerate() {
-		if let Some(expected_ref) = &raw_expected[index] {
+	for (consumer, expected_opt) in ordered_consumers.iter().zip(&raw_expected) {
+		if let Some(expected_ref) = expected_opt {
 			let expected_str = expected_ref.as_str(&render_cache.padded_store);
 			if consumer.content != expected_str {
 				edits.push((
@@ -1179,7 +1218,6 @@ fn evaluate_and_format_file<'a>(
 		original,
 		candidate,
 		ordered_consumers,
-		eligible,
 		raw_expected,
 		formatter_commands,
 	})
@@ -1191,12 +1229,23 @@ fn evaluate_and_format_file<'a>(
 /// Template render errors are collected rather than aborting, so the check
 /// reports all problems in a single pass.
 pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
-	crate::mdt_debug!("checking project providers={} consumers={} has_formatters={}", ctx.project.providers.len(), ctx.project.consumers.len(), !ctx.formatters.is_empty());
+	crate::mdt_debug!(
+		"checking project providers={} consumers={} has_formatters={}",
+		ctx.project.providers.len(),
+		ctx.project.consumers.len(),
+		!ctx.formatters.is_empty()
+	);
 
 	if ctx.formatters.is_empty() {
 		return check_project_without_formatters(ctx);
 	}
 
+	check_project_with_formatters(ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn check_project_with_formatters(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	let formatter_pipeline = FormatterPipeline::compile(&ctx.formatters);
 	let mut render_cache = RenderCache::new(ctx);
 	let mut stale = Vec::new();
@@ -1206,10 +1255,12 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	let warnings = collect_template_warnings(ctx, &UpdateScope::all());
 	crate::mdt_debug!("collected template warnings warnings={}", warnings.len());
 
-	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
-
-	for (file, consumers) in consumers_by_file {
-		crate::mdt_trace!("checking file file={} consumers={}", file.display(), consumers.len());
+	for (file, consumers) in group_consumers_by_file(&ctx.project.consumers, None) {
+		crate::mdt_trace!(
+			"checking file file={} consumers={}",
+			file.display(),
+			consumers.len()
+		);
 		let eval = evaluate_and_format_file(
 			ctx,
 			&formatter_pipeline,
@@ -1221,8 +1272,8 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 		)?;
 
 		if eval.formatter_commands.is_empty() {
-			for (index, consumer) in eval.ordered_consumers.iter().enumerate() {
-				let Some(expected_ref) = &eval.raw_expected[index] else {
+			for (consumer, expected_opt) in eval.ordered_consumers.iter().zip(&eval.raw_expected) {
+				let Some(expected_ref) = expected_opt else {
 					continue;
 				};
 				let expected_str = expected_ref.as_str(&render_cache.padded_store);
@@ -1247,16 +1298,14 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 		let mut file_stale_count = 0;
 
 		for (index, consumer) in eval.ordered_consumers.iter().enumerate() {
-			if !eval.eligible[index] {
+			if eval.raw_expected[index].is_none() {
 				continue;
 			}
 
-			let expected = final_contents[index].clone();
-
-			if !content_matches(&consumer.content, &expected, &ctx.comparison) {
+			let expected = &final_contents[index];
+			if !content_matches(&consumer.content, expected, &ctx.comparison) {
 				file_stale_count += 1;
-
-				stale.push(stale_entry(consumer, expected));
+				stale.push(stale_entry(consumer, expected.clone()));
 			}
 		}
 
@@ -1270,11 +1319,17 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 	}
 
 	// Files are visited in hash order; report orphans in source order.
-	orphans.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+	orphans.sort_unstable_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
 
 	check_provider_tables(ctx, &mut stale);
 
-	crate::mdt_debug!("check complete stale={} stale_files={} render_errors={} orphans={}", stale.len(), stale_files.len(), render_errors.len(), orphans.len());
+	crate::mdt_debug!(
+		"check complete stale={} stale_files={} render_errors={} orphans={}",
+		stale.len(),
+		stale_files.len(),
+		render_errors.len(),
+		orphans.len()
+	);
 
 	Ok(CheckResult {
 		stale,
@@ -1296,34 +1351,44 @@ pub fn check_project(ctx: &ProjectContext) -> MdtResult<CheckResult> {
 /// [`UpdateScope::all`] to update every consumer, like an unscoped
 /// `mdt update`.
 pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<UpdateResult> {
-	crate::mdt_debug!("computing updates providers={} consumers={} has_formatters={}", ctx.project.providers.len(), ctx.project.consumers.len(), !ctx.formatters.is_empty());
+	crate::mdt_debug!(
+		"computing updates providers={} consumers={} has_formatters={}",
+		ctx.project.providers.len(),
+		ctx.project.consumers.len(),
+		!ctx.formatters.is_empty()
+	);
 
 	validate_scope(ctx, scope)?;
 
 	if ctx.formatters.is_empty() {
-		return compute_updates_without_formatters(ctx, scope);
+		let batch = run_updates_without_formatters(ctx, scope, None, false)?;
+		return Ok(UpdateResult {
+			updated_files: batch.file_contents,
+			updated_count: batch.updated_count,
+			render_errors: batch.render_errors,
+			warnings: batch.warnings,
+		});
 	}
 
+	compute_updates_with_formatters(ctx, scope)
+}
+
+#[cold]
+#[inline(never)]
+fn compute_updates_with_formatters(
+	ctx: &ProjectContext,
+	scope: &UpdateScope,
+) -> MdtResult<UpdateResult> {
 	let formatter_pipeline = FormatterPipeline::compile(&ctx.formatters);
 	let mut render_cache = RenderCache::new(ctx);
 	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
 	let mut updated_count = 0;
 	let mut render_errors = Vec::new();
 	let warnings = collect_template_warnings(ctx, scope);
-	let consumers_by_file = group_consumers_by_file(&ctx.project.consumers);
 
-	for (file, consumers) in consumers_by_file {
-		let scoped_consumers: Vec<&ConsumerEntry> = consumers
-			.into_iter()
-			.filter(|consumer| scope.matches(consumer))
-			.collect();
-
-		// Formatter normalization rewrites the whole file, so a scoped update
-		// leaves files without a single in-scope consumer alone.
-		if scoped_consumers.is_empty() {
-			continue;
-		}
-
+	// Formatter normalization rewrites the whole file, so a scoped update
+	// leaves files without a single in-scope consumer alone.
+	for (file, scoped_consumers) in group_consumers_by_file(&ctx.project.consumers, Some(scope)) {
 		crate::mdt_trace!("processing file for updates file={}", file.display());
 		let eval = evaluate_and_format_file(
 			ctx,
@@ -1343,9 +1408,9 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 			updated_count += eval
 				.ordered_consumers
 				.iter()
-				.enumerate()
-				.filter(|(index, consumer)| {
-					eval.raw_expected[*index].as_ref().is_some_and(|expected| {
+				.zip(&eval.raw_expected)
+				.filter(|(consumer, expected_opt)| {
+					expected_opt.as_ref().is_some_and(|expected| {
 						consumer.content != expected.as_str(&render_cache.padded_store)
 					})
 				})
@@ -1363,7 +1428,8 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 				.iter()
 				.enumerate()
 				.filter(|(index, consumer)| {
-					eval.eligible[*index] && consumer.content != final_contents[*index]
+					eval.raw_expected[*index].is_some()
+						&& consumer.content != final_contents[*index]
 				})
 				.count();
 		}
@@ -1375,7 +1441,10 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 		file_contents.insert(file.to_path_buf(), restored);
 	}
 
-	crate::mdt_debug!("updates computed updated_files={} updated_count={updated_count}", file_contents.len());
+	crate::mdt_debug!(
+		"updates computed updated_files={} updated_count={updated_count}",
+		file_contents.len()
+	);
 
 	apply_provider_table_updates(ctx, &mut file_contents, &mut updated_count)?;
 
@@ -1390,11 +1459,10 @@ pub fn compute_updates(ctx: &ProjectContext, scope: &UpdateScope) -> MdtResult<U
 /// Compute and atomically write updates directly to disk without buffering all
 /// modified file contents in memory.
 ///
-/// When `[[formatters]]` is not configured, dirty files are grouped by parent
-/// directory and each file is spliced and atomically written in a single
-/// parallel pass (avoiding both a second worker pool and Linux parent-directory
-/// `i_rwsem` contention). Falls back to [`compute_updates`] + [`write_updates`]
-/// when `[[formatters]]` are configured.
+/// When `[[formatters]]` is not configured, dirty files are spliced and
+/// atomically written in a single pass (parallelized when writing 16 or more
+/// files). Falls back to [`compute_updates`] + [`write_updates`] when
+/// `[[formatters]]` are configured.
 pub fn compute_and_write_updates(
 	ctx: &ProjectContext,
 	scope: &UpdateScope,
@@ -1422,158 +1490,216 @@ pub fn compute_and_write_updates_with_sources(
 	validate_scope(ctx, scope)?;
 
 	if !ctx.formatters.is_empty() {
-		let updates = compute_updates(ctx, scope)?;
+		let updates = compute_updates_with_formatters(ctx, scope)?;
 		write_updates(&updates)?;
-		return Ok(UpdateSummary {
-			updated_paths: updates.updated_files.into_keys().collect(),
-			updated_count: updates.updated_count,
-			render_errors: updates.render_errors,
-			warnings: updates.warnings,
-		});
+		return Ok(UpdateSummary::from(updates));
 	}
 
+	let retained_opt = (!retained.is_empty()).then_some(retained);
+	let batch = run_updates_without_formatters(ctx, scope, retained_opt, true)?;
+	Ok(UpdateSummary {
+		updated_paths: batch.updated_paths,
+		updated_count: batch.updated_count,
+		render_errors: batch.render_errors,
+		warnings: batch.warnings,
+	})
+}
+
+fn parallel_worker_count(file_count: usize) -> usize {
+	if file_count < 16 {
+		1
+	} else {
+		(file_count / 8).min(crate::project::cached_parallelism())
+	}
+}
+
+/// Process `items` across `workers` contiguous chunks using `std::thread::scope`
+/// (the calling thread executes chunk 0; `workers - 1` scoped threads run the
+/// remaining chunks). Errors are reported deterministically in ascending item
+/// index order while allowing higher-index workers to stop early.
+fn run_parallel_chunks<T: Sync, R: Send, F>(
+	items: &[T],
+	workers: usize,
+	run_chunk: F,
+) -> MdtResult<Vec<R>>
+where
+	F: Fn(&[T], usize, &AtomicUsize) -> MdtResult<R> + Sync,
+{
+	let chunk_size = items.len().div_ceil(workers);
+	let first_error = AtomicUsize::new(usize::MAX);
+	let mut chunks = items.chunks(chunk_size).enumerate();
+	let first_chunk = chunks.next();
+
+	let results: Vec<MdtResult<R>> = std::thread::scope(|thread_scope| {
+		let first_error = &first_error;
+		let run_chunk = &run_chunk;
+		let handles: Vec<_> = chunks
+			.map(|(chunk_idx, chunk)| {
+				let base = chunk_idx * chunk_size;
+				thread_scope.spawn(move || run_chunk(chunk, base, first_error))
+			})
+			.collect();
+
+		let mut out = Vec::with_capacity(handles.len() + 1);
+		if let Some((_, chunk)) = first_chunk {
+			out.push(run_chunk(chunk, 0, first_error));
+		}
+		for handle in handles {
+			out.push(
+				handle
+					.join()
+					.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+			);
+		}
+		out
+	});
+
+	results.into_iter().collect()
+}
+
+fn retained_write_hints(ret: Option<&RetainedFile>) -> (Option<u32>, bool) {
+	match ret {
+		Some(ret) => (ret.mode, !ret.is_symlink),
+		None => (None, false),
+	}
+}
+
+fn process_dirty_file(
+	file: &Path,
+	pending_edits: &[(&ConsumerEntry, ExpectedRef)],
+	padded_store: &[String],
+	retained: Option<&HashMap<PathBuf, RetainedFile>>,
+	write_to_disk: bool,
+	pid: u32,
+) -> MdtResult<Option<(PathBuf, Option<String>, usize)>> {
+	let ret = retained.and_then(|map| map.get(file));
+	let Some((content, count)) = splice_file_updates_slice(file, pending_edits, padded_store, ret)?
+	else {
+		return Ok(None);
+	};
+	if write_to_disk {
+		let (known_mode, known_not_symlink) = retained_write_hints(ret);
+		write_file_atomically_known(file, &content, pid, known_mode, known_not_symlink)?;
+		Ok(Some((file.to_path_buf(), None, count)))
+	} else {
+		Ok(Some((file.to_path_buf(), Some(content), count)))
+	}
+}
+
+struct NoFormatterUpdateBatch {
+	file_contents: HashMap<PathBuf, String>,
+	updated_paths: Vec<PathBuf>,
+	updated_count: usize,
+	render_errors: Vec<RenderError>,
+	warnings: Vec<TemplateWarning>,
+}
+
+fn run_updates_without_formatters(
+	ctx: &ProjectContext,
+	scope: &UpdateScope,
+	retained: Option<&HashMap<PathBuf, RetainedFile>>,
+	write_to_disk: bool,
+) -> MdtResult<NoFormatterUpdateBatch> {
 	let (render_cache, dirty_by_file, render_errors, warnings) =
-		collect_dirty_consumer_edits(ctx, scope, Some(retained))?;
+		collect_dirty_consumer_edits(ctx, scope, retained)?;
 	let padded_store = &render_cache.padded_store;
 	let pid = std::process::id();
-	let dirty_file_count = dirty_by_file.len();
-	let mut updated_paths = Vec::with_capacity(dirty_file_count);
+	let dirty_count = dirty_by_file.len();
+	let workers = parallel_worker_count(dirty_count);
+	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
+	let mut updated_paths = if write_to_disk {
+		Vec::with_capacity(dirty_count)
+	} else {
+		Vec::new()
+	};
 	let mut updated_count = 0usize;
 
-	if dirty_file_count < 8 {
+	if workers <= 1 {
 		for (file, pending_edits) in dirty_by_file {
-			if let Some(count) =
-				splice_and_write_file(file, &pending_edits, padded_store, retained, pid)?
-			{
+			if let Some((path, content, count)) = process_dirty_file(
+				file,
+				&pending_edits,
+				padded_store,
+				retained,
+				write_to_disk,
+				pid,
+			)? {
 				updated_count += count;
-				updated_paths.push(file.to_path_buf());
+				if let Some(content) = content {
+					file_contents.insert(path, content);
+				} else {
+					updated_paths.push(path);
+				}
 			}
 		}
 	} else {
-		let mut by_dir: HashMap<&Path, Vec<DirtyFileEdits<'_>>> = HashMap::new();
-		for (file, edits) in dirty_by_file {
-			let parent = file.parent().unwrap_or_else(|| Path::new(""));
-			by_dir.entry(parent).or_default().push((file, edits));
-		}
-
-		let workers = crate::project::cached_parallelism().min(by_dir.len());
-		if workers <= 1 {
-			for group in by_dir.into_values() {
-				for (file, pending_edits) in group {
-					if let Some(count) =
-						splice_and_write_file(file, &pending_edits, padded_store, retained, pid)?
-					{
-						updated_count += count;
-						updated_paths.push(file.to_path_buf());
+		let dirty_files: Vec<DirtyFileEdits<'_>> = dirty_by_file.into_iter().collect();
+		let batches = run_parallel_chunks(&dirty_files, workers, |chunk, base, first_error| {
+			let mut out = Vec::with_capacity(chunk.len());
+			let mut local_count = 0usize;
+			for (offset, (file, pending_edits)) in chunk.iter().enumerate() {
+				let idx = base + offset;
+				if idx >= first_error.load(Ordering::Relaxed) {
+					break;
+				}
+				match process_dirty_file(
+					file,
+					pending_edits,
+					padded_store,
+					retained,
+					write_to_disk,
+					pid,
+				) {
+					Ok(Some((path, content, count))) => {
+						local_count += count;
+						out.push((path, content));
+					}
+					Ok(None) => {}
+					Err(err) => {
+						first_error.fetch_min(idx, Ordering::Relaxed);
+						return Err(err);
 					}
 				}
 			}
-		} else {
-			let mut groups: Vec<Vec<DirtyFileEdits<'_>>> = by_dir.into_values().collect();
-			groups.sort_unstable_by_key(|group| Reverse(group.len()));
-			let next_group = std::sync::atomic::AtomicUsize::new(0);
-			let aborted = std::sync::atomic::AtomicBool::new(false);
+			Ok((out, local_count))
+		})?;
 
-			let results: Vec<MdtResult<(Vec<PathBuf>, usize)>> = std::thread::scope(|thread_scope| {
-				let groups = &groups;
-				let next_group = &next_group;
-				let aborted = &aborted;
-
-				let run_worker = || -> MdtResult<(Vec<PathBuf>, usize)> {
-					let mut local_paths = Vec::new();
-					let mut local_count = 0usize;
-					loop {
-						if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-							return Ok((local_paths, local_count));
-						}
-						let idx = next_group.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						let Some(group) = groups.get(idx) else {
-							return Ok((local_paths, local_count));
-						};
-						for (file, pending_edits) in group {
-							match splice_and_write_file(
-								file,
-								pending_edits,
-								padded_store,
-								retained,
-								pid,
-							) {
-								Ok(Some(count)) => {
-									local_count += count;
-									local_paths.push(file.to_path_buf());
-								}
-								Ok(None) => {}
-								Err(err) => {
-									aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-									return Err(err);
-								}
-							}
-						}
-					}
-				};
-
-				let handles: Vec<_> = (1..workers).map(|_| thread_scope.spawn(run_worker)).collect();
-				let mut out = Vec::with_capacity(workers);
-				out.push(run_worker());
-				for handle in handles {
-					out.push(
-						handle
-							.join()
-							.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
-					);
+		for (entries, count) in batches {
+			updated_count += count;
+			for (path, content) in entries {
+				if let Some(content) = content {
+					file_contents.insert(path, content);
+				} else {
+					updated_paths.push(path);
 				}
-				out
-			});
-
-			for batch in results {
-				let (paths, count) = batch?;
-				updated_count += count;
-				updated_paths.extend(paths);
 			}
 		}
 	}
 
 	if ctx.format.tables || ctx.format.trailing_whitespace {
-		let mut provider_files: HashMap<PathBuf, String> = HashMap::new();
-		apply_provider_table_updates(ctx, &mut provider_files, &mut updated_count)?;
-		for (path, content) in provider_files {
-			let (known_mode, known_not_symlink) = match retained.get(&path) {
-				Some(ret) => (ret.mode, !ret.is_symlink),
-				None => (None, false),
-			};
-			write_file_atomically_known(&path, &content, pid, known_mode, known_not_symlink)?;
-			if !updated_paths.contains(&path) {
-				updated_paths.push(path);
+		if write_to_disk {
+			let mut provider_files: HashMap<PathBuf, String> = HashMap::new();
+			apply_provider_table_updates(ctx, &mut provider_files, &mut updated_count)?;
+			for (path, content) in provider_files {
+				let (known_mode, known_not_symlink) =
+					retained_write_hints(retained.and_then(|map| map.get(&path)));
+				write_file_atomically_known(&path, &content, pid, known_mode, known_not_symlink)?;
+				if !updated_paths.contains(&path) {
+					updated_paths.push(path);
+				}
 			}
+		} else {
+			apply_provider_table_updates(ctx, &mut file_contents, &mut updated_count)?;
 		}
 	}
 
-	Ok(UpdateSummary {
+	Ok(NoFormatterUpdateBatch {
+		file_contents,
 		updated_paths,
 		updated_count,
 		render_errors,
 		warnings,
 	})
-}
-
-fn splice_and_write_file(
-	file: &Path,
-	pending_edits: &[(&ConsumerEntry, ExpectedRef)],
-	padded_store: &[String],
-	retained: &HashMap<PathBuf, RetainedFile>,
-	pid: u32,
-) -> MdtResult<Option<usize>> {
-	let ret = retained.get(file);
-	let Some((content, count)) = splice_file_updates_slice(file, pending_edits, padded_store, ret)?
-	else {
-		return Ok(None);
-	};
-	let (known_mode, known_not_symlink) = match ret {
-		Some(ret) => (ret.mode, !ret.is_symlink),
-		None => (None, false),
-	};
-	write_file_atomically_known(file, &content, pid, known_mode, known_not_symlink)?;
-	Ok(Some(count))
 }
 
 fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResult> {
@@ -1618,7 +1744,7 @@ fn check_project_without_formatters(ctx: &ProjectContext) -> MdtResult<CheckResu
 /// Splice `(start, end, replacement)` byte ranges into `original` in a single
 /// forward pass, returning the spliced text and number of applied ranges.
 fn splice_ranges(original: &str, edits: &mut [(usize, usize, &str)]) -> (String, usize) {
-	edits.sort_by_key(|&(start, _, _)| start);
+	edits.sort_unstable_by_key(|&(start, _, _)| start);
 
 	let delta_est: isize = edits
 		.iter()
@@ -1730,129 +1856,26 @@ fn collect_dirty_consumer_edits<'a>(
 	Ok((render_cache, dirty_by_file, render_errors, warnings))
 }
 
-fn compute_updates_without_formatters(
-	ctx: &ProjectContext,
-	scope: &UpdateScope,
-) -> MdtResult<UpdateResult> {
-	let mut file_contents: HashMap<PathBuf, String> = HashMap::new();
-	let mut updated_count = 0;
-	let (render_cache, dirty_by_file, render_errors, warnings) =
-		collect_dirty_consumer_edits(ctx, scope, None)?;
-	let padded_store = &render_cache.padded_store;
-
-	let dirty_files: Vec<DirtyFileEdits<'_>> = dirty_by_file.into_iter().collect();
-
-	let workers = if dirty_files.len() < 12 {
-		1
-	} else {
-		crate::project::cached_parallelism().min(dirty_files.len() / 4)
-	};
-
-	if workers <= 1 {
-		for (file, pending_edits) in dirty_files {
-			if let Some((content, count)) =
-				splice_file_updates_slice(file, &pending_edits, padded_store, None)?
-			{
-				updated_count += count;
-				file_contents.insert(file.to_path_buf(), content);
-			}
-		}
-	} else {
-		let chunk_size = dirty_files.len().div_ceil(workers);
-		let mut chunks: Vec<Vec<DirtyFileEdits<'_>>> = Vec::with_capacity(workers);
-		let mut iter = dirty_files.into_iter();
-		loop {
-			let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
-			if chunk.is_empty() {
-				break;
-			}
-			chunks.push(chunk);
-		}
-
-		let results: Vec<MdtResult<Vec<(PathBuf, String, usize)>>> =
-			std::thread::scope(|thread_scope| {
-				let mut iter = chunks.into_iter();
-				let first = iter.next();
-				let handles: Vec<_> = iter
-					.map(|chunk| {
-						thread_scope.spawn(move || {
-							let mut out = Vec::with_capacity(chunk.len());
-							for (file, edits) in chunk {
-								if let Some((content, count)) =
-									splice_file_updates_slice(file, &edits, padded_store, None)?
-								{
-									out.push((file.to_path_buf(), content, count));
-								}
-							}
-							Ok(out)
-						})
-					})
-					.collect();
-
-				let mut all = Vec::with_capacity(handles.len() + 1);
-				if let Some(chunk) = first {
-					let res = (|| -> MdtResult<Vec<(PathBuf, String, usize)>> {
-						let mut out = Vec::with_capacity(chunk.len());
-						for (file, edits) in chunk {
-							if let Some((content, count)) =
-								splice_file_updates_slice(file, &edits, padded_store, None)?
-							{
-								out.push((file.to_path_buf(), content, count));
-							}
-						}
-						Ok(out)
-					})();
-					all.push(res);
-				}
-				for handle in handles {
-					all.push(
-						handle
-							.join()
-							.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
-					);
-				}
-				all
-			});
-
-		for batch in results {
-			for (path, content, count) in batch? {
-				updated_count += count;
-				file_contents.insert(path, content);
-			}
-		}
-	}
-
-	apply_provider_table_updates(ctx, &mut file_contents, &mut updated_count)?;
-
-	Ok(UpdateResult {
-		updated_files: file_contents,
-		updated_count,
-		render_errors,
-		warnings,
-	})
-}
-
-fn group_consumers_by_file(consumers: &[ConsumerEntry]) -> HashMap<&Path, Vec<&ConsumerEntry>> {
-	let mut grouped: HashMap<&Path, Vec<&ConsumerEntry>> = HashMap::new();
+fn group_consumers_by_file<'a>(
+	consumers: &'a [ConsumerEntry],
+	scope: Option<&UpdateScope>,
+) -> HashMap<&'a Path, Vec<&'a ConsumerEntry>> {
+	let mut grouped: HashMap<&'a Path, Vec<&'a ConsumerEntry>> = HashMap::new();
 
 	for consumer in consumers {
-		grouped
-			.entry(consumer.file.as_path())
-			.or_default()
-			.push(consumer);
+		if scope.is_none_or(|s| s.matches(consumer)) {
+			grouped
+				.entry(consumer.file.as_path())
+				.or_default()
+				.push(consumer);
+		}
 	}
 
 	grouped
 }
 
 fn sort_consumers_in_file(mut consumers: Vec<&ConsumerEntry>) -> Vec<&ConsumerEntry> {
-	consumers.sort_by(|a, b| {
-		a.block
-			.opening
-			.start
-			.offset
-			.cmp(&b.block.opening.start.offset)
-	});
+	consumers.sort_unstable_by_key(|consumer| consumer.block.opening.start.offset);
 	consumers
 }
 
@@ -1918,26 +1941,29 @@ fn apply_provider_table_updates(
 	file_contents: &mut HashMap<PathBuf, String>,
 	updated_count: &mut usize,
 ) -> MdtResult<()> {
-	let mut updates_by_file: HashMap<PathBuf, Vec<(&ProviderEntry, String)>> = HashMap::new();
-
-	for (_, provider, normalized) in unnormalized_providers(ctx) {
-		updates_by_file
-			.entry(provider.file.clone())
-			.or_default()
-			.push((provider, normalized));
+	let unnormalized = unnormalized_providers(ctx);
+	if unnormalized.is_empty() {
+		return Ok(());
 	}
 
-	for (file, updates) in updates_by_file {
-		let raw = std::fs::read_to_string(&file)?;
-		let base = match file_contents.remove(&file) {
-			Some(candidate) => normalize_line_endings(&candidate),
-			None => normalize_line_endings(&raw),
+	let mut by_file: HashMap<&Path, Vec<usize>> = HashMap::new();
+	for (idx, (_, provider, _)) in unnormalized.iter().enumerate() {
+		by_file.entry(provider.file.as_path()).or_default().push(idx);
+	}
+
+	for (file, indices) in by_file {
+		let raw = std::fs::read_to_string(file)?;
+		let removed = file_contents.remove(file);
+		let base = match removed.as_deref() {
+			Some(candidate) => normalize_line_endings_cow(candidate),
+			None => normalize_line_endings_cow(&raw),
 		};
 		let (blocks, _) = parse_with_diagnostics(&base);
 
-		let mut ranges: Vec<(usize, usize, &str)> = updates
+		let mut ranges: Vec<(usize, usize, &str)> = indices
 			.iter()
-			.filter_map(|(provider, normalized)| {
+			.filter_map(|&idx| {
+				let (_, provider, normalized) = &unnormalized[idx];
 				let block = blocks.iter().find(|block| {
 					matches!(block.r#type, BlockType::Provider)
 						&& block.name == provider.block.name
@@ -1951,7 +1977,7 @@ fn apply_provider_table_updates(
 			.collect();
 
 		let (spliced, changed) = if ranges.is_empty() {
-			(base, 0)
+			(base.into_owned(), 0)
 		} else {
 			splice_ranges(&base, &mut ranges)
 		};
@@ -1961,7 +1987,7 @@ fn apply_provider_table_updates(
 			Cow::Borrowed(_) => spliced,
 			Cow::Owned(restored) => restored,
 		};
-		file_contents.insert(file, restored);
+		file_contents.insert(file.to_path_buf(), restored);
 	}
 
 	Ok(())
@@ -2052,6 +2078,20 @@ fn shell_variable_reference(name: &str) -> String {
 
 #[cold]
 #[inline(never)]
+fn formatter_error(root: &Path, file: &Path, command: &str, reason: String) -> MdtError {
+	MdtError::Formatter {
+		file: file
+			.strip_prefix(root)
+			.unwrap_or(file)
+			.display()
+			.to_string(),
+		command: command.to_string(),
+		reason,
+	}
+}
+
+#[cold]
+#[inline(never)]
 fn run_formatter_command(
 	ctx: &ProjectContext,
 	file: &Path,
@@ -2062,24 +2102,23 @@ fn run_formatter_command(
 	let interpolated = match &entry.interpolated {
 		Ok(interpolated) => interpolated.as_str(),
 		Err(reason) => {
-			return Err(MdtError::Formatter {
-				file: relative_file.display().to_string(),
-				command: entry.command.clone(),
-				reason: reason.clone(),
-			});
+			return Err(formatter_error(
+				&ctx.root,
+				file,
+				&entry.command,
+				reason.clone(),
+			));
 		}
 	};
-	let mut command_builder = if cfg!(windows) {
-		let mut command_builder = Command::new("cmd");
-		command_builder.arg("/C").arg(interpolated);
-		command_builder
+	let (shell, flag) = if cfg!(windows) {
+		("cmd", "/C")
 	} else {
-		let mut command_builder = Command::new("sh");
-		command_builder.arg("-c").arg(interpolated);
-		command_builder
+		("sh", "-c")
 	};
 
-	let mut child = command_builder
+	let mut child = Command::new(shell)
+		.arg(flag)
+		.arg(interpolated)
 		.current_dir(&ctx.root)
 		.env(FORMATTER_FILE_PATH_ENV, file)
 		.env(FORMATTER_RELATIVE_FILE_PATH_ENV, relative_file)
@@ -2115,21 +2154,14 @@ fn run_formatter_command(
 	if !output.status.success() {
 		let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 		let reason = if stderr.is_empty() {
-			format!(
-				"command exited with status {}",
-				output
-					.status
-					.code()
-					.map_or_else(|| "unknown".to_string(), |code| code.to_string())
-			)
+			match output.status.code() {
+				Some(code) => format!("command exited with status {code}"),
+				None => "command exited with status unknown".to_string(),
+			}
 		} else {
 			stderr
 		};
-		return Err(MdtError::Formatter {
-			file: relative_file.display().to_string(),
-			command: interpolated.to_string(),
-			reason,
-		});
+		return Err(formatter_error(&ctx.root, file, interpolated, reason));
 	}
 
 	Ok(normalize_line_endings(&String::from_utf8_lossy(
@@ -2140,6 +2172,8 @@ fn run_formatter_command(
 /// Directly substitute the three supported formatter placeholders
 /// (`{{ filePath }}`, `{{ relativeFilePath }}`, `{{ rootDirectory }}`) with
 /// shell environment-variable references.
+#[cold]
+#[inline(never)]
 fn interpolate_formatter_command(command: &str) -> Result<String, String> {
 	if !has_template_syntax(command) {
 		return Ok(command.to_string());
@@ -2190,6 +2224,8 @@ fn interpolate_formatter_command(command: &str) -> Result<String, String> {
 	Ok(out)
 }
 
+#[cold]
+#[inline(never)]
 fn parse_candidate_consumer_contents(
 	ctx: &ProjectContext,
 	file: &Path,
@@ -2204,7 +2240,7 @@ fn parse_candidate_consumer_contents(
 		.iter()
 		.map(|consumer| consumer.block.name.as_str())
 		.collect();
-	let normalized = normalize_line_endings(content);
+	let normalized = normalize_line_endings_cow(content);
 	let (blocks, _) = if is_markdown_path(file) {
 		parse_with_diagnostics(&normalized)
 	} else {
@@ -2221,22 +2257,69 @@ fn parse_candidate_consumer_contents(
 		.collect();
 
 	if consumer_contents.len() != expected_consumer_count {
-		return Err(MdtError::Formatter {
-			file: file
-				.strip_prefix(&ctx.root)
-				.unwrap_or(file)
-				.display()
-				.to_string(),
-			command: formatter_commands.join(" && "),
-			reason: format!(
-				"formatter pipeline changed the number of consumer blocks from {} to {}",
-				expected_consumer_count,
+		return Err(formatter_error(
+			&ctx.root,
+			file,
+			&formatter_commands.join(" && "),
+			format!(
+				"formatter pipeline changed the number of consumer blocks from \
+				 {expected_consumer_count} to {}",
 				consumer_contents.len()
 			),
-		});
+		));
 	}
 
 	Ok(consumer_contents)
+}
+
+#[cold]
+#[inline(never)]
+fn check_provider_template_warning(
+	ctx: &ProjectContext,
+	name: &str,
+	provider: &ProviderEntry,
+) -> Option<TemplateWarning> {
+	let ns_cfg = provider
+		.namespace
+		.as_deref()
+		.and_then(|ns| ctx.namespace_contexts.get(ns));
+	let allowlist = ns_cfg.and_then(|cfg| cfg.data_allowlist.as_deref());
+	let has_allowed_project_data = match allowlist {
+		Some(allow) => allow.iter().any(|key| ctx.data.contains_key(key)),
+		None => !ctx.data.is_empty(),
+	};
+	let has_ns_vars = ns_cfg.is_some_and(|cfg| !cfg.vars.is_empty());
+	let template_rendered =
+		has_allowed_project_data || has_ns_vars || !provider.block.arguments.is_empty();
+
+	let undefined: Vec<String> = undeclared_variables(&provider.content)
+		.unwrap_or_default()
+		.into_iter()
+		.filter(|var| {
+			if !template_rendered {
+				return var.contains('.');
+			}
+			let root_var = var.split('.').next().unwrap_or(var);
+			let in_ns_vars = ns_cfg.is_some_and(|cfg| cfg.vars.contains_key(root_var));
+			let in_project_data = ctx.data.contains_key(root_var)
+				&& allowlist.is_none_or(|allow| allow.iter().any(|key| key == root_var));
+			let in_args = provider
+				.block
+				.arguments
+				.iter()
+				.any(|param| param == root_var);
+			!in_ns_vars && !in_project_data && !in_args
+		})
+		.collect();
+
+	(!undefined.is_empty()).then(|| {
+		TemplateWarning {
+			provider_file: provider.file.clone(),
+			block_name: name.to_string(),
+			undefined_variables: undefined,
+			template_rendered,
+		}
+	})
 }
 
 /// Collect warnings about undefined template variables across provider blocks
@@ -2263,7 +2346,6 @@ fn collect_template_warnings(
 		}
 
 		let name = consumer.block.name.as_str();
-
 		if !checked_providers.insert(name) {
 			continue;
 		}
@@ -2273,57 +2355,10 @@ fn collect_template_warnings(
 		};
 		checked_found += 1;
 
-		if !has_template_syntax(&provider.content) {
-			if checked_found == provider_count {
-				break;
+		if has_template_syntax(&provider.content) {
+			if let Some(warning) = check_provider_template_warning(ctx, name, provider) {
+				warnings.push(warning);
 			}
-			continue;
-		}
-
-		let ns_cfg = provider
-			.namespace
-			.as_deref()
-			.and_then(|ns| ctx.namespace_contexts.get(ns));
-		let has_allowed_project_data = match ns_cfg.and_then(|cfg| cfg.data_allowlist.as_deref()) {
-			Some(allowlist) => allowlist.iter().any(|key| ctx.data.contains_key(key)),
-			None => !ctx.data.is_empty(),
-		};
-		let has_ns_vars = ns_cfg.is_some_and(|cfg| !cfg.vars.is_empty());
-		let template_rendered =
-			has_allowed_project_data || has_ns_vars || !provider.block.arguments.is_empty();
-
-		let is_undefined = |var: &str| -> bool {
-			if template_rendered {
-				let root_var = var.split('.').next().unwrap_or(var);
-				let in_ns_vars = ns_cfg.is_some_and(|cfg| cfg.vars.contains_key(root_var));
-				let in_project_data = ctx.data.contains_key(root_var)
-					&& ns_cfg
-						.and_then(|cfg| cfg.data_allowlist.as_deref())
-						.is_none_or(|allow| allow.iter().any(|key| key == root_var));
-				let in_args = provider
-					.block
-					.arguments
-					.iter()
-					.any(|param| param == root_var);
-				!in_ns_vars && !in_project_data && !in_args
-			} else {
-				var.contains('.')
-			}
-		};
-
-		let undefined: Vec<String> = undeclared_variables(&provider.content)
-			.unwrap_or_default()
-			.into_iter()
-			.filter(|var| is_undefined(var))
-			.collect();
-
-		if !undefined.is_empty() {
-			warnings.push(TemplateWarning {
-				provider_file: provider.file.clone(),
-				block_name: name.to_string(),
-				undefined_variables: undefined,
-				template_rendered,
-			});
 		}
 
 		if checked_found == provider_count {
@@ -2336,31 +2371,14 @@ fn collect_template_warnings(
 
 /// Write the updated contents back to disk.
 ///
-/// When multiple directories have updated files, writes are partitioned by
-/// parent directory across workers so distinct directories write concurrently
-/// while files within the same directory remain strictly serialized (avoiding
-/// parent directory inode `i_rwsem` contention on Linux).
+/// When writing 16 or more files, writes are parallelized across
+/// `std::thread::scope` workers with unique per-write temporary filenames and
+/// deterministic first-error reporting by index order.
 pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
 	crate::mdt_debug!("write_updates file_count={}", updates.updated_files.len());
 	let pid = std::process::id();
-	if updates.updated_files.len() < 8 {
-		for (path, content) in &updates.updated_files {
-			crate::mdt_trace!("writing updated file path={}", path.display());
-			write_file_atomically(path, content, pid)?;
-		}
-		return Ok(());
-	}
+	let workers = parallel_worker_count(updates.updated_files.len());
 
-	let mut by_dir: HashMap<&Path, Vec<(&Path, &str)>> = HashMap::new();
-	for (path, content) in &updates.updated_files {
-		let parent = path.parent().unwrap_or_else(|| Path::new(""));
-		by_dir
-			.entry(parent)
-			.or_default()
-			.push((path.as_path(), content.as_str()));
-	}
-
-	let workers = crate::project::cached_parallelism().min(by_dir.len());
 	if workers <= 1 {
 		for (path, content) in &updates.updated_files {
 			crate::mdt_trace!("writing updated file path={}", path.display());
@@ -2369,60 +2387,109 @@ pub fn write_updates(updates: &UpdateResult) -> MdtResult<()> {
 		return Ok(());
 	}
 
-	let mut groups: Vec<Vec<(&Path, &str)>> = by_dir.into_values().collect();
-	groups.sort_unstable_by_key(|group| Reverse(group.len()));
-	let next_group = std::sync::atomic::AtomicUsize::new(0);
-	let aborted = std::sync::atomic::AtomicBool::new(false);
+	let files: Vec<(&Path, &str)> = updates
+		.updated_files
+		.iter()
+		.map(|(path, content)| (path.as_path(), content.as_str()))
+		.collect();
 
-	let run_worker = || -> MdtResult<()> {
-		loop {
-			if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-				return Ok(());
+	run_parallel_chunks(&files, workers, |chunk, base, first_error| {
+		for (offset, &(path, content)) in chunk.iter().enumerate() {
+			let idx = base + offset;
+			if idx >= first_error.load(Ordering::Relaxed) {
+				break;
 			}
-			let idx = next_group.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			let Some(group) = groups.get(idx) else {
-				return Ok(());
-			};
-			for &(path, content) in group {
-				crate::mdt_trace!("writing updated file path={}", path.display());
-				if let Err(err) = write_file_atomically(path, content, pid) {
-					aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-					return Err(err);
-				}
+			crate::mdt_trace!("writing updated file path={}", path.display());
+			if let Err(err) = write_file_atomically(path, content, pid) {
+				first_error.fetch_min(idx, Ordering::Relaxed);
+				return Err(err);
 			}
 		}
-	};
-
-	let results: Vec<MdtResult<()>> = std::thread::scope(|scope| {
-		let handles: Vec<_> = (1..workers).map(|_| scope.spawn(run_worker)).collect();
-		let mut out = Vec::with_capacity(workers);
-		out.push(run_worker());
-		for handle in handles {
-			out.push(
-				handle
-					.join()
-					.unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
-			);
-		}
-		out
-	});
-
-	for result in results {
-		result?;
-	}
+		Ok(())
+	})?;
 
 	Ok(())
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn resolve_write_target(
+	path: &Path,
+	known_mode: Option<u32>,
+	known_not_symlink: bool,
+) -> (Cow<'_, Path>, Option<u32>) {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	if known_not_symlink && known_mode.is_some() {
+		return (Cow::Borrowed(path), known_mode);
+	}
+
+	match std::fs::symlink_metadata(path) {
+		Ok(metadata) if metadata.file_type().is_symlink() => {
+			let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+			let mode = std::fs::symlink_metadata(&resolved)
+				.ok()
+				.map(|m| m.permissions().mode());
+			(Cow::Owned(resolved), mode)
+		}
+		Ok(metadata) => (Cow::Borrowed(path), Some(metadata.permissions().mode())),
+		Err(_) => (Cow::Borrowed(path), None),
+	}
+}
+
+#[cfg(not(unix))]
+fn resolve_write_target(
+	path: &Path,
+	_known_mode: Option<u32>,
+	known_not_symlink: bool,
+) -> (Cow<'_, Path>, Option<u32>) {
+	if known_not_symlink {
+		return (Cow::Borrowed(path), None);
+	}
+
+	match std::fs::symlink_metadata(path) {
+		Ok(metadata) if metadata.file_type().is_symlink() => {
+			let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+			(Cow::Owned(resolved), None)
+		}
+		_ => (Cow::Borrowed(path), None),
+	}
+}
+
+fn write_temp_file(path: &Path, content: &str, mode: Option<u32>) -> std::io::Result<()> {
+	// Created with the original's permission bits where the platform
+	// supports it, so an executable or read-only file keeps its mode without
+	// a second chmod round-trip.
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		let mut options = std::fs::File::options();
+		options.write(true).create(true).truncate(true);
+		if let Some(mode) = mode {
+			options.mode(mode & 0o7777);
+		}
+		let mut file = options.open(path)?;
+		file.write_all(content.as_bytes())
+	}
+
+	#[cfg(not(unix))]
+	{
+		let _ = mode;
+		std::fs::write(path, content)
+	}
 }
 
 /// Replace `path` with `content` without ever leaving a truncated file.
 ///
 /// The content goes to a hidden sibling temporary file (named with the process
-/// id so concurrent mdt runs cannot collide) which then atomically replaces
-/// the original via rename. An interrupted update — a crash, a signal, a full
-/// disk mid-write — leaves the original file untouched instead of a
-/// half-written one; the rename itself is atomic on every supported platform.
-/// A writer whose destination is a symlink writes through to the resolved
-/// file, matching `fs::write` semantics.
+/// id and an atomic sequence counter so concurrent mdt runs and worker threads
+/// cannot collide) which then atomically replaces the original via rename. An
+/// interrupted update — a crash, a signal, a full disk mid-write — leaves the
+/// original file untouched instead of a half-written one; the rename itself is
+/// atomic on every supported platform. A writer whose destination is a symlink
+/// writes through to the resolved file, matching `fs::write` semantics.
 fn write_file_atomically(path: &Path, content: &str, pid: u32) -> MdtResult<()> {
 	write_file_atomically_known(path, content, pid, None, false)
 }
@@ -2436,85 +2503,17 @@ fn write_file_atomically_known(
 	known_mode: Option<u32>,
 	known_not_symlink: bool,
 ) -> MdtResult<()> {
-	// One `lstat` decides the destination and preserves permissions: a
-	// symlink writes through to the resolved file (matching `fs::write`), a
-	// regular file reuses the same metadata for the permission carry-over,
-	// and a missing path means a new file. When the caller already proved
-	// `path` is not a symlink and supplied its permission mode from scanning,
-	// skip the redundant `lstat` completely.
-	#[cfg(unix)]
-	let (destination, mode): (Cow<'_, Path>, Option<u32>) = if known_not_symlink
-		&& known_mode.is_some()
-	{
-		(Cow::Borrowed(path), known_mode)
-	} else {
-		use std::os::unix::fs::PermissionsExt as _;
-
-		match std::fs::symlink_metadata(path) {
-			Ok(metadata) if metadata.file_type().is_symlink() => {
-				let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-				let mode = std::fs::symlink_metadata(&resolved)
-					.ok()
-					.map(|m| m.permissions().mode());
-				(Cow::Owned(resolved), mode)
-			}
-			Ok(metadata) => (Cow::Borrowed(path), Some(metadata.permissions().mode())),
-			Err(_) => (Cow::Borrowed(path), None),
-		}
-	};
-
-	#[cfg(not(unix))]
-	let destination: Cow<'_, Path> = {
-		let _ = known_mode;
-		if known_not_symlink {
-			Cow::Borrowed(path)
-		} else {
-			match std::fs::symlink_metadata(path) {
-				Ok(metadata) if metadata.file_type().is_symlink() => {
-					let resolved =
-						std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-					Cow::Owned(resolved)
-				}
-				_ => Cow::Borrowed(path),
-			}
-		}
-	};
-
+	let (destination, mode) = resolve_write_target(path, known_mode, known_not_symlink);
 	let file_name = destination
 		.file_name()
 		.unwrap_or_default()
 		.to_string_lossy();
-	let temporary = destination.with_file_name(format!(".{file_name}.{pid}.tmp"));
+	let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+	let temporary = destination.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
 
-	// Created with the original's permission bits where the platform
-	// supports it, so an executable or read-only file keeps its mode without
-	// a second chmod round-trip.
-	let write_result = (|| -> std::io::Result<()> {
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::OpenOptionsExt as _;
-
-			let mut options = std::fs::File::options();
-			options.write(true).create(true).truncate(true);
-			if let Some(mode) = mode {
-				options.mode(mode & 0o7777);
-			}
-			let mut file = options.open(&temporary)?;
-			file.write_all(content.as_bytes())
-		}
-
-		#[cfg(not(unix))]
-		{
-			std::fs::write(&temporary, content)
-		}
-	})();
-
-	if let Err(error) = write_result {
-		let _ = std::fs::remove_file(&temporary);
-		return Err(error.into());
-	}
-
-	if let Err(error) = std::fs::rename(&temporary, &destination) {
+	let result = write_temp_file(&temporary, content, mode)
+		.and_then(|()| std::fs::rename(&temporary, &destination));
+	if let Err(error) = result {
 		let _ = std::fs::remove_file(&temporary);
 		return Err(error.into());
 	}
@@ -2569,161 +2568,135 @@ pub fn apply_transformers_with_data(
 	apply_transformers_cow(content, transformers, data, None).into_owned()
 }
 
+fn wrap_cow<'a>(content: &'a str, before: &str, after: &str) -> Cow<'a, str> {
+	if before.is_empty() && after.is_empty() {
+		return Cow::Borrowed(content);
+	}
+	let mut out = String::with_capacity(before.len() + content.len() + after.len());
+	out.push_str(before);
+	out.push_str(content);
+	out.push_str(after);
+	Cow::Owned(out)
+}
+
+fn apply_line_affix(content: &str, affix: &str, empty_affix: &str, is_suffix: bool) -> String {
+	let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
+	let mut out = String::with_capacity(content.len() + line_est * affix.len());
+	for (i, line) in content.lines().enumerate() {
+		if i > 0 {
+			out.push('\n');
+		}
+		if line.is_empty() {
+			out.push_str(empty_affix);
+		} else if is_suffix {
+			out.push_str(line);
+			out.push_str(affix);
+		} else {
+			out.push_str(affix);
+			out.push_str(line);
+		}
+	}
+	out
+}
+
+fn push_backticks(out: &mut String, count: usize) {
+	for _ in 0..count {
+		out.push('`');
+	}
+}
+
+#[inline(never)]
+fn apply_code_block(content: &str, lang: &str) -> String {
+	// A fence closes at the first backtick run at least as long as the
+	// opener, so the fence must outrun any run inside the content.
+	let fence_len = longest_backtick_run(content).max(2) + 1;
+	let mut out = String::with_capacity(fence_len * 2 + lang.len() + content.len() + 2);
+	push_backticks(&mut out, fence_len);
+	out.push_str(lang);
+	out.push('\n');
+	out.push_str(content);
+	out.push('\n');
+	push_backticks(&mut out, fence_len);
+	out
+}
+
+#[inline(never)]
+fn apply_code_span(content: &str) -> String {
+	// CommonMark code spans close at the first backtick run of the same
+	// length, and strip one space of padding when both ends have one.
+	let delim_len = shortest_absent_backtick_run(content);
+	let pad_space = content.starts_with('`') || content.ends_with('`');
+	let mut out = String::with_capacity(delim_len * 2 + content.len() + usize::from(pad_space) * 2);
+	push_backticks(&mut out, delim_len);
+	if pad_space {
+		out.push(' ');
+	}
+	out.push_str(content);
+	if pad_space {
+		out.push(' ');
+	}
+	push_backticks(&mut out, delim_len);
+	out
+}
+
 fn apply_transformer_cow<'a>(
 	content: &'a str,
 	transformer: &Transformer,
 	data: Option<&HashMap<String, serde_json::Value>>,
 	overlay: Option<(&[String], &[String])>,
 ) -> Cow<'a, str> {
+	let args = &transformer.args;
 	match transformer.r#type {
 		TransformerType::Trim => Cow::Borrowed(content.trim()),
 		TransformerType::TrimStart => Cow::Borrowed(content.trim_start()),
 		TransformerType::TrimEnd => Cow::Borrowed(content.trim_end()),
-		TransformerType::Indent => {
-			let indent_str = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			let include_empty = get_bool_arg(&transformer.args, 1).unwrap_or(false);
-			let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
-			let mut out = String::with_capacity(content.len() + line_est * indent_str.len());
-			for (i, line) in content.lines().enumerate() {
-				if i > 0 {
-					out.push('\n');
-				}
-				if !line.is_empty() || include_empty {
-					out.push_str(&indent_str);
-					out.push_str(line);
-				}
-			}
-			Cow::Owned(out)
-		}
-		TransformerType::Prefix => {
-			let prefix = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			if prefix.is_empty() {
-				return Cow::Borrowed(content);
-			}
-			let mut out = String::with_capacity(prefix.len() + content.len());
-			out.push_str(&prefix);
-			out.push_str(content);
-			Cow::Owned(out)
-		}
+		TransformerType::Prefix => wrap_cow(content, &string_arg(args, 0), ""),
+		TransformerType::Suffix => wrap_cow(content, "", &string_arg(args, 0)),
 		TransformerType::Wrap => {
-			let wrapper = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			if wrapper.is_empty() {
-				return Cow::Borrowed(content);
-			}
-			let mut out = String::with_capacity(wrapper.len() * 2 + content.len());
-			out.push_str(&wrapper);
-			out.push_str(content);
-			out.push_str(&wrapper);
-			Cow::Owned(out)
+			let wrapper = string_arg(args, 0);
+			wrap_cow(content, &wrapper, &wrapper)
 		}
-		TransformerType::CodeBlock => {
-			let lang = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			// A fence closes at the first backtick run at least as long as the
-			// opener, so the fence must outrun any run inside the content.
-			let fence_len = longest_backtick_run(content).max(2) + 1;
-			let mut out = String::with_capacity(fence_len * 2 + lang.len() + content.len() + 2);
-			for _ in 0..fence_len {
-				out.push('`');
-			}
-			out.push_str(&lang);
-			out.push('\n');
-			out.push_str(content);
-			out.push('\n');
-			for _ in 0..fence_len {
-				out.push('`');
-			}
-			Cow::Owned(out)
-		}
-		TransformerType::Code => {
-			// CommonMark code spans close at the first backtick run of the same
-			// length, and strip one space of padding when both ends have one.
-			let delim_len = shortest_absent_backtick_run(content);
-			let pad_space = content.starts_with('`') || content.ends_with('`');
-			let mut out =
-				String::with_capacity(delim_len * 2 + content.len() + usize::from(pad_space) * 2);
-			for _ in 0..delim_len {
-				out.push('`');
-			}
-			if pad_space {
-				out.push(' ');
-			}
-			out.push_str(content);
-			if pad_space {
-				out.push(' ');
-			}
-			for _ in 0..delim_len {
-				out.push('`');
-			}
-			Cow::Owned(out)
-		}
-		TransformerType::Replace => {
-			let search = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			if search.is_empty() {
-				// `str::replace` with an empty pattern inserts the replacement
-				// between every character, which is never what a template means.
-				return Cow::Borrowed(content);
-			}
-
-			let replacement = get_string_arg(&transformer.args, 1).unwrap_or_default();
-			if !content.contains(search.as_ref()) {
-				return Cow::Borrowed(content);
-			}
-			Cow::Owned(content.replace(search.as_ref(), replacement.as_ref()))
-		}
-		TransformerType::Suffix => {
-			let suffix = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			if suffix.is_empty() {
-				return Cow::Borrowed(content);
-			}
-			let mut out = String::with_capacity(content.len() + suffix.len());
-			out.push_str(content);
-			out.push_str(&suffix);
-			Cow::Owned(out)
+		TransformerType::Indent => {
+			let indent = string_arg(args, 0);
+			let empty = if bool_arg(args, 1) {
+				indent.as_ref()
+			} else {
+				""
+			};
+			Cow::Owned(apply_line_affix(content, &indent, empty, false))
 		}
 		TransformerType::LinePrefix => {
-			let prefix = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			let include_empty = get_bool_arg(&transformer.args, 1).unwrap_or(false);
-			let trimmed_prefix = prefix.trim_end();
-			let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
-			let mut out = String::with_capacity(content.len() + line_est * prefix.len());
-			for (i, line) in content.lines().enumerate() {
-				if i > 0 {
-					out.push('\n');
-				}
-				if line.is_empty() {
-					if include_empty {
-						out.push_str(trimmed_prefix);
-					}
-				} else {
-					out.push_str(&prefix);
-					out.push_str(line);
-				}
-			}
-			Cow::Owned(out)
+			let prefix = string_arg(args, 0);
+			let empty = if bool_arg(args, 1) {
+				prefix.trim_end()
+			} else {
+				""
+			};
+			Cow::Owned(apply_line_affix(content, &prefix, empty, false))
 		}
 		TransformerType::LineSuffix => {
-			let suffix = get_string_arg(&transformer.args, 0).unwrap_or_default();
-			let include_empty = get_bool_arg(&transformer.args, 1).unwrap_or(false);
-			let trimmed_suffix = suffix.trim_start();
-			let line_est = memchr::memchr_iter(b'\n', content.as_bytes()).count() + 1;
-			let mut out = String::with_capacity(content.len() + line_est * suffix.len());
-			for (i, line) in content.lines().enumerate() {
-				if i > 0 {
-					out.push('\n');
-				}
-				if line.is_empty() {
-					if include_empty {
-						out.push_str(trimmed_suffix);
-					}
-				} else {
-					out.push_str(line);
-					out.push_str(&suffix);
-				}
+			let suffix = string_arg(args, 0);
+			let empty = if bool_arg(args, 1) {
+				suffix.trim_start()
+			} else {
+				""
+			};
+			Cow::Owned(apply_line_affix(content, &suffix, empty, true))
+		}
+		TransformerType::CodeBlock => Cow::Owned(apply_code_block(content, &string_arg(args, 0))),
+		TransformerType::Code => Cow::Owned(apply_code_span(content)),
+		TransformerType::Replace => {
+			let search = string_arg(args, 0);
+			// `str::replace` with an empty pattern inserts the replacement
+			// between every character, which is never what a template means.
+			if search.is_empty() || !content.contains(search.as_ref()) {
+				return Cow::Borrowed(content);
 			}
-			Cow::Owned(out)
+			let replacement = string_arg(args, 1);
+			Cow::Owned(content.replace(search.as_ref(), replacement.as_ref()))
 		}
 		TransformerType::If => {
-			let path = get_string_arg(&transformer.args, 0).unwrap_or_default();
+			let path = string_arg(args, 0);
 			if is_data_path_truthy(data, overlay, &path) {
 				Cow::Borrowed(content)
 			} else {
@@ -2988,22 +2961,20 @@ pub(crate) fn pad_content_with_config(
 	result
 }
 
-fn get_string_arg(args: &[Argument], index: usize) -> Option<Cow<'_, str>> {
-	args.get(index).map(|arg| {
-		match arg {
-			Argument::String(s) => Cow::Borrowed(s.as_str()),
-			Argument::Number(n) => Cow::Owned(n.to_string()),
-			Argument::Boolean(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
-		}
-	})
+fn string_arg(args: &[Argument], index: usize) -> Cow<'_, str> {
+	match args.get(index) {
+		Some(Argument::String(s)) => Cow::Borrowed(s.as_str()),
+		Some(Argument::Number(n)) => Cow::Owned(n.to_string()),
+		Some(Argument::Boolean(b)) => Cow::Borrowed(if *b { "true" } else { "false" }),
+		None => Cow::Borrowed(""),
+	}
 }
 
-fn get_bool_arg(args: &[Argument], index: usize) -> Option<bool> {
-	args.get(index).map(|arg| {
-		match arg {
-			Argument::Boolean(b) => *b,
-			Argument::String(s) => s == "true",
-			Argument::Number(n) => n.0 != 0.0,
-		}
-	})
+fn bool_arg(args: &[Argument], index: usize) -> bool {
+	match args.get(index) {
+		Some(Argument::Boolean(b)) => *b,
+		Some(Argument::String(s)) => s == "true",
+		Some(Argument::Number(n)) => n.0 != 0.0,
+		None => false,
+	}
 }

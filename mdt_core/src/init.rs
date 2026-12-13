@@ -6,6 +6,7 @@
 //! leaves the project passing `mdt check`.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -27,38 +28,39 @@ pub const SAMPLE_BLOCK_NAME: &str = "greeting";
 /// Where the sample provider is written, relative to the project root.
 pub const SAMPLE_TEMPLATE_PATH: &str = ".templates/template.t.md";
 
-/// Template locations from older mdt versions that also count as an
-/// existing sample.
-const LEGACY_TEMPLATE_PATHS: [&str; 2] = ["template.t.md", "templates/template.t.md"];
+const SAMPLE_PROVIDER_CONTENT: &str = "\n\nHello from mdt! This is a provider block.\n\n";
+const CACHE_IGNORE_BLOCK: &str = "# mdt cache\n.mdt/\n";
 
-/// An mdt tag for the sample block. Built at runtime so this source file
+/// Append an mdt tag for the sample block. Built at runtime so this source file
 /// never contains a literal tag, which mdt would scan as a live block.
-fn sample_tag(sigil: char) -> String {
-	format!("<!-- {{{sigil}{SAMPLE_BLOCK_NAME}}} -->")
+fn push_sample_tag(out: &mut String, sigil: char) {
+	out.push_str("<!-- {");
+	out.push(sigil);
+	out.push_str(SAMPLE_BLOCK_NAME);
+	out.push_str("} -->");
 }
 
-const SAMPLE_PROVIDER_CONTENT: &str = "\n\nHello from mdt! This is a provider block.\n\n";
-
 fn sample_provider() -> String {
-	format!(
-		"{}{SAMPLE_PROVIDER_CONTENT}{}\n",
-		sample_tag('@'),
-		sample_tag('/')
-	)
+	let mut out = String::with_capacity(96);
+	push_sample_tag(&mut out, '@');
+	out.push_str(SAMPLE_PROVIDER_CONTENT);
+	push_sample_tag(&mut out, '/');
+	out.push('\n');
+	out
 }
 
 /// Build the initial `readme.md` with the sample consumer already padded using
 /// `padding`, so initialization does not need a second full-project scan.
 fn sample_readme(padding: &crate::config::PaddingConfig) -> String {
 	let padded = pad_content_with_config(SAMPLE_PROVIDER_CONTENT, "", padding);
-	format!(
-		"# My Project\n\nWelcome to my project.\n\n{}{padded}{}\n",
-		sample_tag('='),
-		sample_tag('/')
-	)
+	let mut out = String::with_capacity(128 + padded.len());
+	out.push_str("# My Project\n\nWelcome to my project.\n\n");
+	push_sample_tag(&mut out, '=');
+	out.push_str(&padded);
+	push_sample_tag(&mut out, '/');
+	out.push('\n');
+	out
 }
-
-const CACHE_IGNORE_ENTRY: &str = ".mdt/";
 
 /// What [`init_project`] did about the sample provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,26 +167,23 @@ impl InitReport {
 pub fn init_project(root: &Path) -> MdtResult<InitReport> {
 	let created_root = !root.exists();
 	std::fs::create_dir_all(root)?;
-	let repository = root.ancestors().find(|dir| dir.join(".git").exists());
+	let repository = find_ancestor(Some(root), None, |dir| dir.join(".git").exists());
 
-	let (config, existing_config_path) = if let Some(existing) = MdtConfig::resolve_path(root) {
-		(ConfigOutcome::Exists(existing.clone()), Some(existing))
-	} else {
-		let path = root.join("mdt.toml");
-		std::fs::write(&path, DEFAULT_MDT_TOML)?;
-		(ConfigOutcome::Created(path), None)
-	};
-
-	let enclosing_project = match (&config, repository) {
-		(ConfigOutcome::Created(_), Some(repository)) => {
-			root.ancestors()
-				.skip(1)
-				.take_while(|dir| dir.starts_with(repository))
-				.find(|dir| MdtConfig::resolve_path(dir).is_some())
-				.map(Path::to_path_buf)
-		}
-		_ => None,
-	};
+	let (config, existing_config_path, enclosing_project) =
+		if let Some(existing) = MdtConfig::resolve_path(root) {
+			(ConfigOutcome::Exists(existing.clone()), Some(existing), None)
+		} else {
+			let path = root.join("mdt.toml");
+			std::fs::write(&path, DEFAULT_MDT_TOML)?;
+			let enclosing = repository
+				.and_then(|repo| {
+					find_ancestor(root.parent(), Some(repo), |dir| {
+						MdtConfig::resolve_path(dir).is_some()
+					})
+				})
+				.map(Path::to_path_buf);
+			(ConfigOutcome::Created(path), None, enclosing)
+		};
 
 	let sample = init_sample(root, existing_config_path.as_deref())?;
 	let gitignore = ignore_cache_directory(root, repository.is_some())?;
@@ -199,14 +198,36 @@ pub fn init_project(root: &Path) -> MdtResult<InitReport> {
 	})
 }
 
-fn init_sample(root: &Path, existing_config_path: Option<&Path>) -> MdtResult<SampleOutcome> {
-	let existing_template = std::iter::once(SAMPLE_TEMPLATE_PATH)
-		.chain(LEGACY_TEMPLATE_PATHS)
-		.map(|relative| root.join(relative))
-		.find(|path| path.exists());
+fn find_ancestor<'a>(
+	mut current: Option<&'a Path>,
+	stop_outside: Option<&Path>,
+	predicate: fn(&Path) -> bool,
+) -> Option<&'a Path> {
+	while let Some(dir) = current {
+		if let Some(boundary) = stop_outside {
+			if !dir.starts_with(boundary) {
+				break;
+			}
+		}
+		if predicate(dir) {
+			return Some(dir);
+		}
+		current = dir.parent();
+	}
+	None
+}
 
-	if let Some(template) = existing_template {
-		return Ok(SampleOutcome::TemplateExists { template });
+fn init_sample(root: &Path, existing_config_path: Option<&Path>) -> MdtResult<SampleOutcome> {
+	// Include legacy template locations from older mdt versions.
+	for relative in [
+		SAMPLE_TEMPLATE_PATH,
+		"template.t.md",
+		"templates/template.t.md",
+	] {
+		let template = root.join(relative);
+		if template.exists() {
+			return Ok(SampleOutcome::TemplateExists { template });
+		}
 	}
 
 	// Only parse an existing config file; a freshly written `DEFAULT_MDT_TOML`
@@ -229,11 +250,9 @@ fn init_sample(root: &Path, existing_config_path: Option<&Path>) -> MdtResult<Sa
 	}
 
 	let template = root.join(SAMPLE_TEMPLATE_PATH);
-
 	if let Some(parent) = template.parent() {
 		std::fs::create_dir_all(parent)?;
 	}
-
 	std::fs::write(&template, sample_provider())?;
 
 	if let Some(readme) = find_readme(root)? {
@@ -290,7 +309,10 @@ fn sync_formatted_file(
 ) -> MdtResult<()> {
 	let project = scan_project_with_options(root, scan_options)?;
 	let ctx = ProjectContext::from_parts(root.to_path_buf(), project, HashMap::new(), config);
-	let scope = UpdateScope::all().with_files([file.to_path_buf()]);
+	let mut files = HashSet::with_capacity(1);
+	files.insert(file.to_path_buf());
+	let mut scope = UpdateScope::all();
+	scope.files = Some(files);
 	let updates = compute_updates(&ctx, &scope)?;
 	write_updates(&updates)
 }
@@ -299,7 +321,7 @@ fn ignore_cache_directory(root: &Path, in_repository: bool) -> MdtResult<Gitigno
 	let path = root.join(".gitignore");
 
 	match std::fs::read_to_string(&path) {
-		Ok(content) => {
+		Ok(mut content) => {
 			let already_ignored = content
 				.lines()
 				.map(str::trim)
@@ -308,16 +330,13 @@ fn ignore_cache_directory(root: &Path, in_repository: bool) -> MdtResult<Gitigno
 			if already_ignored {
 				return Ok(GitignoreOutcome::AlreadyIgnored(path));
 			}
-			let separator = if content.is_empty() || content.ends_with('\n') {
-				""
-			} else {
-				"\n"
-			};
 
-			std::fs::write(
-				&path,
-				format!("{content}{separator}\n# mdt cache\n{CACHE_IGNORE_ENTRY}\n"),
-			)?;
+			if !content.is_empty() && !content.ends_with('\n') {
+				content.push('\n');
+			}
+			content.push('\n');
+			content.push_str(CACHE_IGNORE_BLOCK);
+			std::fs::write(&path, content)?;
 
 			return Ok(GitignoreOutcome::Updated(path));
 		}
@@ -328,7 +347,7 @@ fn ignore_cache_directory(root: &Path, in_repository: bool) -> MdtResult<Gitigno
 	// Also in a subdirectory of a repository: git honours nested
 	// `.gitignore` files.
 	if in_repository {
-		std::fs::write(&path, format!("# mdt cache\n{CACHE_IGNORE_ENTRY}\n"))?;
+		std::fs::write(&path, CACHE_IGNORE_BLOCK)?;
 
 		return Ok(GitignoreOutcome::Created(path));
 	}

@@ -6,12 +6,10 @@
 //! `serde_json::Value` with minimal binary size and fast parse latency.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::path::Path;
 
 use memchr::memchr;
+use memchr::memchr2;
 use serde_json::Map;
 use serde_json::Number;
 use serde_json::Value;
@@ -19,10 +17,183 @@ use serde_json::Value;
 use crate::MdtError;
 use crate::MdtResult;
 
-fn data_err(path_display: &str, reason: impl Into<String>) -> MdtError {
+#[cold]
+#[inline(never)]
+fn data_err(path_display: &str, reason: &str) -> MdtError {
 	MdtError::DataFile {
 		path: path_display.to_string(),
-		reason: reason.into(),
+		reason: reason.to_string(),
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn unconvertible_float_err(path_display: &str, value: &str) -> MdtError {
+	MdtError::UnconvertibleFloat {
+		path: path_display.to_string(),
+		value: value.to_string(),
+	}
+}
+
+// ===========================================================================
+// Shared escape & numeric parsing primitives (TOML, KDL, YAML)
+// ===========================================================================
+
+fn common_escape_char(ch: char) -> Option<char> {
+	match ch {
+		'b' => Some('\u{0008}'),
+		't' => Some('\t'),
+		'n' => Some('\n'),
+		'f' => Some('\u{000C}'),
+		'r' => Some('\r'),
+		'"' => Some('"'),
+		'\\' => Some('\\'),
+		_ => None,
+	}
+}
+
+#[inline(never)]
+fn parse_unicode_hex_bytes(bytes: &[u8]) -> Result<char, &'static str> {
+	if bytes.is_empty() {
+		return Err("invalid unicode escape");
+	}
+	let mut code = 0u32;
+	for &b in bytes {
+		let digit = match b {
+			b'0'..=b'9' => u32::from(b - b'0'),
+			b'a'..=b'f' => u32::from(b - b'a' + 10),
+			b'A'..=b'F' => u32::from(b - b'A' + 10),
+			_ => return Err("invalid hex digit in unicode escape"),
+		};
+		code = (code << 4) | digit;
+		if code > 0x0010_FFFF {
+			return Err("invalid unicode scalar value in escape");
+		}
+	}
+	char::from_u32(code).ok_or("invalid unicode scalar value in escape")
+}
+
+#[inline(never)]
+fn parse_fixed_hex_escape(src: &str, pos: &mut usize, count: usize) -> Result<char, &'static str> {
+	let bytes = src.as_bytes();
+	if *pos + count > bytes.len() {
+		return Err("truncated unicode escape sequence");
+	}
+	let ch = parse_unicode_hex_bytes(&bytes[*pos..*pos + count])?;
+	*pos += count;
+	Ok(ch)
+}
+
+#[derive(Clone, Copy)]
+enum UnderscorePolicy {
+	None,
+	AnyNonLeading,
+	Strict,
+}
+
+enum RadixInt {
+	Val(u128),
+	Invalid,
+	Overflow,
+}
+
+fn strip_sign(s: &str) -> (bool, &str) {
+	match s.as_bytes().first() {
+		Some(b'-') => (true, &s[1..]),
+		Some(b'+') => (false, &s[1..]),
+		_ => (false, s),
+	}
+}
+
+fn strip_radix_prefix(s: &str) -> Option<(u32, &str)> {
+	if let Some(rest) = s.strip_prefix("0x") {
+		Some((16, rest))
+	} else if let Some(rest) = s.strip_prefix("0o") {
+		Some((8, rest))
+	} else {
+		s.strip_prefix("0b").map(|rest| (2, rest))
+	}
+}
+
+#[inline(never)]
+fn parse_radix_u128(digits: &str, radix: u32, underscores: UnderscorePolicy) -> RadixInt {
+	let bytes = digits.as_bytes();
+	if bytes.is_empty() {
+		return RadixInt::Invalid;
+	}
+	let mut val = 0u128;
+	let mut prev_us = false;
+	let mut saw_digit = false;
+	for (i, &b) in bytes.iter().enumerate() {
+		if b == b'_' {
+			match underscores {
+				UnderscorePolicy::None => return RadixInt::Invalid,
+				UnderscorePolicy::AnyNonLeading => {
+					if i == 0 {
+						return RadixInt::Invalid;
+					}
+					continue;
+				}
+				UnderscorePolicy::Strict => {
+					if i == 0 || i + 1 == bytes.len() || prev_us {
+						return RadixInt::Invalid;
+					}
+					prev_us = true;
+					continue;
+				}
+			}
+		}
+		prev_us = false;
+		let digit = match b {
+			b'0'..=b'9' => u32::from(b - b'0'),
+			b'a'..=b'f' => u32::from(b - b'a' + 10),
+			b'A'..=b'F' => u32::from(b - b'A' + 10),
+			_ => return RadixInt::Invalid,
+		};
+		if digit >= radix {
+			return RadixInt::Invalid;
+		}
+		saw_digit = true;
+		let Some(next) = val
+			.checked_mul(u128::from(radix))
+			.and_then(|v| v.checked_add(u128::from(digit)))
+		else {
+			return RadixInt::Overflow;
+		};
+		val = next;
+	}
+	if saw_digit {
+		RadixInt::Val(val)
+	} else {
+		RadixInt::Invalid
+	}
+}
+
+fn json_int_from_u128(v: u128, neg: bool) -> Option<Number> {
+	if neg {
+		let signed = i128::try_from(v)
+			.ok()
+			.and_then(|n| i64::try_from(-n).ok())?;
+		Some(Number::from(signed))
+	} else if let Ok(signed) = i64::try_from(v) {
+		Some(Number::from(signed))
+	} else {
+		u64::try_from(v).ok().map(Number::from)
+	}
+}
+
+fn strip_underscores(s: &str) -> Option<Cow<'_, str>> {
+	if s.is_empty() || s.starts_with('_') {
+		return None;
+	}
+	if !s.contains('_') {
+		return Some(Cow::Borrowed(s));
+	}
+	let out: String = s.chars().filter(|&c| c != '_').collect();
+	if out.is_empty() {
+		None
+	} else {
+		Some(Cow::Owned(out))
 	}
 }
 
@@ -35,6 +206,7 @@ fn data_err(path_display: &str, reason: impl Into<String>) -> MdtError {
 /// Top-level `key = value` entries become string fields on the root object, and
 /// `[section]` blocks become nested objects of string fields (matching
 /// `serde_ini`'s JSON representation).
+#[inline(never)]
 pub(crate) fn parse_ini(content: &str, path_display: &str) -> MdtResult<Value> {
 	let content = content.strip_prefix('\u{feff}').unwrap_or(content);
 	let mut root = Map::new();
@@ -50,20 +222,20 @@ pub(crate) fn parse_ini(content: &str, path_display: &str) -> MdtResult<Value> {
 			let Some(section_raw) = rest.strip_suffix(']') else {
 				return Err(data_err(
 					path_display,
-					format!("line {}: unclosed section header `{line}`", line_idx + 1),
+					&format!("line {}: unclosed section header `{line}`", line_idx + 1),
 				));
 			};
 			let section = section_raw.trim();
 			if section.is_empty() {
 				return Err(data_err(
 					path_display,
-					format!("line {}: empty section header", line_idx + 1),
+					&format!("line {}: empty section header", line_idx + 1),
 				));
 			}
-			let section_name = section.to_string();
-			root.entry(section_name.clone())
-				.or_insert_with(|| Value::Object(Map::new()));
-			current_section = Some(section_name);
+			if !root.contains_key(section) {
+				root.insert(section.to_string(), Value::Object(Map::new()));
+			}
+			current_section = Some(section.to_string());
 			continue;
 		}
 
@@ -71,7 +243,7 @@ pub(crate) fn parse_ini(content: &str, path_display: &str) -> MdtResult<Value> {
 		let Some(sep_idx) = sep else {
 			return Err(data_err(
 				path_display,
-				format!(
+				&format!(
 					"line {}: expected `key = value`, got `{line}`",
 					line_idx + 1
 				),
@@ -82,7 +254,7 @@ pub(crate) fn parse_ini(content: &str, path_display: &str) -> MdtResult<Value> {
 		if key.is_empty() {
 			return Err(data_err(
 				path_display,
-				format!("line {}: missing key before separator", line_idx + 1),
+				&format!("line {}: missing key before separator", line_idx + 1),
 			));
 		}
 
@@ -132,14 +304,31 @@ enum TomlTableKind {
 
 struct TomlTable {
 	kind: TomlTableKind,
-	entries: BTreeMap<String, TomlNode>,
+	entries: Vec<(String, TomlNode)>,
 }
 
 impl TomlTable {
 	fn new(kind: TomlTableKind) -> Self {
 		Self {
 			kind,
-			entries: BTreeMap::new(),
+			entries: Vec::new(),
+		}
+	}
+
+	fn get_mut(&mut self, key: &str) -> Option<&mut TomlNode> {
+		self.entries
+			.iter_mut()
+			.find(|entry| entry.0 == key)
+			.map(|(_, v)| v)
+	}
+
+	fn get_or_insert_table(&mut self, key: String, kind: TomlTableKind) -> &mut TomlNode {
+		if let Some(pos) = self.entries.iter().position(|entry| entry.0 == key) {
+			&mut self.entries[pos].1
+		} else {
+			self.entries.push((key, TomlNode::Table(Self::new(kind))));
+			let last = self.entries.len() - 1;
+			&mut self.entries[last].1
 		}
 	}
 }
@@ -161,20 +350,14 @@ enum TomlNumberResult {
 ///
 /// Syntax errors return [`MdtError::DataFile`]; non-finite floats (`inf`,
 /// `+inf`, `-inf`, `nan`, `+nan`, `-nan`) return [`MdtError::UnconvertibleFloat`].
+#[inline(never)]
 pub fn parse_toml(input: &str, path: &Path) -> MdtResult<Value> {
 	parse_toml_inner(input).map_err(|err| {
+		let path_display = path.to_string_lossy();
 		match err {
-			TomlParseError::Syntax(reason) => {
-				MdtError::DataFile {
-					path: path.display().to_string(),
-					reason,
-				}
-			}
+			TomlParseError::Syntax(reason) => data_err(&path_display, &reason),
 			TomlParseError::UnconvertibleFloat(value) => {
-				MdtError::UnconvertibleFloat {
-					path: path.display().to_string(),
-					value,
-				}
+				unconvertible_float_err(&path_display, &value)
 			}
 		}
 	})
@@ -182,6 +365,7 @@ pub fn parse_toml(input: &str, path: &Path) -> MdtResult<Value> {
 
 /// Parse a TOML 1.0 document string into a `serde_json::Value`, returning a
 /// human-readable error message on failure.
+#[inline(never)]
 pub fn parse_toml_str(input: &str) -> Result<Value, String> {
 	parse_toml_inner(input).map_err(|err| {
 		match err {
@@ -193,12 +377,14 @@ pub fn parse_toml_str(input: &str) -> Result<Value, String> {
 	})
 }
 
+#[inline(never)]
 fn parse_toml_inner(input: &str) -> Result<Value, TomlParseError> {
 	let src = input.strip_prefix('\u{feff}').unwrap_or(input);
 	let mut parser = TomlParser { src, pos: 0 };
 	parser.parse_document()
 }
 
+#[inline(never)]
 fn toml_table_to_json(table: TomlTable) -> Value {
 	let mut map = Map::new();
 	for (k, node) in table.entries {
@@ -219,7 +405,7 @@ fn resolve_table_mut<'t>(
 	path: &[String],
 ) -> Option<&'t mut TomlTable> {
 	for seg in path {
-		current = match current.entries.get_mut(seg)? {
+		current = match current.get_mut(seg)? {
 			TomlNode::Table(tbl) => tbl,
 			TomlNode::ArrayOfTables(arr) => arr.last_mut()?,
 			TomlNode::Value(_) => return None,
@@ -238,7 +424,9 @@ impl<'a> TomlParser<'a> {
 		&self.src[self.pos..]
 	}
 
-	fn syntax_err(&self, msg: impl std::fmt::Display) -> TomlParseError {
+	#[cold]
+	#[inline(never)]
+	fn syntax_err(&self, msg: &str) -> TomlParseError {
 		let line = self.src[..self.pos]
 			.bytes()
 			.filter(|&b| b == b'\n')
@@ -270,6 +458,7 @@ impl<'a> TomlParser<'a> {
 		Ok(())
 	}
 
+	#[inline(never)]
 	fn skip_ws_and_newlines(&mut self, allow_comments: bool) -> Result<(), TomlParseError> {
 		let bytes = self.src.as_bytes();
 		while self.pos < bytes.len() {
@@ -334,7 +523,7 @@ impl<'a> TomlParser<'a> {
 				let keys = self.parse_dotted_key()?;
 				self.skip_inline_ws();
 				if !self.rest().starts_with(delim) {
-					return Err(self.syntax_err(format!("expected `{delim}` to close header")));
+					return Err(self.syntax_err(&format!("expected `{delim}` to close header")));
 				}
 				self.pos += delim.len();
 				self.expect_line_end()?;
@@ -359,6 +548,7 @@ impl<'a> TomlParser<'a> {
 		Ok(toml_table_to_json(root))
 	}
 
+	#[inline(never)]
 	fn open_header(
 		&self,
 		mut current: &mut TomlTable,
@@ -369,29 +559,26 @@ impl<'a> TomlParser<'a> {
 			return Err(self.syntax_err("empty table header"));
 		};
 		for seg in prefix {
-			let node = current
-				.entries
-				.entry(seg.clone())
-				.or_insert_with(|| TomlNode::Table(TomlTable::new(TomlTableKind::Implicit)));
+			let node = current.get_or_insert_table(seg.clone(), TomlTableKind::Implicit);
 			current = match node {
 				TomlNode::Table(tbl) => tbl,
 				TomlNode::ArrayOfTables(arr) => {
 					arr.last_mut()
-						.ok_or_else(|| self.syntax_err(format!("empty array of tables `{seg}`")))?
+						.ok_or_else(|| self.syntax_err(&format!("empty array of tables `{seg}`")))?
 				}
 				TomlNode::Value(_) => {
-					return Err(self.syntax_err(format!(
+					return Err(self.syntax_err(&format!(
 						"cannot create sub-table under non-table key `{seg}`"
 					)));
 				}
 			};
 		}
-		match (is_array, current.entries.get_mut(last)) {
+		match (is_array, current.get_mut(last)) {
 			(false, None) => {
-				current.entries.insert(
+				current.entries.push((
 					last.clone(),
 					TomlNode::Table(TomlTable::new(TomlTableKind::Explicit)),
-				);
+				));
 				Ok(())
 			}
 			(false, Some(TomlNode::Table(tbl))) if tbl.kind == TomlTableKind::Implicit => {
@@ -399,14 +586,16 @@ impl<'a> TomlParser<'a> {
 				Ok(())
 			}
 			(false, Some(TomlNode::Table(_))) => {
-				Err(self.syntax_err(format!("duplicate table header `[{last}]`")))
+				Err(self.syntax_err(&format!("duplicate table header `[{last}]`")))
 			}
-			(false, Some(_)) => Err(self.syntax_err(format!("cannot redefine `{last}` as a table"))),
+			(false, Some(_)) => {
+				Err(self.syntax_err(&format!("cannot redefine `{last}` as a table")))
+			}
 			(true, None) => {
-				current.entries.insert(
+				current.entries.push((
 					last.clone(),
 					TomlNode::ArrayOfTables(vec![TomlTable::new(TomlTableKind::Explicit)]),
-				);
+				));
 				Ok(())
 			}
 			(true, Some(TomlNode::ArrayOfTables(arr))) => {
@@ -414,11 +603,12 @@ impl<'a> TomlParser<'a> {
 				Ok(())
 			}
 			(true, Some(_)) => {
-				Err(self.syntax_err(format!("cannot redefine `{last}` as an array of tables")))
+				Err(self.syntax_err(&format!("cannot redefine `{last}` as an array of tables")))
 			}
 		}
 	}
 
+	#[inline(never)]
 	fn insert_dotted_key(
 		&self,
 		mut current: &mut TomlTable,
@@ -428,16 +618,13 @@ impl<'a> TomlParser<'a> {
 		let mut iter = keys.into_iter().peekable();
 		while let Some(seg) = iter.next() {
 			if iter.peek().is_none() {
-				if current.entries.contains_key(&seg) {
-					return Err(self.syntax_err(format!("duplicate key `{seg}`")));
+				if current.get_mut(&seg).is_some() {
+					return Err(self.syntax_err(&format!("duplicate key `{seg}`")));
 				}
-				current.entries.insert(seg, val);
+				current.entries.push((seg, val));
 				return Ok(());
 			}
-			let node = current
-				.entries
-				.entry(seg)
-				.or_insert_with(|| TomlNode::Table(TomlTable::new(TomlTableKind::Dotted)));
+			let node = current.get_or_insert_table(seg, TomlTableKind::Dotted);
 			current = match node {
 				TomlNode::Table(tbl)
 					if matches!(tbl.kind, TomlTableKind::Dotted | TomlTableKind::Implicit) =>
@@ -446,7 +633,9 @@ impl<'a> TomlParser<'a> {
 					tbl
 				}
 				_ => {
-					return Err(self.syntax_err("cannot extend existing table or value with dotted key"));
+					return Err(
+						self.syntax_err("cannot extend existing table or value with dotted key"),
+					);
 				}
 			};
 		}
@@ -492,6 +681,7 @@ impl<'a> TomlParser<'a> {
 		Ok(self.src[start..self.pos].to_string())
 	}
 
+	#[inline(never)]
 	fn parse_value(&mut self, depth: usize) -> Result<Value, TomlParseError> {
 		if depth > TOML_MAX_NESTING_DEPTH {
 			return Err(self.syntax_err("TOML nesting depth exceeded"));
@@ -514,6 +704,7 @@ impl<'a> TomlParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn parse_array(&mut self, depth: usize) -> Result<Value, TomlParseError> {
 		self.pos += 1; // `[`
 		let mut items = Vec::new();
@@ -539,6 +730,7 @@ impl<'a> TomlParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn parse_inline_table(&mut self, depth: usize) -> Result<Value, TomlParseError> {
 		self.pos += 1; // `{`
 		let mut table = TomlTable::new(TomlTableKind::Explicit);
@@ -572,6 +764,7 @@ impl<'a> TomlParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn parse_basic_string(&mut self, multiline: bool) -> Result<String, TomlParseError> {
 		self.pos += if multiline { 3 } else { 1 };
 		if multiline {
@@ -643,42 +836,26 @@ impl<'a> TomlParser<'a> {
 		Err(self.syntax_err("unterminated basic string"))
 	}
 
+	#[inline(never)]
 	fn parse_basic_escape(&mut self) -> Result<char, TomlParseError> {
 		let Some(esc) = self.rest().chars().next() else {
 			return Err(self.syntax_err("unterminated escape sequence in string"));
 		};
 		self.pos += esc.len_utf8();
+		if let Some(ch) = common_escape_char(esc) {
+			return Ok(ch);
+		}
 		match esc {
-			'b' => Ok('\u{0008}'),
-			't' => Ok('\t'),
-			'n' => Ok('\n'),
-			'f' => Ok('\u{000C}'),
-			'r' => Ok('\r'),
-			'"' => Ok('"'),
-			'\\' => Ok('\\'),
-			'u' => self.parse_hex_escape(4),
-			'U' => self.parse_hex_escape(8),
-			other => Err(self.syntax_err(format!("invalid escape sequence `\\{other}`"))),
+			'u' | 'U' => {
+				let count = if esc == 'u' { 4 } else { 8 };
+				parse_fixed_hex_escape(self.src, &mut self.pos, count)
+					.map_err(|msg| self.syntax_err(msg))
+			}
+			other => Err(self.syntax_err(&format!("invalid escape sequence `\\{other}`"))),
 		}
 	}
 
-	fn parse_hex_escape(&mut self, count: usize) -> Result<char, TomlParseError> {
-		let bytes = self.src.as_bytes();
-		if self.pos + count > bytes.len() {
-			return Err(self.syntax_err("truncated unicode escape sequence"));
-		}
-		let mut code = 0u32;
-		for &b in &bytes[self.pos..self.pos + count] {
-			let Some(digit) = char::from(b).to_digit(16) else {
-				return Err(self.syntax_err("invalid hex digit in unicode escape"));
-			};
-			code = (code << 4) | digit;
-		}
-		self.pos += count;
-		char::from_u32(code)
-			.ok_or_else(|| self.syntax_err("invalid unicode scalar value in escape"))
-	}
-
+	#[inline(never)]
 	fn parse_literal_string(&mut self, multiline: bool) -> Result<String, TomlParseError> {
 		self.pos += if multiline { 3 } else { 1 };
 		if multiline {
@@ -721,6 +898,7 @@ impl<'a> TomlParser<'a> {
 		Err(self.syntax_err("unterminated literal string"))
 	}
 
+	#[inline(never)]
 	fn parse_scalar(&mut self) -> Result<Value, TomlParseError> {
 		let start = self.pos;
 		let bytes = self.src.as_bytes();
@@ -769,10 +947,10 @@ impl<'a> TomlParser<'a> {
 			TomlNumberResult::Number(n) => Ok(Value::Number(n)),
 			TomlNumberResult::NonFinite(v) => Err(TomlParseError::UnconvertibleFloat(v.to_string())),
 			TomlNumberResult::IntOverflow => {
-				Err(self.syntax_err(format!("integer out of range `{token}`")))
+				Err(self.syntax_err(&format!("integer out of range `{token}`")))
 			}
 			TomlNumberResult::Invalid => {
-				Err(self.syntax_err(format!("invalid TOML value `{token}`")))
+				Err(self.syntax_err(&format!("invalid TOML value `{token}`")))
 			}
 		}
 	}
@@ -828,83 +1006,37 @@ fn is_valid_toml_dec_int_part(s: &str) -> bool {
 	is_valid_toml_digits(s) && !(s.as_bytes()[0] == b'0' && s.len() > 1)
 }
 
-fn parse_toml_radix_int(digits: &str, radix: u32) -> TomlNumberResult {
-	let bytes = digits.as_bytes();
-	if bytes.is_empty() || bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
-		return TomlNumberResult::Invalid;
-	}
-	let mut val = 0u64;
-	let mut prev_us = false;
-	for &b in bytes {
-		if b == b'_' {
-			if prev_us {
+#[inline(never)]
+fn parse_toml_number(token: &str) -> TomlNumberResult {
+	let int_spec = if let Some((radix, digits)) = strip_radix_prefix(token) {
+		Some((digits, radix, false))
+	} else {
+		let (neg, rest) = strip_sign(token);
+		if rest.is_empty() {
+			return TomlNumberResult::Invalid;
+		}
+		if rest.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+			None
+		} else {
+			if !is_valid_toml_dec_int_part(rest) {
 				return TomlNumberResult::Invalid;
 			}
-			prev_us = true;
-			continue;
+			Some((rest, 10, neg))
 		}
-		prev_us = false;
-		let Some(digit) = char::from(b).to_digit(radix) else {
-			return TomlNumberResult::Invalid;
-		};
-		let Some(next) = val
-			.checked_mul(u64::from(radix))
-			.and_then(|v| v.checked_add(u64::from(digit)))
-		else {
-			return TomlNumberResult::IntOverflow;
-		};
-		val = next;
-	}
-	TomlNumberResult::Number(i64::try_from(val).map_or_else(|_| val.into(), Number::from))
-}
-
-fn parse_toml_number(token: &str) -> TomlNumberResult {
-	for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
-		if let Some(digits) = token.strip_prefix(prefix) {
-			return parse_toml_radix_int(digits, radix);
-		}
-	}
-
-	let (neg, rest) = match token.as_bytes().first() {
-		Some(b'-') => (true, &token[1..]),
-		Some(b'+') => (false, &token[1..]),
-		_ => (false, token),
 	};
-	if rest.is_empty() {
-		return TomlNumberResult::Invalid;
-	}
 
-	if !rest.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-		if !is_valid_toml_dec_int_part(rest) {
-			return TomlNumberResult::Invalid;
-		}
-		let mut stack = [0u8; 64];
-		let cleaned = if token.contains('_') {
-			let mut len = 0usize;
-			for &b in token.as_bytes() {
-				if b != b'_' {
-					if len >= stack.len() {
-						return TomlNumberResult::IntOverflow;
-					}
-					stack[len] = b;
-					len += 1;
-				}
+	if let Some((digits, radix, neg)) = int_spec {
+		return match parse_radix_u128(digits, radix, UnderscorePolicy::Strict) {
+			RadixInt::Val(v) => {
+				json_int_from_u128(v, neg)
+					.map_or(TomlNumberResult::IntOverflow, TomlNumberResult::Number)
 			}
-			std::str::from_utf8(&stack[..len]).unwrap_or("")
-		} else {
-			token
+			RadixInt::Invalid => TomlNumberResult::Invalid,
+			RadixInt::Overflow => TomlNumberResult::IntOverflow,
 		};
-		if let Ok(v) = cleaned.parse::<i64>() {
-			return TomlNumberResult::Number(v.into());
-		}
-		if !neg {
-			if let Ok(v) = cleaned.parse::<u64>() {
-				return TomlNumberResult::Number(v.into());
-			}
-		}
-		return TomlNumberResult::IntOverflow;
 	}
 
+	let (_, rest) = strip_sign(token);
 	let (mantissa, exp_opt) = rest
 		.find(['e', 'E'])
 		.map_or((rest, None), |i| (&rest[..i], Some(&rest[i + 1..])));
@@ -918,10 +1050,8 @@ fn parse_toml_number(token: &str) -> TomlNumberResult {
 		return TomlNumberResult::Invalid;
 	}
 
-	let cleaned: Cow<'_, str> = if token.contains('_') {
-		Cow::Owned(token.chars().filter(|&c| c != '_').collect())
-	} else {
-		Cow::Borrowed(token)
+	let Some(cleaned) = strip_underscores(token) else {
+		return TomlNumberResult::Invalid;
 	};
 	match cleaned.parse::<f64>() {
 		Ok(f) => {
@@ -1056,6 +1186,7 @@ struct KdlNode {
 }
 
 /// Parse a KDL v2 document into a `serde_json::Value`.
+#[inline(never)]
 pub(crate) fn parse_kdl(content: &str, path_display: &str) -> MdtResult<Value> {
 	let content = content.strip_prefix('\u{feff}').unwrap_or(content);
 	let mut parser = KdlParser::new(content, path_display);
@@ -1063,31 +1194,33 @@ pub(crate) fn parse_kdl(content: &str, path_display: &str) -> MdtResult<Value> {
 	kdl_nodes_to_value(nodes, path_display)
 }
 
+#[inline(never)]
 fn kdl_nodes_to_value(nodes: Vec<KdlNode>, path_display: &str) -> MdtResult<Value> {
 	let mut map = Map::new();
-	let mut repeated_names = HashSet::new();
+	let mut repeated: Vec<String> = Vec::new();
 
 	for node in nodes {
 		let name = node.name;
 		let value = kdl_node_to_value(node.entries, node.children, path_display)?;
-		match map.entry(name) {
-			serde_json::map::Entry::Vacant(entry) => {
-				entry.insert(value);
-			}
-			serde_json::map::Entry::Occupied(mut entry) => {
-				if repeated_names.insert(entry.key().clone()) {
-					let first = entry.get_mut().take();
-					entry.insert(Value::Array(vec![first, value]));
-				} else if let Value::Array(items) = entry.get_mut() {
+		if let Some(existing) = map.get_mut(&name) {
+			if repeated.contains(&name) {
+				if let Value::Array(items) = existing {
 					items.push(value);
 				}
+			} else {
+				let first = existing.take();
+				*existing = Value::Array(vec![first, value]);
+				repeated.push(name);
 			}
+		} else {
+			map.insert(name, value);
 		}
 	}
 
 	Ok(Value::Object(map))
 }
 
+#[inline(never)]
 fn kdl_node_to_value(
 	entries: Vec<KdlEntry>,
 	children: Option<Vec<KdlNode>>,
@@ -1132,12 +1265,9 @@ fn kdl_val_to_json(val: KdlVal, path_display: &str) -> MdtResult<Value> {
 			Ok(Number::from_i128(i).map_or_else(|| Value::String(i.to_string()), Value::Number))
 		}
 		KdlVal::Float(f) => {
-			Ok(Value::Number(Number::from_f64(f).ok_or_else(|| {
-				MdtError::UnconvertibleFloat {
-					path: path_display.to_string(),
-					value: f.to_string(),
-				}
-			})?))
+			Number::from_f64(f)
+				.map(Value::Number)
+				.ok_or_else(|| unconvertible_float_err(path_display, &f.to_string()))
 		}
 		KdlVal::Bool(b) => Ok(Value::Bool(b)),
 		KdlVal::Null => Ok(Value::Null),
@@ -1173,7 +1303,7 @@ impl<'a> KdlParser<'a> {
 		Some(ch)
 	}
 
-	fn err(&self, msg: impl Into<String>) -> MdtError {
+	fn err(&self, msg: &str) -> MdtError {
 		data_err(self.path_display, msg)
 	}
 
@@ -1187,6 +1317,7 @@ impl<'a> KdlParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn skip_ws_and_comments(&mut self, allow_newlines: bool) -> MdtResult<()> {
 		loop {
 			let start = self.pos;
@@ -1248,6 +1379,7 @@ impl<'a> KdlParser<'a> {
 		Ok(())
 	}
 
+	#[inline(never)]
 	fn skip_block_comment(&mut self) -> MdtResult<()> {
 		self.pos += 2; // consume `/*`
 		let mut depth = 1usize;
@@ -1258,9 +1390,7 @@ impl<'a> KdlParser<'a> {
 			} else if self.rest().starts_with("*/") {
 				self.pos += 2;
 				depth -= 1;
-			} else if let Some(ch) = self.next_char() {
-				let _ = ch;
-			} else {
+			} else if self.next_char().is_none() {
 				return Err(self.err("unterminated KDL block comment"));
 			}
 		}
@@ -1326,6 +1456,7 @@ impl<'a> KdlParser<'a> {
 		Ok(nodes)
 	}
 
+	#[inline(never)]
 	fn parse_node(&mut self) -> MdtResult<KdlNode> {
 		// Optional type annotation `(type)` on the node.
 		if self.peek_char() == Some('(') {
@@ -1354,18 +1485,17 @@ impl<'a> KdlParser<'a> {
 				}
 				Some('{') => {
 					self.pos += 1;
-					let child_nodes = self.parse_document(true)?;
-					children = Some(child_nodes);
+					children = Some(self.parse_document(true)?);
 					// After child block, expect terminator or slashdashed blocks.
 					self.skip_ws_and_comments(false)?;
-					if self.peek_char() == Some(';') {
-						self.pos += 1;
-					} else if self.peek_char().is_some_and(is_kdl_newline) {
-						self.consume_newline();
-					} else if matches!(self.peek_char(), None | Some('}')) {
-						// OK
-					} else if !self.rest().starts_with("/-") {
-						return Err(self.err("unexpected token after KDL child block"));
+					match self.peek_char() {
+						Some(';') => self.pos += 1,
+						Some(ch) if is_kdl_newline(ch) => {
+							self.consume_newline();
+						}
+						None | Some('}') => {}
+						_ if self.rest().starts_with("/-") => {}
+						_ => return Err(self.err("unexpected token after KDL child block")),
 					}
 					break;
 				}
@@ -1388,8 +1518,7 @@ impl<'a> KdlParser<'a> {
 				return Err(self.err("expected whitespace between KDL node entries"));
 			}
 
-			let entry = self.parse_entry()?;
-			entries.push(entry);
+			entries.push(self.parse_entry()?);
 		}
 
 		Ok(KdlNode {
@@ -1399,6 +1528,7 @@ impl<'a> KdlParser<'a> {
 		})
 	}
 
+	#[inline(never)]
 	fn parse_entry(&mut self) -> MdtResult<KdlEntry> {
 		// A leading type annotation `(type)` always introduces a positional value.
 		if self.peek_char() == Some('(') {
@@ -1456,7 +1586,7 @@ impl<'a> KdlParser<'a> {
 		}
 		// Reject invalid numeric-looking tokens like `123abc` per KDL v2.
 		if starts_like_kdl_number(token) {
-			return Err(self.err(format!("invalid KDL number `{token}` at byte {start}")));
+			return Err(self.err(&format!("invalid KDL number `{token}` at byte {start}")));
 		}
 		Ok(KdlVal::String(token.to_string()))
 	}
@@ -1502,7 +1632,7 @@ impl<'a> KdlParser<'a> {
 				"inf" => Ok(KdlVal::Float(f64::INFINITY)),
 				"-inf" => Ok(KdlVal::Float(f64::NEG_INFINITY)),
 				"nan" => Ok(KdlVal::Float(f64::NAN)),
-				other => Err(self.err(format!("unknown KDL keyword `#{other}`"))),
+				other => Err(self.err(&format!("unknown KDL keyword `#{other}`"))),
 			};
 		}
 
@@ -1525,7 +1655,7 @@ impl<'a> KdlParser<'a> {
 		}
 		let token = self.scan_bare_token()?;
 		if starts_like_kdl_number(token) {
-			return Err(self.err(format!("expected KDL identifier, found number `{token}`")));
+			return Err(self.err(&format!("expected KDL identifier, found number `{token}`")));
 		}
 		Ok(token.to_string())
 	}
@@ -1540,7 +1670,7 @@ impl<'a> KdlParser<'a> {
 			}
 		}
 		if self.pos == start {
-			return Err(self.err(format!(
+			return Err(self.err(&format!(
 				"unexpected character {:?} in KDL",
 				self.peek_char()
 			)));
@@ -1548,6 +1678,7 @@ impl<'a> KdlParser<'a> {
 		Ok(&self.src[start..self.pos])
 	}
 
+	#[inline(never)]
 	fn try_parse_raw_string(&mut self) -> MdtResult<Option<String>> {
 		let saved = self.pos;
 		let bytes = self.src.as_bytes();
@@ -1603,6 +1734,7 @@ impl<'a> KdlParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn parse_quoted_string(&mut self) -> MdtResult<String> {
 		let multiline = self.rest().starts_with("\"\"\"");
 		if multiline {
@@ -1630,59 +1762,53 @@ impl<'a> KdlParser<'a> {
 				return Err(self.err("unescaped newline in KDL string"));
 			}
 			if ch == '\\' {
-				let Some(esc) = self.next_char() else {
-					return Err(self.err("unterminated escape in KDL string"));
-				};
-				match esc {
-					'n' => out.push('\n'),
-					'r' => out.push('\r'),
-					't' => out.push('\t'),
-					'\\' => out.push('\\'),
-					'"' => out.push('"'),
-					'b' => out.push('\u{0008}'),
-					'f' => out.push('\u{000C}'),
-					's' => out.push(' '),
-					'/' => out.push('/'),
-					'u' => {
-						if self.next_char() != Some('{') {
-							return Err(self.err("expected '{' after \\u in KDL string"));
-						}
-						let hex_start = self.pos;
-						while let Some(c) = self.peek_char() {
-							if c == '}' {
-								break;
-							}
-							self.pos += c.len_utf8();
-						}
-						let hex = &self.src[hex_start..self.pos];
-						if self.next_char() != Some('}') {
-							return Err(self.err("unclosed \\u{...} in KDL string"));
-						}
-						let code = u32::from_str_radix(hex, 16)
-							.map_err(|_| self.err(format!("invalid unicode escape `{hex}`")))?;
-						let decoded = char::from_u32(code)
-							.ok_or_else(|| self.err(format!("invalid unicode scalar `{hex}`")))?;
-						out.push(decoded);
-					}
-					c if is_kdl_ws(c) || is_kdl_newline(c) => {
-						// Whitespace escape: skip all following ws and newlines.
-						while let Some(w) = self.peek_char() {
-							if is_kdl_ws(w) || is_kdl_newline(w) {
-								self.pos += w.len_utf8();
-							} else {
-								break;
-							}
-						}
-					}
-					other => return Err(self.err(format!("invalid KDL escape `\\{other}`"))),
-				}
+				self.parse_kdl_escape(&mut out)?;
 			} else {
 				out.push(ch);
 			}
 		}
 	}
+
+	#[inline(never)]
+	fn parse_kdl_escape(&mut self, out: &mut String) -> MdtResult<()> {
+		let Some(esc) = self.next_char() else {
+			return Err(self.err("unterminated escape in KDL string"));
+		};
+		if let Some(ch) = common_escape_char(esc) {
+			out.push(ch);
+			return Ok(());
+		}
+		match esc {
+			's' => out.push(' '),
+			'/' => out.push('/'),
+			'u' => {
+				if self.next_char() != Some('{') {
+					return Err(self.err("expected '{' after \\u in KDL string"));
+				}
+				let Some(rel) = memchr(b'}', &self.src.as_bytes()[self.pos..]) else {
+					return Err(self.err("unclosed \\u{...} in KDL string"));
+				};
+				let hex = &self.src.as_bytes()[self.pos..self.pos + rel];
+				self.pos += rel + 1;
+				out.push(parse_unicode_hex_bytes(hex).map_err(|msg| self.err(msg))?);
+			}
+			c if is_kdl_ws(c) || is_kdl_newline(c) => {
+				// Whitespace escape: skip all following ws and newlines.
+				while let Some(w) = self.peek_char() {
+					if is_kdl_ws(w) || is_kdl_newline(w) {
+						self.pos += w.len_utf8();
+					} else {
+						break;
+					}
+				}
+			}
+			other => return Err(self.err(&format!("invalid KDL escape `\\{other}`"))),
+		}
+		Ok(())
+	}
 }
 
+#[inline(never)]
 fn dedent_kdl_multiline(raw: &str, path_display: &str) -> MdtResult<String> {
 	let Some(last_nl) = raw.rfind('\n') else {
 		return Ok(raw.to_string());
@@ -1748,57 +1874,26 @@ fn starts_like_kdl_number(token: &str) -> bool {
 	}
 }
 
+#[inline(never)]
 fn parse_kdl_number(token: &str) -> Option<KdlVal> {
 	if !starts_like_kdl_number(token) {
 		return None;
 	}
-	let (neg, rest) = if let Some(r) = token.strip_prefix('-') {
-		(true, r)
-	} else if let Some(r) = token.strip_prefix('+') {
-		(false, r)
-	} else {
-		(false, token)
-	};
-
-	if let Some(hex) = rest.strip_prefix("0x") {
-		let cleaned = strip_underscores(hex)?;
-		let mag = i128::from_str_radix(&cleaned, 16).ok()?;
-		return Some(KdlVal::Integer(if neg { -mag } else { mag }));
-	}
-	if let Some(oct) = rest.strip_prefix("0o") {
-		let cleaned = strip_underscores(oct)?;
-		let mag = i128::from_str_radix(&cleaned, 8).ok()?;
-		return Some(KdlVal::Integer(if neg { -mag } else { mag }));
-	}
-	if let Some(bin) = rest.strip_prefix("0b") {
-		let cleaned = strip_underscores(bin)?;
-		let mag = i128::from_str_radix(&cleaned, 2).ok()?;
-		return Some(KdlVal::Integer(if neg { -mag } else { mag }));
-	}
-
-	let cleaned = strip_underscores(rest)?;
-	if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
+	let (neg, rest) = strip_sign(token);
+	let (radix, digits) = if let Some(pair) = strip_radix_prefix(rest) {
+		pair
+	} else if rest.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+		let cleaned = strip_underscores(rest)?;
 		let f: f64 = cleaned.parse().ok()?;
-		Some(KdlVal::Float(if neg { -f } else { f }))
+		return Some(KdlVal::Float(if neg { -f } else { f }));
 	} else {
-		let mag: i128 = cleaned.parse().ok()?;
-		Some(KdlVal::Integer(if neg { -mag } else { mag }))
-	}
-}
-
-fn strip_underscores(s: &str) -> Option<Cow<'_, str>> {
-	if s.is_empty() || s.starts_with('_') {
+		(10, rest)
+	};
+	let RadixInt::Val(v) = parse_radix_u128(digits, radix, UnderscorePolicy::AnyNonLeading) else {
 		return None;
-	}
-	if !s.contains('_') {
-		return Some(Cow::Borrowed(s));
-	}
-	let out: String = s.chars().filter(|&c| c != '_').collect();
-	if out.is_empty() {
-		None
-	} else {
-		Some(Cow::Owned(out))
-	}
+	};
+	let mag = i128::try_from(v).ok()?;
+	Some(KdlVal::Integer(if neg { -mag } else { mag }))
 }
 
 // ===========================================================================
@@ -1806,6 +1901,7 @@ fn strip_underscores(s: &str) -> Option<Cow<'_, str>> {
 // ===========================================================================
 
 /// Parse a YAML 1.2 document into a `serde_json::Value`.
+#[inline(never)]
 pub(crate) fn parse_yaml(content: &str, path_display: &str) -> MdtResult<Value> {
 	let content = content.strip_prefix('\u{feff}').unwrap_or(content);
 	let lines: Vec<&str> = content.lines().collect();
@@ -1814,7 +1910,7 @@ pub(crate) fn parse_yaml(content: &str, path_display: &str) -> MdtResult<Value> 
 		lines,
 		idx: 0,
 		path_display,
-		anchors: HashMap::new(),
+		anchors: Vec::new(),
 	};
 
 	parser.skip_blank_and_comments();
@@ -1827,8 +1923,7 @@ pub(crate) fn parse_yaml(content: &str, path_display: &str) -> MdtResult<Value> 
 		} else if trimmed == "---" || trimmed.starts_with("--- ") {
 			let after = trimmed.strip_prefix("---").unwrap_or("").trim();
 			if !after.is_empty() && !after.starts_with('#') {
-				let val = parser.parse_inline_value(after, 0)?;
-				return Ok(val);
+				return parser.parse_inline_value(after, 0);
 			}
 			parser.idx += 1;
 			parser.skip_blank_and_comments();
@@ -1838,10 +1933,7 @@ pub(crate) fn parse_yaml(content: &str, path_display: &str) -> MdtResult<Value> 
 		}
 	}
 
-	if parser.idx >= parser.lines.len() {
-		return Ok(Value::Null);
-	}
-	if parser.lines[parser.idx].trim() == "..." {
+	if parser.idx >= parser.lines.len() || parser.lines[parser.idx].trim() == "..." {
 		return Ok(Value::Null);
 	}
 
@@ -1849,16 +1941,45 @@ pub(crate) fn parse_yaml(content: &str, path_display: &str) -> MdtResult<Value> 
 	parser.parse_block_node(base_indent)
 }
 
+#[inline(never)]
+fn lookup_yaml_anchor(
+	anchors: &[(String, Value)],
+	name: &str,
+	path_display: &str,
+) -> MdtResult<Value> {
+	anchors
+		.iter()
+		.find(|entry| entry.0 == name)
+		.map(|(_, v)| v.clone())
+		.ok_or_else(|| data_err(path_display, &format!("unknown YAML alias `*{name}`")))
+}
+
+fn merge_yaml_object(target: &mut Map<String, Value>, merged: Map<String, Value>) {
+	for (mk, mv) in merged {
+		if !target.contains_key(&mk) {
+			target.insert(mk, mv);
+		}
+	}
+}
+
 struct YamlParser<'a> {
 	lines: Vec<&'a str>,
 	idx: usize,
 	path_display: &'a str,
-	anchors: HashMap<String, Value>,
+	anchors: Vec<(String, Value)>,
 }
 
 impl YamlParser<'_> {
-	fn err(&self, msg: impl Into<String>) -> MdtError {
+	fn err(&self, msg: &str) -> MdtError {
 		data_err(self.path_display, msg)
+	}
+
+	fn insert_anchor(&mut self, name: &str, val: &Value) {
+		if let Some(existing) = self.anchors.iter_mut().find(|entry| entry.0 == name) {
+			existing.1 = val.clone();
+		} else {
+			self.anchors.push((name.to_string(), val.clone()));
+		}
 	}
 
 	fn skip_blank_and_comments(&mut self) {
@@ -1919,7 +2040,7 @@ impl YamlParser<'_> {
 				break;
 			}
 			if indent > seq_indent {
-				return Err(self.err(format!(
+				return Err(self.err(&format!(
 					"line {}: unexpected indentation in YAML sequence",
 					self.idx + 1
 				)));
@@ -1996,7 +2117,7 @@ impl YamlParser<'_> {
 				break;
 			}
 			if indent > map_indent {
-				return Err(self.err(format!(
+				return Err(self.err(&format!(
 					"line {}: unexpected indentation in YAML mapping",
 					self.idx + 1
 				)));
@@ -2006,7 +2127,7 @@ impl YamlParser<'_> {
 				break;
 			}
 			let Some((k_raw, v_raw)) = split_mapping_key_value(trimmed) else {
-				return Err(self.err(format!(
+				return Err(self.err(&format!(
 					"line {}: expected `key: value` in YAML mapping",
 					self.idx + 1
 				)));
@@ -2018,6 +2139,7 @@ impl YamlParser<'_> {
 		Ok(Value::Object(map))
 	}
 
+	#[inline(never)]
 	fn insert_mapping_entry(
 		&mut self,
 		map: &mut Map<String, Value>,
@@ -2056,24 +2178,20 @@ impl YamlParser<'_> {
 		};
 
 		if let Some(anchor_name) = anchor {
-			self.anchors.insert(anchor_name.to_string(), val.clone());
+			self.insert_anchor(anchor_name, &val);
 		}
 
 		// Handle YAML merge key `<<`.
 		if key == "<<" {
 			match val {
 				Value::Object(merged) => {
-					for (mk, mv) in merged {
-						map.entry(mk).or_insert(mv);
-					}
+					merge_yaml_object(map, merged);
 					return Ok(());
 				}
 				Value::Array(items) => {
 					for item in items {
 						if let Value::Object(merged) = item {
-							for (mk, mv) in merged {
-								map.entry(mk).or_insert(mv);
-							}
+							merge_yaml_object(map, merged);
 						}
 					}
 					return Ok(());
@@ -2100,6 +2218,7 @@ impl YamlParser<'_> {
 		Ok(trimmed.to_string())
 	}
 
+	#[inline(never)]
 	fn parse_inline_value(&mut self, raw: &str, parent_indent: usize) -> MdtResult<Value> {
 		let trimmed = raw.trim();
 		let (anchor, rest) = split_anchor_prefix(trimmed);
@@ -2111,14 +2230,11 @@ impl YamlParser<'_> {
 			self.parse_block_scalar(rest, parent_indent)?
 		} else if let Some(alias_name) = rest.strip_prefix('*') {
 			let alias = strip_inline_comment(alias_name).trim();
-			self.anchors
-				.get(alias)
-				.cloned()
-				.ok_or_else(|| self.err(format!("unknown YAML alias `*{alias}`")))?
+			lookup_yaml_anchor(&self.anchors, alias, self.path_display)?
 		} else if let Some((s, tail)) = parse_yaml_quoted_opt(rest, self.path_display)? {
 			let tail = tail.trim();
 			if !tail.is_empty() && !tail.starts_with('#') {
-				return Err(self.err(format!(
+				return Err(self.err(&format!(
 					"unexpected trailing text after quoted string: `{tail}`"
 				)));
 			}
@@ -2137,10 +2253,9 @@ impl YamlParser<'_> {
 					break;
 				}
 				let next_indent = count_indent(next_line);
-				if next_indent <= parent_indent {
-					break;
-				}
-				if is_sequence_item(next_trimmed) || split_mapping_key_value(next_trimmed).is_some()
+				if next_indent <= parent_indent
+					|| is_sequence_item(next_trimmed)
+					|| split_mapping_key_value(next_trimmed).is_some()
 				{
 					break;
 				}
@@ -2153,11 +2268,12 @@ impl YamlParser<'_> {
 		};
 
 		if let Some(anchor_name) = anchor {
-			self.anchors.insert(anchor_name.to_string(), val.clone());
+			self.insert_anchor(anchor_name, &val);
 		}
 		Ok(val)
 	}
 
+	#[inline(never)]
 	fn parse_block_scalar(&mut self, header: &str, parent_indent: usize) -> MdtResult<Value> {
 		let header = strip_inline_comment(header).trim();
 		let folded = header.starts_with('>');
@@ -2172,7 +2288,7 @@ impl YamlParser<'_> {
 				'1'..='9' => explicit_indent = Some((ch as u8 - b'0') as usize),
 				' ' | '\t' => {}
 				_ => {
-					return Err(self.err(format!("invalid YAML block scalar header `{header}`")));
+					return Err(self.err(&format!("invalid YAML block scalar header `{header}`")));
 				}
 			}
 		}
@@ -2182,8 +2298,7 @@ impl YamlParser<'_> {
 
 		while self.idx < self.lines.len() {
 			let line = self.lines[self.idx];
-			let trimmed = line.trim();
-			if trimmed.is_empty() {
+			if line.trim().is_empty() {
 				raw_lines.push("");
 				self.idx += 1;
 				continue;
@@ -2212,31 +2327,21 @@ impl YamlParser<'_> {
 		}
 
 		let mut out = String::new();
-		if folded {
-			for (i, &line) in raw_lines.iter().enumerate() {
-				if i > 0 {
-					let prev = raw_lines[i - 1];
-					let prev_more_indented = prev.starts_with(' ') || prev.starts_with('\t');
-					let curr_more_indented = line.starts_with(' ') || line.starts_with('\t');
-					if line.is_empty()
-						|| prev.is_empty()
-						|| prev_more_indented
-						|| curr_more_indented
-					{
-						out.push('\n');
-					} else {
-						out.push(' ');
-					}
-				}
-				out.push_str(line);
+		for (i, &line) in raw_lines.iter().enumerate() {
+			if i > 0 {
+				let sep = if folded
+					&& !line.is_empty()
+					&& !raw_lines[i - 1].is_empty()
+					&& !raw_lines[i - 1].starts_with([' ', '\t'])
+					&& !line.starts_with([' ', '\t'])
+				{
+					' '
+				} else {
+					'\n'
+				};
+				out.push(sep);
 			}
-		} else {
-			for (i, &line) in raw_lines.iter().enumerate() {
-				if i > 0 {
-					out.push('\n');
-				}
-				out.push_str(line);
-			}
+			out.push_str(line);
 		}
 
 		match chomp {
@@ -2259,6 +2364,7 @@ impl YamlParser<'_> {
 		Ok(Value::String(out))
 	}
 
+	#[inline(never)]
 	fn parse_flow(&mut self, first_line: &str) -> MdtResult<Value> {
 		let mut state = YamlScanState::default();
 		state.feed_flow_line(first_line, false);
@@ -2300,7 +2406,7 @@ struct YamlFlowParser<'a> {
 	src: &'a str,
 	pos: usize,
 	path_display: &'a str,
-	anchors: &'a HashMap<String, Value>,
+	anchors: &'a [(String, Value)],
 }
 
 impl<'a> YamlFlowParser<'a> {
@@ -2308,7 +2414,7 @@ impl<'a> YamlFlowParser<'a> {
 		&self.src[self.pos..]
 	}
 
-	fn err(&self, msg: impl Into<String>) -> MdtError {
+	fn err(&self, msg: &str) -> MdtError {
 		data_err(self.path_display, msg)
 	}
 
@@ -2344,6 +2450,7 @@ impl<'a> YamlFlowParser<'a> {
 		Ok(None)
 	}
 
+	#[inline(never)]
 	fn parse_value(&mut self) -> MdtResult<Value> {
 		self.skip_ws();
 		let rest = self.rest();
@@ -2362,11 +2469,7 @@ impl<'a> YamlFlowParser<'a> {
 				}
 				self.pos += 1;
 			}
-			let name = &self.src[start..self.pos];
-			self.anchors
-				.get(name)
-				.cloned()
-				.ok_or_else(|| self.err(format!("unknown YAML alias `*{name}`")))
+			lookup_yaml_anchor(self.anchors, &self.src[start..self.pos], self.path_display)
 		} else {
 			let start = self.pos;
 			while let Some(b) = self.src.as_bytes().get(self.pos) {
@@ -2380,6 +2483,7 @@ impl<'a> YamlFlowParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn parse_array(&mut self) -> MdtResult<Value> {
 		self.pos += 1; // `[`
 		let mut items = Vec::new();
@@ -2392,8 +2496,7 @@ impl<'a> YamlFlowParser<'a> {
 			if self.pos >= self.src.len() {
 				return Err(self.err("unclosed '[' in YAML flow sequence"));
 			}
-			let val = self.parse_value()?;
-			items.push(val);
+			items.push(self.parse_value()?);
 			self.skip_ws();
 			if self.rest().starts_with(',') {
 				self.pos += 1;
@@ -2406,6 +2509,7 @@ impl<'a> YamlFlowParser<'a> {
 		}
 	}
 
+	#[inline(never)]
 	fn parse_object(&mut self) -> MdtResult<Value> {
 		self.pos += 1; // `{`
 		let mut map = Map::new();
@@ -2589,6 +2693,7 @@ fn strip_yaml_tag_prefix(s: &str) -> &str {
 }
 
 /// Split `key: value` at the first unquoted `:` followed by space, tab, or EOL.
+#[inline(never)]
 fn split_mapping_key_value(line: &str) -> Option<(&str, &str)> {
 	let bytes = line.as_bytes();
 	let mut state = YamlScanState::default();
@@ -2625,6 +2730,7 @@ fn strip_inline_comment(s: &str) -> &str {
 	s
 }
 
+#[inline(never)]
 fn parse_yaml_quoted_opt<'a>(
 	input: &'a str,
 	path_display: &str,
@@ -2642,47 +2748,53 @@ fn parse_yaml_double_quoted<'a>(
 	input: &'a str,
 	path_display: &str,
 ) -> MdtResult<(String, &'a str)> {
-	let mut chars = input.char_indices();
-	let _ = chars.next(); // consume leading `"`
+	let bytes = input.as_bytes();
+	let mut pos = 1; // skip leading `"`
 	let mut out = String::new();
 
-	while let Some((idx, ch)) = chars.next() {
-		if ch == '"' {
-			return Ok((out, &input[idx + 1..]));
+	while let Some(rel) = memchr2(b'"', b'\\', &bytes[pos..]) {
+		let hit = pos + rel;
+		out.push_str(&input[pos..hit]);
+		pos = hit + 1;
+		if bytes[hit] == b'"' {
+			return Ok((out, &input[pos..]));
 		}
-		if ch == '\\' {
-			let Some((_, esc)) = chars.next() else {
-				return Err(data_err(path_display, "unterminated escape in YAML string"));
-			};
+		let Some(esc) = input[pos..].chars().next() else {
+			return Err(data_err(path_display, "unterminated escape in YAML string"));
+		};
+		pos += esc.len_utf8();
+		if let Some(ch) = common_escape_char(esc) {
+			out.push(ch);
+		} else {
 			match esc {
 				'0' => out.push('\0'),
 				'a' => out.push('\u{0007}'),
-				'b' => out.push('\u{0008}'),
-				't' | '\t' => out.push('\t'),
-				'n' => out.push('\n'),
+				'\t' => out.push('\t'),
 				'v' => out.push('\u{000B}'),
-				'f' => out.push('\u{000C}'),
-				'r' => out.push('\r'),
 				'e' => out.push('\u{001B}'),
 				' ' => out.push(' '),
-				'"' => out.push('"'),
 				'/' => out.push('/'),
-				'\\' => out.push('\\'),
 				'N' => out.push('\u{0085}'),
 				'_' => out.push('\u{00A0}'),
-				'x' => out.push(take_hex_char(&mut chars, 2, path_display)?),
-				'u' => out.push(take_hex_char(&mut chars, 4, path_display)?),
-				'U' => out.push(take_hex_char(&mut chars, 8, path_display)?),
+				'x' | 'u' | 'U' => {
+					let count = match esc {
+						'x' => 2,
+						'u' => 4,
+						_ => 8,
+					};
+					out.push(
+						parse_fixed_hex_escape(input, &mut pos, count)
+							.map_err(|msg| data_err(path_display, msg))?,
+					);
+				}
 				'\n' => {}
 				other => {
 					return Err(data_err(
 						path_display,
-						format!("invalid YAML escape `\\{other}`"),
+						&format!("invalid YAML escape `\\{other}`"),
 					));
 				}
 			}
-		} else {
-			out.push(ch);
 		}
 	}
 
@@ -2692,54 +2804,22 @@ fn parse_yaml_double_quoted<'a>(
 	))
 }
 
-fn take_hex_char(
-	chars: &mut std::str::CharIndices<'_>,
-	count: usize,
-	path_display: &str,
-) -> MdtResult<char> {
-	let mut buf = [0u8; 8];
-	let mut code = 0u32;
-	for slot in &mut buf[..count] {
-		let Some((_, c)) = chars.next() else {
-			return Err(data_err(
-				path_display,
-				"truncated hex escape in YAML string",
-			));
-		};
-		let Some(digit) = c.to_digit(16) else {
-			return Err(data_err(
-				path_display,
-				format!("invalid hex escape character `{c}`"),
-			));
-		};
-		*slot = c as u8;
-		code = (code << 4) | digit;
-	}
-	char::from_u32(code).ok_or_else(|| {
-		let hex = std::str::from_utf8(&buf[..count]).unwrap_or("");
-		data_err(path_display, format!("invalid unicode scalar `{hex}`"))
-	})
-}
-
 fn parse_yaml_single_quoted<'a>(
 	input: &'a str,
 	path_display: &str,
 ) -> MdtResult<(String, &'a str)> {
 	let bytes = input.as_bytes();
-	let mut i = 1; // skip opening `'`
+	let mut start = 1; // skip opening `'`
 	let mut out = String::new();
-	while i < bytes.len() {
-		if bytes[i] == b'\'' {
-			if bytes.get(i + 1) == Some(&b'\'') {
-				out.push('\'');
-				i += 2;
-				continue;
-			}
-			return Ok((out, &input[i + 1..]));
+	while let Some(rel) = memchr(b'\'', &bytes[start..]) {
+		let end = start + rel;
+		out.push_str(&input[start..end]);
+		if bytes.get(end + 1) == Some(&b'\'') {
+			out.push('\'');
+			start = end + 2;
+		} else {
+			return Ok((out, &input[end + 1..]));
 		}
-		let ch = input[i..].chars().next().unwrap_or('\0');
-		out.push(ch);
-		i += ch.len_utf8();
 	}
 	Err(data_err(
 		path_display,
@@ -2747,6 +2827,7 @@ fn parse_yaml_single_quoted<'a>(
 	))
 }
 
+#[inline(never)]
 fn parse_yaml_plain_scalar(s: Cow<'_, str>) -> Value {
 	let raw: &str = &s;
 	match raw {
@@ -2757,24 +2838,21 @@ fn parse_yaml_plain_scalar(s: Cow<'_, str>) -> Value {
 	}
 
 	// Hex / octal integers (YAML 1.2 Core Schema).
-	if let Some(hex) = raw.strip_prefix("0x") {
-		if let Ok(v) = u64::from_str_radix(hex, 16) {
-			return Value::Number(v.into());
-		}
-	}
-	if let Some(oct) = raw.strip_prefix("0o") {
-		if let Ok(v) = u64::from_str_radix(oct, 8) {
-			return Value::Number(v.into());
+	for (prefix, radix) in [("0x", 16), ("0o", 8)] {
+		if let Some(digits) = raw.strip_prefix(prefix) {
+			if let RadixInt::Val(v) = parse_radix_u128(digits, radix, UnderscorePolicy::None) {
+				if let Some(n) = json_int_from_u128(v, false) {
+					return Value::Number(n);
+				}
+			}
 		}
 	}
 
 	// Decimal integer (avoid matching version numbers like `2.0.0`).
-	if is_yaml_int_syntax(raw) {
-		if let Ok(v) = raw.parse::<i64>() {
-			return Value::Number(v.into());
-		}
-		if let Ok(v) = raw.parse::<u64>() {
-			return Value::Number(v.into());
+	let (neg, rest) = strip_sign(raw);
+	if let RadixInt::Val(v) = parse_radix_u128(rest, 10, UnderscorePolicy::None) {
+		if let Some(n) = json_int_from_u128(v, neg) {
+			return Value::Number(n);
 		}
 	}
 
@@ -2788,11 +2866,6 @@ fn parse_yaml_plain_scalar(s: Cow<'_, str>) -> Value {
 	}
 
 	Value::String(s.into_owned())
-}
-
-fn is_yaml_int_syntax(s: &str) -> bool {
-	let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
-	!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_yaml_float_syntax(s: &str) -> bool {

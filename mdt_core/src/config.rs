@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -390,7 +391,7 @@ const DATA_CACHE_FILE_NAME: &str = "data-v1.json";
 
 #[derive(Debug, Clone, Default)]
 struct DataScriptCache {
-	entries: BTreeMap<String, ScriptCacheEntry>,
+	entries: Vec<(String, ScriptCacheEntry)>,
 }
 
 #[derive(Debug, Clone)]
@@ -398,7 +399,7 @@ struct ScriptCacheEntry {
 	command: String,
 	format: String,
 	watch: Vec<String>,
-	watch_fingerprints: BTreeMap<String, WatchFingerprint>,
+	watch_fingerprints: Vec<(String, WatchFingerprint)>,
 	value: Value,
 }
 
@@ -414,92 +415,107 @@ struct WatchFingerprint {
 }
 
 impl DataScriptCache {
-	fn from_json(value: Value) -> Option<Self> {
-		let Value::Object(mut root) = value else {
-			return None;
-		};
-		if root.get("schema_version")?.as_u64()? != u64::from(DATA_CACHE_SCHEMA_VERSION) {
-			return None;
-		}
-		let Value::Object(raw_entries) = root.remove("entries")? else {
-			return None;
-		};
-		let mut entries = BTreeMap::new();
-		for (ns, raw_entry) in raw_entries {
-			entries.insert(ns, ScriptCacheEntry::from_json(raw_entry)?);
-		}
-		Some(Self { entries })
+	fn get(&self, key: &str) -> Option<&ScriptCacheEntry> {
+		self.entries
+			.iter()
+			.find(|entry| entry.0 == key)
+			.map(|(_, v)| v)
 	}
 
-	fn to_json(&self) -> Value {
-		let entries = self
-			.entries
-			.iter()
-			.map(|(ns, entry)| (ns.clone(), entry.to_json()))
-			.collect();
-		Value::Object(Map::from_iter([
-			(
-				"schema_version".to_string(),
-				Value::from(DATA_CACHE_SCHEMA_VERSION),
-			),
-			("entries".to_string(), Value::Object(entries)),
-		]))
+	fn insert(&mut self, key: String, entry: ScriptCacheEntry) {
+		if let Some(existing) = self.entries.iter_mut().find(|entry| entry.0 == key) {
+			existing.1 = entry;
+		} else {
+			self.entries.push((key, entry));
+			self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+		}
+	}
+
+	fn from_json(value: Value) -> Option<Self> {
+		let Value::Object(root) = value else {
+			return None;
+		};
+		let mut schema_ok = false;
+		let mut raw_entries = None;
+		for (k, v) in map_into_vec(root) {
+			match k.as_str() {
+				"schema_version" => {
+					schema_ok = v.as_u64() == Some(u64::from(DATA_CACHE_SCHEMA_VERSION));
+				}
+				"entries" => raw_entries = Some(v),
+				_ => {}
+			}
+		}
+		if !schema_ok {
+			return None;
+		}
+		let Value::Object(entries_map) = raw_entries? else {
+			return None;
+		};
+		let entries = map_into_vec(entries_map)
+			.into_iter()
+			.map(|(ns, raw)| Some((ns, ScriptCacheEntry::from_json(raw)?)))
+			.collect::<Option<Vec<_>>>()?;
+		Some(Self { entries })
 	}
 }
 
 impl ScriptCacheEntry {
 	fn from_json(value: Value) -> Option<Self> {
-		let Value::Object(mut obj) = value else {
+		let Value::Object(obj) = value else {
 			return None;
 		};
-		let Value::String(command) = obj.remove("command")? else {
-			return None;
-		};
-		let Value::String(format) = obj.remove("format")? else {
-			return None;
-		};
-		let Value::Array(raw_watch) = obj.remove("watch")? else {
-			return None;
-		};
-		let mut watch = Vec::with_capacity(raw_watch.len());
-		for item in raw_watch {
-			let Value::String(s) = item else {
-				return None;
-			};
-			watch.push(s);
-		}
-		let Value::Object(raw_fps) = obj.remove("watch_fingerprints")? else {
-			return None;
-		};
-		let mut watch_fingerprints = BTreeMap::new();
-		for (path, raw_fp) in raw_fps {
-			watch_fingerprints.insert(path, WatchFingerprint::from_json(&raw_fp)?);
+		let mut command = None;
+		let mut format = None;
+		let mut watch = None;
+		let mut watch_fingerprints = None;
+		let mut val = None;
+		for (k, v) in map_into_vec(obj) {
+			match k.as_str() {
+				"command" => {
+					if let Value::String(s) = v {
+						command = Some(s);
+					}
+				}
+				"format" => {
+					if let Value::String(s) = v {
+						format = Some(s);
+					}
+				}
+				"watch" => {
+					if let Value::Array(raw_watch) = v {
+						let mut items = Vec::with_capacity(raw_watch.len());
+						for item in raw_watch {
+							let Value::String(s) = item else {
+								return None;
+							};
+							items.push(s);
+						}
+						watch = Some(items);
+					}
+				}
+				"watch_fingerprints" => {
+					if let Value::Object(raw_fps) = v {
+						let parsed = map_into_vec(raw_fps)
+							.into_iter()
+							.map(|(path, raw_fp)| {
+								Some((path, WatchFingerprint::from_json(&raw_fp)?))
+							})
+							.collect::<Option<Vec<_>>>()?;
+						watch_fingerprints = Some(parsed);
+					}
+				}
+				"value" => val = Some(v),
+				_ => {}
+			}
 		}
 		Some(Self {
-			command,
-			format,
-			watch,
-			watch_fingerprints,
-			value: obj.remove("value")?,
+			command: command?,
+			format: format?,
+			watch: watch?,
+			watch_fingerprints: watch_fingerprints?,
+			value: val?,
 		})
-	}
-
-	fn to_json(&self) -> Value {
-		let fps = self
-			.watch_fingerprints
-			.iter()
-			.map(|(path, fp)| (path.clone(), fp.to_json()))
-			.collect();
-		Value::Object(Map::from_iter([
-			("command".to_string(), Value::String(self.command.clone())),
-			("format".to_string(), Value::String(self.format.clone())),
-			(
-				"watch".to_string(),
-				Value::Array(self.watch.iter().cloned().map(Value::String).collect()),
-			),
-			("watch_fingerprints".to_string(), Value::Object(fps)),
-			("value".to_string(), self.value.clone()),
-		]))
 	}
 }
 
@@ -516,21 +532,6 @@ impl WatchFingerprint {
 			},
 		})
 	}
-
-	fn to_json(&self) -> Value {
-		Value::Object(Map::from_iter([
-			("exists".to_string(), Value::Bool(self.exists)),
-			("size".to_string(), Value::from(self.size)),
-			(
-				"modified_unix_ms".to_string(),
-				Value::from(self.modified_unix_ms),
-			),
-			(
-				"changed_unix_ns".to_string(),
-				Value::from(self.changed_unix_ns),
-			),
-		]))
-	}
 }
 
 fn data_cache_path(root: &Path) -> PathBuf {
@@ -540,12 +541,9 @@ fn data_cache_path(root: &Path) -> PathBuf {
 #[cold]
 #[inline(never)]
 fn load_script_cache(root: &Path) -> DataScriptCache {
-	let Ok(bytes) = std::fs::read(data_cache_path(root)) else {
-		return DataScriptCache::default();
-	};
-
-	serde_json::from_slice::<Value>(&bytes)
+	std::fs::read_to_string(data_cache_path(root))
 		.ok()
+		.and_then(|text| serde_json::from_str::<Value>(&text).ok())
 		.and_then(DataScriptCache::from_json)
 		.unwrap_or_default()
 }
@@ -553,11 +551,48 @@ fn load_script_cache(root: &Path) -> DataScriptCache {
 #[cold]
 #[inline(never)]
 fn save_script_cache(root: &Path, cache: &DataScriptCache) {
-	let cache_path = data_cache_path(root);
-	let Ok(payload) = serde_json::to_vec(&cache.to_json()) else {
-		return;
-	};
-	let _ = crate::remote::write_file_atomic(&cache_path, &payload);
+	let mut out = String::with_capacity(64 + cache.entries.len() * 192);
+	let _ = write!(
+		out,
+		"{{\"schema_version\":{DATA_CACHE_SCHEMA_VERSION},\"entries\":{{"
+	);
+	for (i, (ns, entry)) in cache.entries.iter().enumerate() {
+		let Ok(value_json) = serde_json::to_string(&entry.value) else {
+			return;
+		};
+		if i > 0 {
+			out.push(',');
+		}
+		crate::doctor::push_json_str(&mut out, ns);
+		out.push_str(":{\"command\":");
+		crate::doctor::push_json_str(&mut out, &entry.command);
+		out.push_str(",\"format\":");
+		crate::doctor::push_json_str(&mut out, &entry.format);
+		out.push_str(",\"watch\":[");
+		for (j, watch_path) in entry.watch.iter().enumerate() {
+			if j > 0 {
+				out.push(',');
+			}
+			crate::doctor::push_json_str(&mut out, watch_path);
+		}
+		out.push_str("],\"watch_fingerprints\":{");
+		for (j, (path, fp)) in entry.watch_fingerprints.iter().enumerate() {
+			if j > 0 {
+				out.push(',');
+			}
+			crate::doctor::push_json_str(&mut out, path);
+			let _ = write!(
+				out,
+				":{{\"exists\":{},\"size\":{},\"modified_unix_ms\":{},\"changed_unix_ns\":{}}}",
+				fp.exists, fp.size, fp.modified_unix_ms, fp.changed_unix_ns
+			);
+		}
+		out.push_str("},\"value\":");
+		out.push_str(&value_json);
+		out.push('}');
+	}
+	out.push_str("}}");
+	let _ = crate::remote::write_file_atomic(&data_cache_path(root), out.as_bytes());
 }
 
 fn normalize_path_key(path: &Path) -> String {
@@ -574,22 +609,18 @@ fn validate_formatters(formatters: &[FormatterConfig]) -> MdtResult<()> {
 			));
 		}
 
-		for pattern in &formatter.patterns {
-			validate_formatter_pattern(pattern).map_err(|e| {
-				MdtError::ConfigParse(format!(
-					"invalid formatter pattern `{pattern}` for command `{}`: {e}",
-					formatter.command
-				))
-			})?;
-		}
-
-		for pattern in &formatter.ignore {
-			validate_formatter_pattern(pattern).map_err(|e| {
-				MdtError::ConfigParse(format!(
-					"invalid formatter ignore pattern `{pattern}` for command `{}`: {e}",
-					formatter.command
-				))
-			})?;
+		for (label, list) in [
+			("invalid formatter pattern", &formatter.patterns),
+			("invalid formatter ignore pattern", &formatter.ignore),
+		] {
+			for pattern in list {
+				validate_formatter_pattern(pattern).map_err(|e| {
+					MdtError::ConfigParse(format!(
+						"{label} `{pattern}` for command `{}`: {e}",
+						formatter.command
+					))
+				})?;
+			}
 		}
 	}
 
@@ -846,10 +877,18 @@ impl TemplateNamespaceSource {
 		};
 
 		if let Some(vars) = self.vars() {
-			if let Ok(json) = serde_json::to_string(vars) {
-				out.push_str("|vars=");
-				out.push_str(&json);
+			out.push_str("|vars={");
+			for (i, (k, v)) in vars.iter().enumerate() {
+				if i > 0 {
+					out.push(',');
+				}
+				crate::doctor::push_json_str(&mut out, k);
+				out.push(':');
+				if let Ok(json) = serde_json::to_string(v) {
+					out.push_str(&json);
+				}
 			}
+			out.push('}');
 		}
 		if let Some(allow) = self.data_allowlist() {
 			let mut sorted: Vec<&str> = allow.iter().map(String::as_str).collect();
@@ -923,6 +962,15 @@ pub struct TemplatesConfig {
 
 #[cold]
 #[inline(never)]
+fn ns_err(config_path: Option<&Path>, namespace: &str, detail: &str) -> MdtError {
+	cfg_err(
+		config_path,
+		&format!("`[templates.namespaces.{namespace}]` {detail}"),
+	)
+}
+
+#[cold]
+#[inline(never)]
 fn validate_templates(
 	templates: &TemplatesConfig,
 	root: &Path,
@@ -937,13 +985,13 @@ fn validate_templates(
 		.iter()
 		.map(|path| crate::project::normalize_lexically(&root.join(path)))
 		.collect();
-	let mut seen_local_paths: HashMap<PathBuf, &str> = HashMap::new();
+	let mut seen_local_paths: Vec<(PathBuf, &str)> = Vec::new();
 
 	for (namespace, source) in &templates.namespaces {
 		if !crate::lexer::is_valid_block_name(namespace) {
 			return Err(cfg_err(
 				Some(config_path),
-				format!(
+				&format!(
 					"invalid `[templates.namespaces]` key `{namespace}`: namespace keys must \
 					 match `[A-Za-z_][A-Za-z0-9_-]*` segments separated by `.`"
 				),
@@ -952,12 +1000,10 @@ fn validate_templates(
 
 		if let Some(allowlist) = source.data_allowlist() {
 			if allowlist.iter().any(|key| key.trim().is_empty()) {
-				return Err(cfg_err(
+				return Err(ns_err(
 					Some(config_path),
-					format!(
-						"`[templates.namespaces.{namespace}]` `data` allowlist contains an empty \
-						 entry"
-					),
+					namespace,
+					"`data` allowlist contains an empty entry",
 				));
 			}
 		}
@@ -978,12 +1024,11 @@ fn validate_templates(
 			TemplateNamespaceSource::Git(git) => {
 				let repo = git.git.trim();
 				if repo.is_empty() || repo.starts_with('-') {
-					return Err(cfg_err(
+					return Err(ns_err(
 						Some(config_path),
-						format!(
-							"`[templates.namespaces.{namespace}]` `git` must be a non-empty \
-							 repository URL or path and cannot start with `-`"
-						),
+						namespace,
+						"`git` must be a non-empty repository URL or path and cannot start with \
+						 `-`",
 					));
 				}
 
@@ -991,12 +1036,10 @@ fn validate_templates(
 					+ usize::from(git.tag.is_some())
 					+ usize::from(git.branch.is_some());
 				if ref_count > 1 {
-					return Err(cfg_err(
+					return Err(ns_err(
 						Some(config_path),
-						format!(
-							"`[templates.namespaces.{namespace}]` must specify at most one of \
-							 `rev`, `tag`, or `branch`"
-						),
+						namespace,
+						"must specify at most one of `rev`, `tag`, or `branch`",
 					));
 				}
 
@@ -1008,12 +1051,10 @@ fn validate_templates(
 					if let Some(raw) = value {
 						let trimmed = raw.trim();
 						if trimmed.is_empty() || trimmed.starts_with('-') {
-							return Err(cfg_err(
+							return Err(ns_err(
 								Some(config_path),
-								format!(
-									"`[templates.namespaces.{namespace}]` `{label}` must be \
-									 non-empty and cannot start with `-`"
-								),
+								namespace,
+								&format!("`{label}` must be non-empty and cannot start with `-`"),
 							));
 						}
 					}
@@ -1029,11 +1070,12 @@ fn validate_templates(
 									| std::path::Component::Prefix(_)
 							)
 						}) {
-						return Err(cfg_err(
+						return Err(ns_err(
 							Some(config_path),
-							format!(
-								"`[templates.namespaces.{namespace}]` `path` (`{}`) must be a \
-								 relative path inside the repository without `..`",
+							namespace,
+							&format!(
+								"`path` (`{}`) must be a relative path inside the repository \
+								 without `..`",
 								subpath.display()
 							),
 						));
@@ -1047,23 +1089,19 @@ fn validate_templates(
 						.bytes()
 						.any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 				{
-					return Err(cfg_err(
+					return Err(ns_err(
 						Some(config_path),
-						format!(
-							"`[templates.namespaces.{namespace}]` `url` must be a valid `http://` \
-							 or `https://` URL"
-						),
+						namespace,
+						"`url` must be a valid `http://` or `https://` URL",
 					));
 				}
 
 				if let Some(sha) = &url.sha256 {
 					if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-						return Err(cfg_err(
+						return Err(ns_err(
 							Some(config_path),
-							format!(
-								"`[templates.namespaces.{namespace}]` `sha256` must be a \
-								 64-character hexadecimal SHA-256 digest"
-							),
+							namespace,
+							"`sha256` must be a 64-character hexadecimal SHA-256 digest",
 						));
 					}
 				}
@@ -1080,20 +1118,20 @@ fn validate_local_namespace_path<'a>(
 	root: &Path,
 	config_path: &Path,
 	global_paths: &[PathBuf],
-	seen_local_paths: &mut HashMap<PathBuf, &'a str>,
+	seen_local_paths: &mut Vec<(PathBuf, &'a str)>,
 ) -> MdtResult<()> {
 	if path.as_os_str().is_empty() {
-		return Err(cfg_err(
-			Some(config_path),
-			format!("`[templates.namespaces.{namespace}]` path cannot be empty"),
-		));
+		return Err(ns_err(Some(config_path), namespace, "path cannot be empty"));
 	}
 
 	let normalized = crate::project::normalize_lexically(&root.join(path));
-	if let Some(existing_ns) = seen_local_paths.insert(normalized.clone(), namespace) {
+	if let Some((_, existing_ns)) = seen_local_paths
+		.iter()
+		.find(|entry| entry.0 == normalized)
+	{
 		return Err(cfg_err(
 			Some(config_path),
-			format!(
+			&format!(
 				"`[templates.namespaces]` entries `{existing_ns}` and `{namespace}` map to the \
 				 same path `{}`",
 				normalize_path_key(path)
@@ -1104,7 +1142,7 @@ fn validate_local_namespace_path<'a>(
 	if global_paths.iter().any(|global| global == &normalized) {
 		return Err(cfg_err(
 			Some(config_path),
-			format!(
+			&format!(
 				"path `{}` cannot appear in both `[templates] paths` and \
 				 `[templates.namespaces.{namespace}]`",
 				normalize_path_key(path)
@@ -1112,12 +1150,13 @@ fn validate_local_namespace_path<'a>(
 		));
 	}
 
+	seen_local_paths.push((normalized, namespace));
 	Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn cfg_err(config_path: Option<&Path>, message: impl std::fmt::Display) -> MdtError {
+fn cfg_err(config_path: Option<&Path>, message: &str) -> MdtError {
 	match config_path {
 		Some(path) => MdtError::ConfigParse(format!("{}: {message}", path.display())),
 		None => MdtError::ConfigParse(message.to_string()),
@@ -1141,11 +1180,24 @@ fn value_type_name(value: &Value) -> &'static str {
 fn type_err(config_path: Option<&Path>, field: &str, expected: &str, found: &Value) -> MdtError {
 	cfg_err(
 		config_path,
-		format!(
+		&format!(
 			"invalid type for `{field}`: expected {expected}, found {}",
 			value_type_name(found)
 		),
 	)
+}
+
+#[cold]
+#[inline(never)]
+fn sub_type_err(
+	config_path: Option<&Path>,
+	prefix: &str,
+	key: &str,
+	suffix: &str,
+	expected: &str,
+	found: &Value,
+) -> MdtError {
+	type_err(config_path, &format!("{prefix}{key}{suffix}"), expected, found)
 }
 
 #[cold]
@@ -1156,21 +1208,73 @@ fn unknown_field_err(
 	field: &str,
 	expected: &str,
 ) -> MdtError {
-	cfg_err(
+	if section.is_empty() {
+		cfg_err(
+			config_path,
+			&format!("unknown field `{field}`, expected {expected}"),
+		)
+	} else {
+		cfg_err(
+			config_path,
+			&format!("unknown field `{field}` in `{section}`, expected {expected}"),
+		)
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_sub_field_err(
+	config_path: Option<&Path>,
+	prefix: &str,
+	key: &str,
+	field: &str,
+	expected: &str,
+) -> MdtError {
+	unknown_field_err(
 		config_path,
-		format!("unknown field `{field}` in `{section}`, expected {expected}"),
+		&format!("[{prefix}.{key}]"),
+		field,
+		expected,
 	)
 }
 
 #[cold]
 #[inline(never)]
-fn expect_table(
+fn unknown_variant_err(
+	config_path: Option<&Path>,
+	field: &str,
+	found: &str,
+	expected: &str,
+) -> MdtError {
+	cfg_err(
+		config_path,
+		&format!("unknown variant `{found}` for `{field}`, expected {expected}"),
+	)
+}
+
+#[cold]
+#[inline(never)]
+fn missing_field_err(config_path: Option<&Path>, section: &str, field: &str) -> MdtError {
+	cfg_err(config_path, &format!("`{section}` entry missing `{field}`"))
+}
+
+/// Convert a [`serde_json::Map`] into a sorted `Vec` in one non-inlined place
+/// so `serde_json::map::IntoIter` is not duplicated across every config loop.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_into_vec(table: Map<String, Value>) -> Vec<(String, Value)> {
+	table.into_iter().collect()
+}
+
+#[cold]
+#[inline(never)]
+fn expect_table_entries(
 	value: Value,
 	field: &str,
 	config_path: Option<&Path>,
-) -> MdtResult<Map<String, Value>> {
+) -> MdtResult<Vec<(String, Value)>> {
 	match value {
-		Value::Object(table) => Ok(table),
+		Value::Object(table) => Ok(map_into_vec(table)),
 		other => Err(type_err(config_path, field, "table", &other)),
 	}
 }
@@ -1190,6 +1294,22 @@ fn expect_bool(value: Value, field: &str, config_path: Option<&Path>) -> MdtResu
 	match value {
 		Value::Bool(b) => Ok(b),
 		other => Err(type_err(config_path, field, "boolean", &other)),
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn expect_u64(value: Value, field: &str, config_path: Option<&Path>) -> MdtResult<u64> {
+	match value {
+		Value::Number(n) if !n.is_f64() => {
+			n.as_u64().ok_or_else(|| {
+				cfg_err(
+					config_path,
+					&format!("`{field}` must be a non-negative integer"),
+				)
+			})
+		}
+		other => Err(type_err(config_path, field, "integer", &other)),
 	}
 }
 
@@ -1241,7 +1361,7 @@ fn parse_padding_value(
 				.ok_or_else(|| {
 					cfg_err(
 						config_path,
-						format!("`{field}` must be a non-negative integer"),
+						&format!("`{field}` must be a non-negative integer"),
 					)
 				})
 		}
@@ -1291,38 +1411,40 @@ fn parse_data_source_value(
 	key_name: &str,
 	config_path: Option<&Path>,
 ) -> MdtResult<DataSource> {
+	const STR_FIELDS: [(&str, &str); 3] = [
+		("path", "data.path"),
+		("format", "data.format"),
+		("command", "data.command"),
+	];
+
 	match value {
 		Value::String(s) => Ok(DataSource::Path(PathBuf::from(s))),
 		Value::Object(table) => {
-			let mut path: Option<PathBuf> = None;
-			let mut format: Option<String> = None;
-			let mut command: Option<String> = None;
+			let mut strs: [Option<String>; 3] = [None, None, None];
 			let mut watch: Option<Vec<PathBuf>> = None;
 
-			for (k, v) in table {
-				match k.as_str() {
-					"path" => {
-						path = Some(PathBuf::from(expect_string(v, "data.path", config_path)?));
-					}
-					"format" => format = Some(expect_string(v, "data.format", config_path)?),
-					"command" => command = Some(expect_string(v, "data.command", config_path)?),
-					"watch" => watch = Some(expect_path_vec(v, "data.watch", config_path)?),
-					other => {
-						return Err(unknown_field_err(
-							config_path,
-							&format!("[data.{key_name}]"),
-							other,
-							"one of `path`, `format`, `command`, `watch`",
-						));
-					}
+			for (k, v) in map_into_vec(table) {
+				if let Some(idx) = STR_FIELDS.iter().position(|(name, _)| *name == k.as_str()) {
+					strs[idx] = Some(expect_string(v, STR_FIELDS[idx].1, config_path)?);
+				} else if k == "watch" {
+					watch = Some(expect_path_vec(v, "data.watch", config_path)?);
+				} else {
+					return Err(unknown_sub_field_err(
+						config_path,
+						"data",
+						key_name,
+						&k,
+						"one of `path`, `format`, `command`, `watch`",
+					));
 				}
 			}
 
+			let [path, format, command] = strs;
 			if let Some(command) = command {
 				if path.is_some() {
 					return Err(cfg_err(
 						config_path,
-						format!(
+						&format!(
 							"data source `{key_name}` cannot specify both `path` and `command`"
 						),
 					));
@@ -1336,20 +1458,23 @@ fn parse_data_source_value(
 				if watch.is_some() {
 					return Err(cfg_err(
 						config_path,
-						format!("file data source `{key_name}` does not support `watch`"),
+						&format!("file data source `{key_name}` does not support `watch`"),
 					));
 				}
 				let format = format.ok_or_else(|| {
 					cfg_err(
 						config_path,
-						format!("data source `{key_name}` is missing required field `format`"),
+						&format!("data source `{key_name}` is missing required field `format`"),
 					)
 				})?;
-				Ok(DataSource::Typed(TypedDataSource { path, format }))
+				Ok(DataSource::Typed(TypedDataSource {
+					path: PathBuf::from(path),
+					format,
+				}))
 			} else {
 				Err(cfg_err(
 					config_path,
-					format!(
+					&format!(
 						"data source `{key_name}` table must specify `path` (with `format`) or \
 						 `command`"
 					),
@@ -1357,9 +1482,11 @@ fn parse_data_source_value(
 			}
 		}
 		other => {
-			Err(type_err(
+			Err(sub_type_err(
 				config_path,
-				&format!("data.{key_name}"),
+				"data.",
+				key_name,
+				"",
 				"string or table",
 				&other,
 			))
@@ -1374,42 +1501,37 @@ fn parse_template_namespace_source_value(
 	ns: &str,
 	config_path: Option<&Path>,
 ) -> MdtResult<TemplateNamespaceSource> {
+	const STR_KEYS: [&str; 7] = ["path", "git", "rev", "tag", "branch", "url", "sha256"];
+
 	match value {
 		Value::String(s) => Ok(TemplateNamespaceSource::Path(PathBuf::from(s))),
 		Value::Object(table) => {
-			let mut path: Option<PathBuf> = None;
-			let mut git: Option<String> = None;
-			let mut rev: Option<String> = None;
-			let mut tag: Option<String> = None;
-			let mut branch: Option<String> = None;
-			let mut url: Option<String> = None;
-			let mut sha256: Option<String> = None;
+			let mut strs: [Option<String>; 7] = [None, None, None, None, None, None, None];
 			let mut vars: BTreeMap<String, Value> = BTreeMap::new();
 			let mut data: Option<Vec<String>> = None;
 
-			for (k, v) in table {
-				match k.as_str() {
-					"path" => path = Some(PathBuf::from(expect_string(v, "path", config_path)?)),
-					"git" => git = Some(expect_string(v, "git", config_path)?),
-					"rev" => rev = Some(expect_string(v, "rev", config_path)?),
-					"tag" => tag = Some(expect_string(v, "tag", config_path)?),
-					"branch" => branch = Some(expect_string(v, "branch", config_path)?),
-					"url" => url = Some(expect_string(v, "url", config_path)?),
-					"sha256" => sha256 = Some(expect_string(v, "sha256", config_path)?),
-					"vars" => vars.extend(expect_table(v, "vars", config_path)?),
-					"data" => data = Some(expect_string_vec(v, "data", config_path)?),
-					other => {
-						return Err(unknown_field_err(
-							config_path,
-							&format!("[templates.namespaces.{ns}]"),
-							other,
-							"one of `path`, `git`, `rev`, `tag`, `branch`, `url`, `sha256`, \
-							 `vars`, `data`",
-						));
+			for (k, v) in map_into_vec(table) {
+				if let Some(idx) = STR_KEYS.iter().position(|&name| name == k.as_str()) {
+					strs[idx] = Some(expect_string(v, STR_KEYS[idx], config_path)?);
+				} else if k == "vars" {
+					for (vk, vv) in expect_table_entries(v, "vars", config_path)? {
+						vars.insert(vk, vv);
 					}
+				} else if k == "data" {
+					data = Some(expect_string_vec(v, "data", config_path)?);
+				} else {
+					return Err(unknown_sub_field_err(
+						config_path,
+						"templates.namespaces",
+						ns,
+						&k,
+						"one of `path`, `git`, `rev`, `tag`, `branch`, `url`, `sha256`, `vars`, \
+						 `data`",
+					));
 				}
 			}
 
+			let [path, git, rev, tag, branch, url, sha256] = strs;
 			if let Some(git) = git {
 				if url.is_some() || sha256.is_some() {
 					return Err(cfg_err(
@@ -1422,7 +1544,7 @@ fn parse_template_namespace_source_value(
 					rev,
 					tag,
 					branch,
-					path,
+					path: path.map(PathBuf::from),
 					vars,
 					data,
 				}))
@@ -1448,28 +1570,251 @@ fn parse_template_namespace_source_value(
 					));
 				}
 				Ok(TemplateNamespaceSource::Local(LocalTemplateSource {
-					path,
+					path: PathBuf::from(path),
 					vars,
 					data,
 				}))
 			} else {
-				Err(cfg_err(
+				Err(ns_err(
 					config_path,
-					format!(
-						"`[templates.namespaces.{ns}]` table must specify `path`, `git`, or `url`"
-					),
+					ns,
+					"table must specify `path`, `git`, or `url`",
 				))
 			}
 		}
 		other => {
-			Err(type_err(
+			Err(sub_type_err(
 				config_path,
-				&format!("[templates.namespaces.{ns}]"),
+				"[templates.namespaces.",
+				ns,
+				"]",
 				"string or table",
 				&other,
 			))
 		}
 	}
+}
+
+#[cold]
+#[inline(never)]
+fn parse_exclude_config(value: Value, config_path: Option<&Path>) -> MdtResult<ExcludeConfig> {
+	let mut exclude = ExcludeConfig::default();
+	for (k, v) in expect_table_entries(value, "exclude", config_path)? {
+		match k.as_str() {
+			"patterns" => exclude.patterns = expect_string_vec(v, "exclude.patterns", config_path)?,
+			"markdown_codeblocks" => {
+				exclude.markdown_codeblocks = parse_code_block_filter(v, config_path)?;
+			}
+			"blocks" => exclude.blocks = expect_string_vec(v, "exclude.blocks", config_path)?,
+			other => {
+				return Err(unknown_field_err(
+					config_path,
+					"[exclude]",
+					other,
+					"one of `patterns`, `markdown_codeblocks`, `blocks`",
+				));
+			}
+		}
+	}
+	Ok(exclude)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_include_config(value: Value, config_path: Option<&Path>) -> MdtResult<IncludeConfig> {
+	let mut include = IncludeConfig::default();
+	for (k, v) in expect_table_entries(value, "include", config_path)? {
+		if k == "patterns" {
+			include.patterns = expect_string_vec(v, "include.patterns", config_path)?;
+		} else {
+			return Err(unknown_field_err(
+				config_path,
+				"[include]",
+				&k,
+				"`patterns`",
+			));
+		}
+	}
+	Ok(include)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_templates_config(value: Value, config_path: Option<&Path>) -> MdtResult<TemplatesConfig> {
+	let mut templates = TemplatesConfig::default();
+	for (k, v) in expect_table_entries(value, "templates", config_path)? {
+		match k.as_str() {
+			"paths" => templates.paths = expect_path_vec(v, "templates.paths", config_path)?,
+			"namespaces" => {
+				for (ns, src) in expect_table_entries(v, "templates.namespaces", config_path)? {
+					let parsed = parse_template_namespace_source_value(src, &ns, config_path)?;
+					templates.namespaces.insert(ns, parsed);
+				}
+			}
+			other => {
+				return Err(unknown_field_err(
+					config_path,
+					"[templates]",
+					other,
+					"one of `paths`, `namespaces`",
+				));
+			}
+		}
+	}
+	Ok(templates)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_padding_config(value: Value, config_path: Option<&Path>) -> MdtResult<PaddingConfig> {
+	let mut before = PaddingValue::default();
+	let mut after = PaddingValue::default();
+	for (k, v) in expect_table_entries(value, "padding", config_path)? {
+		match k.as_str() {
+			"before" => before = parse_padding_value(v, "padding.before", config_path)?,
+			"after" => after = parse_padding_value(v, "padding.after", config_path)?,
+			other => {
+				return Err(unknown_field_err(
+					config_path,
+					"[padding]",
+					other,
+					"one of `before`, `after`",
+				));
+			}
+		}
+	}
+	Ok(PaddingConfig { before, after })
+}
+
+#[cold]
+#[inline(never)]
+fn parse_format_config(value: Value, config_path: Option<&Path>) -> MdtResult<FormatConfig> {
+	let mut format = FormatConfig::default();
+	for (k, v) in expect_table_entries(value, "format", config_path)? {
+		match k.as_str() {
+			"preset" => {
+				let s = expect_string(v, "format.preset", config_path)?;
+				if s == "dprint-markdown" {
+					format.preset = Some(FormatPreset::DprintMarkdown);
+				} else {
+					return Err(unknown_variant_err(
+						config_path,
+						"format.preset",
+						&s,
+						"`dprint-markdown`",
+					));
+				}
+			}
+			"tables" => format.tables = Some(expect_bool(v, "format.tables", config_path)?),
+			"trailing_whitespace" => {
+				format.trailing_whitespace =
+					Some(expect_bool(v, "format.trailing_whitespace", config_path)?);
+			}
+			other => {
+				return Err(unknown_field_err(
+					config_path,
+					"[format]",
+					other,
+					"one of `preset`, `tables`, `trailing_whitespace`",
+				));
+			}
+		}
+	}
+	Ok(format)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_formatters_config(
+	value: Value,
+	config_path: Option<&Path>,
+) -> MdtResult<Vec<FormatterConfig>> {
+	let Value::Array(items) = value else {
+		return Err(type_err(
+			config_path,
+			"formatters",
+			"array of tables",
+			&value,
+		));
+	};
+	let mut formatters = Vec::with_capacity(items.len());
+	for item in items {
+		let mut command = None;
+		let mut patterns = None;
+		let mut ignore = Vec::new();
+		for (k, v) in expect_table_entries(item, "formatters", config_path)? {
+			match k.as_str() {
+				"command" => command = Some(expect_string(v, "formatters.command", config_path)?),
+				"patterns" => {
+					patterns = Some(expect_string_vec(v, "formatters.patterns", config_path)?);
+				}
+				"ignore" => ignore = expect_string_vec(v, "formatters.ignore", config_path)?,
+				other => {
+					return Err(unknown_field_err(
+						config_path,
+						"[[formatters]]",
+						other,
+						"one of `command`, `patterns`, `ignore`",
+					));
+				}
+			}
+		}
+		let command =
+			command.ok_or_else(|| missing_field_err(config_path, "[[formatters]]", "command"))?;
+		let patterns =
+			patterns.ok_or_else(|| missing_field_err(config_path, "[[formatters]]", "patterns"))?;
+		formatters.push(FormatterConfig {
+			command,
+			patterns,
+			ignore,
+		});
+	}
+	Ok(formatters)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_check_config(value: Value, config_path: Option<&Path>) -> MdtResult<CheckConfig> {
+	let mut check = CheckConfig::default();
+	for (k, v) in expect_table_entries(value, "check", config_path)? {
+		if k == "comparison" {
+			let s = expect_string(v, "check.comparison", config_path)?;
+			check.comparison = match s.as_str() {
+				"strict" => ComparisonMode::Strict,
+				"lenient" => ComparisonMode::Lenient,
+				other => {
+					return Err(unknown_variant_err(
+						config_path,
+						"check.comparison",
+						other,
+						"`strict` or `lenient`",
+					));
+				}
+			};
+		} else {
+			return Err(unknown_field_err(
+				config_path,
+				"[check]",
+				&k,
+				"`comparison`",
+			));
+		}
+	}
+	Ok(check)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_data_section(
+	value: Value,
+	config_path: Option<&Path>,
+) -> MdtResult<BTreeMap<String, DataSource>> {
+	let mut data = BTreeMap::new();
+	for (ns, entry) in expect_table_entries(value, "data", config_path)? {
+		let parsed = parse_data_source_value(entry, &ns, config_path)?;
+		data.insert(ns, parsed);
+	}
+	Ok(data)
 }
 
 impl MdtConfig {
@@ -1495,291 +1840,48 @@ impl MdtConfig {
 	#[cold]
 	#[inline(never)]
 	fn from_json_value(value: Value, config_path: Option<&Path>) -> MdtResult<Self> {
-		let root_table = expect_table(value, "mdt.toml", config_path)?;
+		let mut config = Self {
+			data: BTreeMap::new(),
+			exclude: ExcludeConfig::default(),
+			include: IncludeConfig::default(),
+			templates: TemplatesConfig::default(),
+			max_file_size: DEFAULT_MAX_FILE_SIZE,
+			padding: None,
+			format: FormatConfig::default(),
+			formatters: Vec::new(),
+			disable_gitignore: false,
+			check: CheckConfig::default(),
+		};
 
-		let mut data = BTreeMap::new();
-		let mut exclude = ExcludeConfig::default();
-		let mut include = IncludeConfig::default();
-		let mut templates = TemplatesConfig::default();
-		let mut max_file_size = DEFAULT_MAX_FILE_SIZE;
-		let mut padding = None;
-		let mut format = FormatConfig::default();
-		let mut formatters = Vec::new();
-		let mut disable_gitignore = false;
-		let mut check = CheckConfig::default();
-
-		for (key, val) in root_table {
+		for (key, val) in expect_table_entries(value, "mdt.toml", config_path)? {
 			match key.as_str() {
-				"data" => {
-					for (ns, entry) in expect_table(val, "data", config_path)? {
-						let parsed = parse_data_source_value(entry, &ns, config_path)?;
-						data.insert(ns, parsed);
-					}
-				}
-				"exclude" => {
-					for (k, v) in expect_table(val, "exclude", config_path)? {
-						match k.as_str() {
-							"patterns" => {
-								exclude.patterns =
-									expect_string_vec(v, "exclude.patterns", config_path)?;
-							}
-							"markdown_codeblocks" => {
-								exclude.markdown_codeblocks =
-									parse_code_block_filter(v, config_path)?;
-							}
-							"blocks" => {
-								exclude.blocks =
-									expect_string_vec(v, "exclude.blocks", config_path)?;
-							}
-							other => {
-								return Err(unknown_field_err(
-									config_path,
-									"[exclude]",
-									other,
-									"one of `patterns`, `markdown_codeblocks`, `blocks`",
-								));
-							}
-						}
-					}
-				}
-				"include" => {
-					for (k, v) in expect_table(val, "include", config_path)? {
-						match k.as_str() {
-							"patterns" => {
-								include.patterns =
-									expect_string_vec(v, "include.patterns", config_path)?;
-							}
-							other => {
-								return Err(unknown_field_err(
-									config_path,
-									"[include]",
-									other,
-									"`patterns`",
-								));
-							}
-						}
-					}
-				}
-				"templates" => {
-					for (k, v) in expect_table(val, "templates", config_path)? {
-						match k.as_str() {
-							"paths" => {
-								templates.paths =
-									expect_path_vec(v, "templates.paths", config_path)?;
-							}
-							"namespaces" => {
-								for (ns, src) in
-									expect_table(v, "templates.namespaces", config_path)?
-								{
-									let parsed = parse_template_namespace_source_value(
-										src,
-										&ns,
-										config_path,
-									)?;
-									templates.namespaces.insert(ns, parsed);
-								}
-							}
-							other => {
-								return Err(unknown_field_err(
-									config_path,
-									"[templates]",
-									other,
-									"one of `paths`, `namespaces`",
-								));
-							}
-						}
-					}
-				}
+				"data" => config.data = parse_data_section(val, config_path)?,
+				"exclude" => config.exclude = parse_exclude_config(val, config_path)?,
+				"include" => config.include = parse_include_config(val, config_path)?,
+				"templates" => config.templates = parse_templates_config(val, config_path)?,
 				"max_file_size" => {
-					match val {
-						Value::Number(n) if !n.is_f64() => {
-							max_file_size = n.as_u64().ok_or_else(|| {
-								cfg_err(
-									config_path,
-									"`max_file_size` must be a non-negative integer",
-								)
-							})?;
-						}
-						other => {
-							return Err(type_err(config_path, "max_file_size", "integer", &other));
-						}
-					}
+					config.max_file_size = expect_u64(val, "max_file_size", config_path)?;
 				}
-				"padding" => {
-					let mut before = PaddingValue::default();
-					let mut after = PaddingValue::default();
-					for (k, v) in expect_table(val, "padding", config_path)? {
-						match k.as_str() {
-							"before" => {
-								before = parse_padding_value(v, "padding.before", config_path)?;
-							}
-							"after" => {
-								after = parse_padding_value(v, "padding.after", config_path)?;
-							}
-							other => {
-								return Err(unknown_field_err(
-									config_path,
-									"[padding]",
-									other,
-									"one of `before`, `after`",
-								));
-							}
-						}
-					}
-					padding = Some(PaddingConfig { before, after });
-				}
-				"format" => {
-					for (k, v) in expect_table(val, "format", config_path)? {
-						match k.as_str() {
-							"preset" => {
-								let s = expect_string(v, "format.preset", config_path)?;
-								match s.as_str() {
-									"dprint-markdown" => {
-										format.preset = Some(FormatPreset::DprintMarkdown);
-									}
-									other => {
-										return Err(cfg_err(
-											config_path,
-											format!(
-												"unknown variant `{other}` for `format.preset`, \
-												 expected `dprint-markdown`"
-											),
-										));
-									}
-								}
-							}
-							"tables" => {
-								format.tables = Some(expect_bool(v, "format.tables", config_path)?);
-							}
-							"trailing_whitespace" => {
-								format.trailing_whitespace = Some(expect_bool(
-									v,
-									"format.trailing_whitespace",
-									config_path,
-								)?);
-							}
-							other => {
-								return Err(unknown_field_err(
-									config_path,
-									"[format]",
-									other,
-									"one of `preset`, `tables`, `trailing_whitespace`",
-								));
-							}
-						}
-					}
-				}
-				"formatters" => {
-					let Value::Array(items) = val else {
-						return Err(type_err(
-							config_path,
-							"formatters",
-							"array of tables",
-							&val,
-						));
-					};
-					for item in items {
-						let mut command: Option<String> = None;
-						let mut patterns: Option<Vec<String>> = None;
-						let mut ignore: Vec<String> = Vec::new();
-						for (k, v) in expect_table(item, "formatters", config_path)? {
-							match k.as_str() {
-								"command" => {
-									command =
-										Some(expect_string(v, "formatters.command", config_path)?);
-								}
-								"patterns" => {
-									patterns = Some(expect_string_vec(
-										v,
-										"formatters.patterns",
-										config_path,
-									)?);
-								}
-								"ignore" => {
-									ignore = expect_string_vec(v, "formatters.ignore", config_path)?;
-								}
-								other => {
-									return Err(unknown_field_err(
-										config_path,
-										"[[formatters]]",
-										other,
-										"one of `command`, `patterns`, `ignore`",
-									));
-								}
-							}
-						}
-						let command = command.ok_or_else(|| {
-							cfg_err(config_path, "`[[formatters]]` entry missing `command`")
-						})?;
-						let patterns = patterns.ok_or_else(|| {
-							cfg_err(config_path, "`[[formatters]]` entry missing `patterns`")
-						})?;
-						formatters.push(FormatterConfig {
-							command,
-							patterns,
-							ignore,
-						});
-					}
-				}
+				"padding" => config.padding = Some(parse_padding_config(val, config_path)?),
+				"format" => config.format = parse_format_config(val, config_path)?,
+				"formatters" => config.formatters = parse_formatters_config(val, config_path)?,
 				"disable_gitignore" => {
-					disable_gitignore = expect_bool(val, "disable_gitignore", config_path)?;
+					config.disable_gitignore = expect_bool(val, "disable_gitignore", config_path)?;
 				}
-				"check" => {
-					for (k, v) in expect_table(val, "check", config_path)? {
-						match k.as_str() {
-							"comparison" => {
-								let s = expect_string(v, "check.comparison", config_path)?;
-								check.comparison = match s.as_str() {
-									"strict" => ComparisonMode::Strict,
-									"lenient" => ComparisonMode::Lenient,
-									other => {
-										return Err(cfg_err(
-											config_path,
-											format!(
-												"unknown variant `{other}` for \
-												 `check.comparison`, expected `strict` or \
-												 `lenient`"
-											),
-										));
-									}
-								};
-							}
-							other => {
-								return Err(unknown_field_err(
-									config_path,
-									"[check]",
-									other,
-									"`comparison`",
-								));
-							}
-						}
-					}
-				}
+				"check" => config.check = parse_check_config(val, config_path)?,
 				other => {
-					return Err(cfg_err(
+					return Err(unknown_field_err(
 						config_path,
-						format!(
-							"unknown field `{other}`, expected one of `data`, `exclude`, \
-							 `include`, `templates`, `max_file_size`, `padding`, `format`, \
-							 `formatters`, `disable_gitignore`, `check`"
-						),
+						"",
+						other,
+						"one of `data`, `exclude`, `include`, `templates`, `max_file_size`, \
+						 `padding`, `format`, `formatters`, `disable_gitignore`, `check`",
 					));
 				}
 			}
 		}
 
-		Ok(Self {
-			data,
-			exclude,
-			include,
-			templates,
-			max_file_size,
-			padding,
-			format,
-			formatters,
-			disable_gitignore,
-			check,
-		})
+		Ok(config)
 	}
 
 	/// Load and validate an [`MdtConfig`] from an already-resolved config file path.
@@ -1789,7 +1891,7 @@ impl MdtConfig {
 		crate::mdt_debug!("loading config file config_path={}", config_path.display());
 		let content = std::fs::read_to_string(config_path)?;
 		let raw = crate::data_parsers::parse_toml_str(&content)
-			.map_err(|error| cfg_err(Some(config_path), error))?;
+			.map_err(|error| cfg_err(Some(config_path), &error))?;
 		let config = Self::from_json_value(raw, Some(config_path))?;
 		validate_formatters(&config.formatters)?;
 		validate_templates(&config.templates, root, config_path)?;
@@ -1798,7 +1900,7 @@ impl MdtConfig {
 			Glob::new(pattern).map_err(|error| {
 				cfg_err(
 					Some(config_path),
-					format!("invalid `[include] patterns` entry `{pattern}`: {error}"),
+					&format!("invalid `[include] patterns` entry `{pattern}`: {error}"),
 				)
 			})?;
 		}
@@ -1839,29 +1941,9 @@ impl MdtConfig {
 			crate::mdt_trace!("loading data namespace namespace={namespace}");
 
 			let value = match source {
-				DataSource::Path(rel_path) => {
-					let abs_path = root.join(rel_path);
-					let content = std::fs::read_to_string(&abs_path).map_err(|e| {
-						MdtError::DataFile {
-							path: rel_path.display().to_string(),
-							reason: e.to_string(),
-						}
-					})?;
-					let ext = abs_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-					let format = to_ascii_lowercase_cow(ext);
-					parse_data_file(&content, &format, rel_path)?
-				}
+				DataSource::Path(rel_path) => load_file_data_source(root, rel_path, None)?,
 				DataSource::Typed(typed) => {
-					let rel_path = typed.path.as_path();
-					let abs_path = root.join(rel_path);
-					let content = std::fs::read_to_string(&abs_path).map_err(|e| {
-						MdtError::DataFile {
-							path: rel_path.display().to_string(),
-							reason: e.to_string(),
-						}
-					})?;
-					let format = to_ascii_lowercase_cow(typed.format.trim());
-					parse_data_file(&content, &format, rel_path)?
+					load_file_data_source(root, &typed.path, Some(typed.format.trim()))?
 				}
 				DataSource::Script(script) => {
 					if script.watch.is_empty() {
@@ -1884,10 +1966,37 @@ impl MdtConfig {
 			}
 		}
 
-		crate::mdt_debug!("data loading complete namespaces_loaded={} data_sources={}", data.len(), self.data.len());
+		crate::mdt_debug!(
+			"data loading complete namespaces_loaded={} data_sources={}",
+			data.len(),
+			self.data.len()
+		);
 
 		Ok(data)
 	}
+}
+
+#[inline(never)]
+fn load_file_data_source(
+	root: &Path,
+	rel_path: &Path,
+	explicit_format: Option<&str>,
+) -> MdtResult<Value> {
+	let abs_path = root.join(rel_path);
+	let content = std::fs::read_to_string(&abs_path).map_err(|e| {
+		MdtError::DataFile {
+			path: rel_path.display().to_string(),
+			reason: e.to_string(),
+		}
+	})?;
+	let raw_format = explicit_format.unwrap_or_else(|| {
+		abs_path
+			.extension()
+			.and_then(|e| e.to_str())
+			.unwrap_or("")
+	});
+	let format = to_ascii_lowercase_cow(raw_format);
+	parse_data_file(&content, &format, rel_path)
 }
 
 fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
@@ -1926,7 +2035,7 @@ fn load_script_data_source(
 	watch.sort();
 	watch.dedup();
 
-	let watch_fingerprints: BTreeMap<String, WatchFingerprint> = watch
+	let watch_fingerprints: Vec<(String, WatchFingerprint)> = watch
 		.iter()
 		.map(|watch_path| {
 			let abs_watch = root.join(watch_path);
@@ -1936,10 +2045,10 @@ fn load_script_data_source(
 
 	// Only use the cache when explicit watch files are configured and all of
 	// them exist; otherwise nothing could ever invalidate the cached output.
-	let cacheable = !watch.is_empty() && watch_fingerprints.values().all(|print| print.exists);
+	let cacheable = !watch.is_empty() && watch_fingerprints.iter().all(|(_, print)| print.exists);
 
 	if cacheable {
-		if let Some(cached) = cache.entries.get(namespace) {
+		if let Some(cached) = cache.get(namespace) {
 			if cached.command == script.command
 				&& cached.format == *format
 				&& cached.watch == watch
@@ -1954,7 +2063,7 @@ fn load_script_data_source(
 	let value = parse_data_file(&stdout, &format, Path::new(namespace))?;
 
 	if cacheable {
-		cache.entries.insert(
+		cache.insert(
 			namespace.to_string(),
 			ScriptCacheEntry {
 				command: script.command.clone(),
@@ -2012,6 +2121,7 @@ fn execute_script(root: &Path, namespace: &str, command: &str) -> MdtResult<Stri
 
 /// Parse a data file's content into a `serde_json::Value` based on its
 /// format.
+#[inline(never)]
 fn parse_data_file(content: &str, format: &str, path: &Path) -> MdtResult<Value> {
 	match format {
 		"text" | "string" | "raw" | "txt" => {
@@ -2023,18 +2133,23 @@ fn parse_data_file(content: &str, format: &str, path: &Path) -> MdtResult<Value>
 				.unwrap_or(content);
 			Ok(Value::String(text.to_string()))
 		}
-		"json" => {
-			serde_json::from_str(content).map_err(|e| {
-				MdtError::DataFile {
-					path: path.display().to_string(),
-					reason: e.to_string(),
-				}
-			})
-		}
 		"toml" => crate::data_parsers::parse_toml(content, path),
-		"yaml" | "yml" => crate::data_parsers::parse_yaml(content, &path.to_string_lossy()),
-		"kdl" => crate::data_parsers::parse_kdl(content, &path.to_string_lossy()),
-		"ini" => crate::data_parsers::parse_ini(content, &path.to_string_lossy()),
+		"json" | "yaml" | "yml" | "kdl" | "ini" => {
+			let path_display = path.to_string_lossy();
+			match format {
+				"json" => {
+					serde_json::from_str(content).map_err(|e| {
+						MdtError::DataFile {
+							path: path_display.into_owned(),
+							reason: e.to_string(),
+						}
+					})
+				}
+				"yaml" | "yml" => crate::data_parsers::parse_yaml(content, &path_display),
+				"kdl" => crate::data_parsers::parse_kdl(content, &path_display),
+				_ => crate::data_parsers::parse_ini(content, &path_display),
+			}
+		}
 		other => Err(MdtError::UnsupportedDataFormat(other.to_string())),
 	}
 }

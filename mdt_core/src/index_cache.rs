@@ -30,7 +30,7 @@ pub(crate) const CACHE_SCHEMA_VERSION: u32 = 3;
 const MANIFEST_FILE_NAME: &str = "index-v2.json";
 const BINARY_INDEX_FILE_NAME: &str = "index-v3.bin";
 const BINARY_MAGIC: &[u8; 4] = b"MDTC";
-const BINARY_FORMAT_VERSION: u32 = 7;
+const BINARY_FORMAT_VERSION: u32 = 8;
 const BINARY_HEADER_LEN: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +445,14 @@ pub(crate) fn changed_unix_ns(metadata: &Metadata) -> u64 {
 	}
 }
 
+/// Parse a UTF-8 JSON byte slice via [`serde_json::from_str`] so the binary
+/// links only `StrRead` instead of a duplicate `SliceRead` deserializer.
+pub(crate) fn parse_json_bytes(bytes: &[u8]) -> Option<Value> {
+	std::str::from_utf8(bytes)
+		.ok()
+		.and_then(|text| serde_json::from_str::<Value>(text).ok())
+}
+
 /// Read `index-v2.json` and Section 1 of `index-v3.bin` (fingerprint table
 /// only), validating schema version, generation, and 16-byte project key hash
 /// without decoding any pools or block payloads.
@@ -463,9 +471,8 @@ pub(crate) fn load_headers(
 		Err(_) => return (None, true),
 	};
 
-	let Some(manifest) = serde_json::from_slice::<Value>(&manifest_bytes)
-		.ok()
-		.and_then(|v| CacheManifest::from_json_value(&v))
+	let Some(manifest) =
+		parse_json_bytes(&manifest_bytes).and_then(|v| CacheManifest::from_json_value(&v))
 	else {
 		return (None, true);
 	};
@@ -499,7 +506,7 @@ pub(crate) fn load_headers(
 /// Read and parse `.mdt/cache/index-v2.json` without reading `index-v3.bin`.
 pub(crate) fn load_manifest(root: &Path) -> Option<CacheManifest> {
 	let manifest_bytes = std::fs::read(cache_path(root)).ok()?;
-	let value = serde_json::from_slice::<Value>(&manifest_bytes).ok()?;
+	let value = parse_json_bytes(&manifest_bytes)?;
 	CacheManifest::from_json_value(&value)
 }
 
@@ -572,7 +579,7 @@ fn write_direct(target: &Path, payload: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Compact two-section binary index v7 encoder / decoder
+// Compact two-section binary index v8 encoder / decoder
 // ---------------------------------------------------------------------------
 
 const FLAG_HAS_HASH: u8 = 1 << 0;
@@ -739,6 +746,23 @@ fn read_zigzag_delta(cur: &mut Cursor<'_>, prev: u64) -> Option<u64> {
 	Some(prev.wrapping_add(delta as u64))
 }
 
+#[derive(Default)]
+struct BlockCursor {
+	line: usize,
+	offset: usize,
+}
+
+#[inline]
+fn write_wrapping_delta(buf: &mut Vec<u8>, prev: usize, curr: usize) {
+	write_varint(buf, (curr as u64).wrapping_sub(prev as u64));
+}
+
+#[inline]
+fn read_wrapping_delta(cur: &mut Cursor<'_>, prev: usize) -> Option<usize> {
+	let delta = cur.read_varint()?;
+	usize::try_from((prev as u64).wrapping_add(delta)).ok()
+}
+
 fn encode_binary_index(
 	project_key_hash: [u8; 16],
 	generation: u64,
@@ -809,17 +833,16 @@ fn encode_binary_index(
 		if (flags & FLAG_HAS_PROVIDERS) != 0 {
 			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
 			write_varint(&mut payloads, entry.data.providers.len() as u64);
-			let mut prev_line = 0usize;
-			let mut prev_off = 0usize;
+			let mut prev = BlockCursor::default();
 			for provider in &entry.data.providers {
 				let id = pools.strings.intern(&provider.content);
 				write_varint(&mut payloads, id);
 				write_block(
 					&mut payloads,
 					&provider.block,
-					provider.content.len(),
-					&mut prev_line,
-					&mut prev_off,
+					&provider.content,
+					true,
+					&mut prev,
 					&mut pools,
 				);
 				if has_meta {
@@ -844,17 +867,16 @@ fn encode_binary_index(
 
 		if (flags & FLAG_HAS_CONSUMERS) != 0 {
 			write_varint(&mut payloads, entry.data.consumers.len() as u64);
-			let mut prev_line = 0usize;
-			let mut prev_off = 0usize;
+			let mut prev = BlockCursor::default();
 			for consumer in &entry.data.consumers {
 				let id = pools.strings.intern(&consumer.content);
 				write_varint(&mut payloads, id);
 				write_block(
 					&mut payloads,
 					&consumer.block,
-					consumer.content.len(),
-					&mut prev_line,
-					&mut prev_off,
+					&consumer.content,
+					false,
+					&mut prev,
 					&mut pools,
 				);
 			}
@@ -1060,7 +1082,113 @@ impl LoadedIndexCache {
 	}
 }
 
+enum ProviderTarget<'a> {
+	Map(&'a mut HashMap<String, ProviderEntry>),
+	Vec(&'a mut Vec<ProviderEntry>),
+}
+
+struct PayloadTarget<'a> {
+	providers: ProviderTarget<'a>,
+	consumers: &'a mut Vec<ConsumerEntry>,
+	diagnostics: &'a mut Vec<ProjectDiagnostic>,
+	filter_consumers_to_root: bool,
+}
+
 impl DecodedCacheBody<'_> {
+	#[inline(never)]
+	fn decode_file_payload(
+		&self,
+		header: &CachedFileHeader,
+		root: &Path,
+		target: &mut PayloadTarget<'_>,
+	) -> Option<MdtResult<()>> {
+		if header.payload_len == 0 {
+			return Some(Ok(()));
+		}
+
+		let end = header.payload_offset.checked_add(header.payload_len)?;
+		let mut cur = Cursor::new(self.payloads.get(header.payload_offset..end)?);
+		let flags = header.flags;
+		let has_prov = (flags & FLAG_HAS_PROVIDERS) != 0;
+		let has_cons = (flags & FLAG_HAS_CONSUMERS) != 0;
+		let has_diag = (flags & FLAG_HAS_DIAGNOSTICS) != 0;
+		let mut file_path = Some(path_from_rel_key(root, &header.rel_key));
+
+		if has_prov {
+			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
+			let n = usize::try_from(cur.read_varint()?).ok()?;
+			if let ProviderTarget::Vec(vec) = &mut target.providers {
+				vec.reserve(n.min(4096));
+			}
+			let last_section = !has_cons && !has_diag;
+			let mut prev = BlockCursor::default();
+			for idx in 0..n {
+				let content_str = read_pooled_str(&mut cur, &self.pool)?;
+				let block = read_block(&mut cur, content_str, true, &mut prev, self)?;
+				let (namespace, origin) = if has_meta {
+					read_provider_meta(&mut cur, &self.pool)?
+				} else {
+					(None, TemplateOrigin::Local)
+				};
+				let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
+				let entry = ProviderEntry {
+					block,
+					file,
+					content: content_str.to_string(),
+					namespace,
+					origin,
+				};
+				match &mut target.providers {
+					ProviderTarget::Map(map) => {
+						if let Err(err) = insert_provider(map, root, entry) {
+							return Some(Err(err));
+						}
+					}
+					ProviderTarget::Vec(vec) => vec.push(entry),
+				}
+			}
+		}
+
+		if has_cons {
+			let n = usize::try_from(cur.read_varint()?).ok()?;
+			let include_consumers = !target.filter_consumers_to_root
+				|| !Path::new(&header.rel_key).is_absolute()
+				|| file_path.as_ref().is_some_and(|p| p.starts_with(root));
+			if include_consumers {
+				target.consumers.reserve(n.min(4096));
+			}
+			let last_section = !has_diag;
+			let mut prev = BlockCursor::default();
+			for idx in 0..n {
+				let content_str = read_pooled_str(&mut cur, &self.pool)?;
+				let block = read_block(&mut cur, content_str, false, &mut prev, self)?;
+				if include_consumers {
+					let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
+					target.consumers.push(ConsumerEntry {
+						block,
+						file,
+						content: content_str.to_string(),
+					});
+				}
+			}
+		}
+
+		if has_diag {
+			let n = usize::try_from(cur.read_varint()?).ok()?;
+			target.diagnostics.reserve(n.min(4096));
+			for idx in 0..n {
+				let file = take_or_clone_path(&mut file_path, idx + 1 == n)?;
+				target.diagnostics.push(read_diagnostic(&mut cur, file)?);
+			}
+		}
+
+		if !cur.is_empty() {
+			return None;
+		}
+
+		Some(Ok(()))
+	}
+
 	/// Decode all files on a 100% cache hit directly into a [`Project`] without
 	/// constructing intermediate per-file entry vectors.
 	pub(crate) fn decode_all_into_project(
@@ -1071,90 +1199,16 @@ impl DecodedCacheBody<'_> {
 		let mut providers: HashMap<String, ProviderEntry> = HashMap::new();
 		let mut consumers: Vec<ConsumerEntry> = Vec::with_capacity(headers.len());
 		let mut diagnostics: Vec<ProjectDiagnostic> = Vec::new();
+		let mut target = PayloadTarget {
+			providers: ProviderTarget::Map(&mut providers),
+			consumers: &mut consumers,
+			diagnostics: &mut diagnostics,
+			filter_consumers_to_root: true,
+		};
 
 		for header in headers {
-			if header.payload_len == 0 {
-				continue;
-			}
-			let end = header.payload_offset.checked_add(header.payload_len)?;
-			let mut cur = Cursor::new(self.payloads.get(header.payload_offset..end)?);
-			let flags = header.flags;
-			let has_prov = (flags & FLAG_HAS_PROVIDERS) != 0;
-			let has_cons = (flags & FLAG_HAS_CONSUMERS) != 0;
-			let has_diag = (flags & FLAG_HAS_DIAGNOSTICS) != 0;
-			let mut file_path = Some(path_from_rel_key(root, &header.rel_key));
-
-			if has_prov {
-				let has_meta = (flags & FLAG_PROVIDER_META) != 0;
-				let n = usize::try_from(cur.read_varint()?).ok()?;
-				let last_section = !has_cons && !has_diag;
-				let mut prev_line = 0usize;
-				let mut prev_off = 0usize;
-				for idx in 0..n {
-					let content_str = read_pooled_str(&mut cur, &self.pool)?;
-					let block = read_block(
-						&mut cur,
-						content_str.len(),
-						&mut prev_line,
-						&mut prev_off,
-						self,
-					)?;
-					let (namespace, origin) = if has_meta {
-						read_provider_meta(&mut cur, &self.pool)?
-					} else {
-						(None, TemplateOrigin::Local)
-					};
-					let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
-					let entry = ProviderEntry {
-						block,
-						file,
-						content: content_str.to_string(),
-						namespace,
-						origin,
-					};
-					if let Err(err) = insert_provider(&mut providers, root, entry) {
-						return Some(Err(err));
-					}
-				}
-			}
-
-			if has_cons {
-				let n = usize::try_from(cur.read_varint()?).ok()?;
-				let inside_root = !Path::new(&header.rel_key).is_absolute()
-					|| file_path.as_ref().is_some_and(|p| p.starts_with(root));
-				let last_section = !has_diag;
-				let mut prev_line = 0usize;
-				let mut prev_off = 0usize;
-				for idx in 0..n {
-					let content_str = read_pooled_str(&mut cur, &self.pool)?;
-					let block = read_block(
-						&mut cur,
-						content_str.len(),
-						&mut prev_line,
-						&mut prev_off,
-						self,
-					)?;
-					if inside_root {
-						let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
-						consumers.push(ConsumerEntry {
-							block,
-							file,
-							content: content_str.to_string(),
-						});
-					}
-				}
-			}
-
-			if has_diag {
-				let n = usize::try_from(cur.read_varint()?).ok()?;
-				for idx in 0..n {
-					let file = take_or_clone_path(&mut file_path, idx + 1 == n)?;
-					diagnostics.push(read_diagnostic(&mut cur, file)?);
-				}
-			}
-
-			if !cur.is_empty() {
-				return None;
+			if let Err(err) = self.decode_file_payload(header, root, &mut target)? {
+				return Some(Err(err));
 			}
 		}
 
@@ -1172,99 +1226,17 @@ impl DecodedCacheBody<'_> {
 		header: &CachedFileHeader,
 		root: &Path,
 	) -> Option<CachedFileData> {
-		if header.payload_len == 0 {
-			return Some(CachedFileData {
-				providers: Vec::new(),
-				consumers: Vec::new(),
-				diagnostics: Vec::new(),
-			});
-		}
-
-		let end = header.payload_offset.checked_add(header.payload_len)?;
-		let mut cur = Cursor::new(self.payloads.get(header.payload_offset..end)?);
-		let flags = header.flags;
-		let has_prov = (flags & FLAG_HAS_PROVIDERS) != 0;
-		let has_cons = (flags & FLAG_HAS_CONSUMERS) != 0;
-		let has_diag = (flags & FLAG_HAS_DIAGNOSTICS) != 0;
-		let mut file_path = Some(path_from_rel_key(root, &header.rel_key));
-
-		let providers = if has_prov {
-			let has_meta = (flags & FLAG_PROVIDER_META) != 0;
-			let n = usize::try_from(cur.read_varint()?).ok()?;
-			let last_section = !has_cons && !has_diag;
-			let mut vec = Vec::with_capacity(n.min(4096));
-			let mut prev_line = 0usize;
-			let mut prev_off = 0usize;
-			for idx in 0..n {
-				let content_str = read_pooled_str(&mut cur, &self.pool)?;
-				let block = read_block(
-					&mut cur,
-					content_str.len(),
-					&mut prev_line,
-					&mut prev_off,
-					self,
-				)?;
-				let (namespace, origin) = if has_meta {
-					read_provider_meta(&mut cur, &self.pool)?
-				} else {
-					(None, TemplateOrigin::Local)
-				};
-				let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
-				vec.push(ProviderEntry {
-					block,
-					file,
-					content: content_str.to_string(),
-					namespace,
-					origin,
-				});
-			}
-			vec
-		} else {
-			Vec::new()
+		let mut providers = Vec::new();
+		let mut consumers = Vec::new();
+		let mut diagnostics = Vec::new();
+		let mut target = PayloadTarget {
+			providers: ProviderTarget::Vec(&mut providers),
+			consumers: &mut consumers,
+			diagnostics: &mut diagnostics,
+			filter_consumers_to_root: false,
 		};
 
-		let consumers = if has_cons {
-			let n = usize::try_from(cur.read_varint()?).ok()?;
-			let last_section = !has_diag;
-			let mut vec = Vec::with_capacity(n.min(4096));
-			let mut prev_line = 0usize;
-			let mut prev_off = 0usize;
-			for idx in 0..n {
-				let content_str = read_pooled_str(&mut cur, &self.pool)?;
-				let block = read_block(
-					&mut cur,
-					content_str.len(),
-					&mut prev_line,
-					&mut prev_off,
-					self,
-				)?;
-				let file = take_or_clone_path(&mut file_path, last_section && idx + 1 == n)?;
-				vec.push(ConsumerEntry {
-					block,
-					file,
-					content: content_str.to_string(),
-				});
-			}
-			vec
-		} else {
-			Vec::new()
-		};
-
-		let diagnostics = if has_diag {
-			let n = usize::try_from(cur.read_varint()?).ok()?;
-			let mut vec = Vec::with_capacity(n.min(4096));
-			for idx in 0..n {
-				let file = take_or_clone_path(&mut file_path, idx + 1 == n)?;
-				vec.push(read_diagnostic(&mut cur, file)?);
-			}
-			vec
-		} else {
-			Vec::new()
-		};
-
-		if !cur.is_empty() {
-			return None;
-		}
+		self.decode_file_payload(header, root, &mut target)?.ok()?;
 
 		Some(CachedFileData {
 			providers,
@@ -1283,7 +1255,8 @@ fn take_or_clone_path(slot: &mut Option<PathBuf>, is_last: bool) -> Option<PathB
 	}
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn read_provider_meta(
 	cur: &mut Cursor<'_>,
 	pool: &[&str],
@@ -1334,21 +1307,25 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 	buf.extend_from_slice(s.as_bytes());
 }
 
+const BLOCK_FLAG_INLINE: u8 = 1 << 0;
+const BLOCK_FLAG_DEFAULT_OPEN_LEN: u8 = 1 << 1;
 const BLOCK_FLAG_HAS_TRANSFORMERS: u8 = 1 << 2;
 const BLOCK_FLAG_HAS_ARGUMENTS: u8 = 1 << 3;
 const BLOCK_FLAG_SINGLE_LINE: u8 = 1 << 4;
 const BLOCK_FLAG_CLOSE_MATCHES_CONTENT: u8 = 1 << 5;
 const BLOCK_FLAG_BOTH_COL_ONE: u8 = 1 << 6;
 const BLOCK_FLAG_DEFAULT_CLOSE_LEN: u8 = 1 << 7;
-/// Byte length of the literal framing around `name` in `<!-- {/name} -->`.
-const DEFAULT_CLOSE_TAG_OVERHEAD: usize = 12;
+/// Byte length of the literal framing around `name` in standard opening and
+/// closing mdt tags (12 bytes plus `name.len()`).
+const DEFAULT_TAG_OVERHEAD: usize = 12;
 
+#[inline(never)]
 fn write_block<'a>(
 	buf: &mut Vec<u8>,
 	block: &'a Block,
-	content_len: usize,
-	prev_line: &mut usize,
-	prev_off: &mut usize,
+	content: &str,
+	is_provider: bool,
+	prev: &mut BlockCursor,
 	pools: &mut EncodePools<'a>,
 ) {
 	let name_id = pools.strings.intern(&block.name);
@@ -1374,16 +1351,26 @@ fn write_block<'a>(
 
 	let single_line = open_single_line && close_single_line;
 	let close_matches_content =
-		block.closing.start.offset == block.opening.end.offset.saturating_add(content_len);
+		block.closing.start.offset == block.opening.end.offset.saturating_add(content.len())
+			&& block.closing.start.line
+				== block
+					.opening
+					.end
+					.line
+					.saturating_add(memchr::memchr_iter(b'\n', content.as_bytes()).count());
 	let both_col_one = block.opening.start.column == 1 && block.closing.start.column == 1;
-	let default_close_len =
-		close_off_len == DEFAULT_CLOSE_TAG_OVERHEAD.saturating_add(block.name.len());
+	let default_tag_len = DEFAULT_TAG_OVERHEAD.saturating_add(block.name.len());
+	let default_open_len = open_off_len == default_tag_len;
+	let default_close_len = close_off_len == default_tag_len;
 
-	let mut bflags = match block.r#type {
-		BlockType::Provider => 0u8,
-		BlockType::Consumer => 1u8,
-		BlockType::Inline => 2u8,
-	};
+	debug_assert_eq!(block.r#type == BlockType::Provider, is_provider);
+	let mut bflags = 0u8;
+	if !is_provider && block.r#type == BlockType::Inline {
+		bflags |= BLOCK_FLAG_INLINE;
+	}
+	if default_open_len {
+		bflags |= BLOCK_FLAG_DEFAULT_OPEN_LEN;
+	}
 	if !block.transformers.is_empty() {
 		bflags |= BLOCK_FLAG_HAS_TRANSFORMERS;
 	}
@@ -1404,39 +1391,29 @@ fn write_block<'a>(
 	}
 	buf.push(bflags);
 
-	// Opening start (delta-encoded relative to previous block in the file).
-	write_zigzag_delta(buf, *prev_line as u64, block.opening.start.line as u64);
-	write_zigzag_delta(buf, *prev_off as u64, block.opening.start.offset as u64);
+	// Opening start (delta-encoded relative to previous block's closing end).
+	write_wrapping_delta(buf, prev.line, block.opening.start.line);
+	write_wrapping_delta(buf, prev.offset, block.opening.start.offset);
 	if !both_col_one {
 		write_varint(buf, block.opening.start.column as u64);
 	}
 
 	// Opening end.
-	write_varint(buf, open_off_len as u64);
+	if !default_open_len {
+		write_varint(buf, open_off_len as u64);
+	}
 	if !single_line {
-		write_zigzag_delta(
-			buf,
-			block.opening.start.line as u64,
-			block.opening.end.line as u64,
-		);
+		write_wrapping_delta(buf, block.opening.start.line, block.opening.end.line);
 		write_varint(buf, block.opening.end.column as u64);
 	}
 
 	// Closing start.
-	write_zigzag_delta(
-		buf,
-		block.opening.end.line as u64,
-		block.closing.start.line as u64,
-	);
 	if !both_col_one {
 		write_varint(buf, block.closing.start.column as u64);
 	}
 	if !close_matches_content {
-		write_zigzag_delta(
-			buf,
-			block.opening.end.offset as u64,
-			block.closing.start.offset as u64,
-		);
+		write_wrapping_delta(buf, block.opening.end.line, block.closing.start.line);
+		write_wrapping_delta(buf, block.opening.end.offset, block.closing.start.offset);
 	}
 
 	// Closing end.
@@ -1444,16 +1421,12 @@ fn write_block<'a>(
 		write_varint(buf, close_off_len as u64);
 	}
 	if !single_line {
-		write_zigzag_delta(
-			buf,
-			block.closing.start.line as u64,
-			block.closing.end.line as u64,
-		);
+		write_wrapping_delta(buf, block.closing.start.line, block.closing.end.line);
 		write_varint(buf, block.closing.end.column as u64);
 	}
 
-	*prev_line = block.closing.end.line;
-	*prev_off = block.closing.end.offset;
+	prev.line = block.closing.end.line;
+	prev.offset = block.closing.end.offset;
 
 	if !block.transformers.is_empty() {
 		let pipeline_id = pools
@@ -1471,57 +1444,74 @@ fn write_block<'a>(
 	}
 }
 
+#[inline(never)]
 fn read_block(
 	cur: &mut Cursor<'_>,
-	content_len: usize,
-	prev_line: &mut usize,
-	prev_off: &mut usize,
+	content: &str,
+	is_provider: bool,
+	prev: &mut BlockCursor,
 	body: &DecodedCacheBody<'_>,
 ) -> Option<Block> {
 	let name = read_pooled_str(cur, &body.pool)?.to_string();
 	let bflags = cur.read_u8()?;
-	let r#type = match bflags & 0b11 {
-		0 => BlockType::Provider,
-		1 => BlockType::Consumer,
-		2 => BlockType::Inline,
-		_ => return None,
+	let r#type = if is_provider {
+		if (bflags & BLOCK_FLAG_INLINE) != 0 {
+			return None;
+		}
+		BlockType::Provider
+	} else if (bflags & BLOCK_FLAG_INLINE) != 0 {
+		BlockType::Inline
+	} else {
+		BlockType::Consumer
 	};
+	let default_open_len = (bflags & BLOCK_FLAG_DEFAULT_OPEN_LEN) != 0;
 	let single_line = (bflags & BLOCK_FLAG_SINGLE_LINE) != 0;
+	let close_matches_content = (bflags & BLOCK_FLAG_CLOSE_MATCHES_CONTENT) != 0;
 	let both_col_one = (bflags & BLOCK_FLAG_BOTH_COL_ONE) != 0;
 	let default_close_len = (bflags & BLOCK_FLAG_DEFAULT_CLOSE_LEN) != 0;
+	let default_tag_len = DEFAULT_TAG_OVERHEAD.checked_add(name.len())?;
 
-	let open_start_line = usize::try_from(read_zigzag_delta(cur, *prev_line as u64)?).ok()?;
-	let open_start_off = usize::try_from(read_zigzag_delta(cur, *prev_off as u64)?).ok()?;
+	let open_start_line = read_wrapping_delta(cur, prev.line)?;
+	let open_start_off = read_wrapping_delta(cur, prev.offset)?;
 	let open_start_col = if both_col_one {
 		1
 	} else {
 		usize::try_from(cur.read_varint()?).ok()?
 	};
 
-	let open_off_len = usize::try_from(cur.read_varint()?).ok()?;
+	let open_off_len = if default_open_len {
+		default_tag_len
+	} else {
+		usize::try_from(cur.read_varint()?).ok()?
+	};
 	let open_end_off = open_start_off.checked_add(open_off_len)?;
 	let (open_end_line, open_end_col) = if single_line {
 		(open_start_line, open_start_col.checked_add(open_off_len)?)
 	} else {
-		let line = usize::try_from(read_zigzag_delta(cur, open_start_line as u64)?).ok()?;
+		let line = read_wrapping_delta(cur, open_start_line)?;
 		let col = usize::try_from(cur.read_varint()?).ok()?;
 		(line, col)
 	};
 
-	let close_start_line = usize::try_from(read_zigzag_delta(cur, open_end_line as u64)?).ok()?;
 	let close_start_col = if both_col_one {
 		1
 	} else {
 		usize::try_from(cur.read_varint()?).ok()?
 	};
-	let close_start_off = if (bflags & BLOCK_FLAG_CLOSE_MATCHES_CONTENT) != 0 {
-		open_end_off.checked_add(content_len)?
+	let (close_start_line, close_start_off) = if close_matches_content {
+		let newlines = memchr::memchr_iter(b'\n', content.as_bytes()).count();
+		(
+			open_end_line.checked_add(newlines)?,
+			open_end_off.checked_add(content.len())?,
+		)
 	} else {
-		usize::try_from(read_zigzag_delta(cur, open_end_off as u64)?).ok()?
+		let line = read_wrapping_delta(cur, open_end_line)?;
+		let off = read_wrapping_delta(cur, open_end_off)?;
+		(line, off)
 	};
 
 	let close_off_len = if default_close_len {
-		DEFAULT_CLOSE_TAG_OVERHEAD.checked_add(name.len())?
+		default_tag_len
 	} else {
 		usize::try_from(cur.read_varint()?).ok()?
 	};
@@ -1532,13 +1522,13 @@ fn read_block(
 			close_start_col.checked_add(close_off_len)?,
 		)
 	} else {
-		let line = usize::try_from(read_zigzag_delta(cur, close_start_line as u64)?).ok()?;
+		let line = read_wrapping_delta(cur, close_start_line)?;
 		let col = usize::try_from(cur.read_varint()?).ok()?;
 		(line, col)
 	};
 
-	*prev_line = close_end_line;
-	*prev_off = close_end_off;
+	prev.line = close_end_line;
+	prev.offset = close_end_off;
 
 	let opening = Position::from_points(
 		Point::new(open_start_line, open_start_col, open_start_off),
@@ -1577,6 +1567,8 @@ fn read_block(
 	})
 }
 
+#[cold]
+#[inline(never)]
 fn write_diagnostic(buf: &mut Vec<u8>, diag: &ProjectDiagnostic) {
 	write_varint(buf, diag.line as u64);
 	write_varint(buf, diag.column as u64);
@@ -1623,6 +1615,8 @@ fn write_diagnostic(buf: &mut Vec<u8>, diag: &ProjectDiagnostic) {
 	}
 }
 
+#[cold]
+#[inline(never)]
 fn read_diagnostic(cur: &mut Cursor<'_>, file: PathBuf) -> Option<ProjectDiagnostic> {
 	let line = usize::try_from(cur.read_varint()?).ok()?;
 	let column = usize::try_from(cur.read_varint()?).ok()?;
@@ -1753,5 +1747,228 @@ impl<'a> Cursor<'a> {
 		let slice = self.bytes.get(self.pos..end)?;
 		self.pos = end;
 		std::str::from_utf8(slice).ok()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn binary_v8_roundtrips_all_block_variants_and_flag_combinations() {
+		let root = Path::new("/tmp/mdt-v8-test");
+		let (key_hash, key_hex) = hash_project_key("v8-roundtrip-key");
+
+		// 1. Standard provider with default open/close len, col 1, matching content + newlines.
+		let plain_provider_content = "\n\nHello v8\n\n".to_string();
+		let plain_provider = ProviderEntry {
+			block: Block {
+				name: "alpha".to_string(),
+				r#type: BlockType::Provider,
+				opening: Position::new(1, 1, 0, 1, 18, 17), // 12 + 5 = 17
+				closing: Position::new(5, 1, 29, 5, 18, 46), // 17 + 12 = 29, line 1 + 4 = 5
+				transformers: Vec::new(),
+				arguments: Vec::new(),
+			},
+			file: root.join(".templates/a.t.md"),
+			content: plain_provider_content,
+			namespace: None,
+			origin: TemplateOrigin::Local,
+		};
+
+		// 2. Provider with mutated content (same length as span, different newline count!) + meta.
+		let mutated_provider = ProviderEntry {
+			block: Block {
+				name: "beta".to_string(),
+				r#type: BlockType::Provider,
+				opening: Position::new(10, 1, 130, 10, 17, 146), // gap 84 bytes (> 63, < 128)
+				closing: Position::new(14, 1, 158, 14, 17, 174), // span 12 bytes, 4 lines
+				transformers: Vec::new(),
+				arguments: vec!["arg1".to_string()],
+			},
+			file: root.join(".templates/a.t.md"),
+			// 12 bytes, 0 newlines -> must NOT elide close line.
+			content: "123456789012".to_string(),
+			namespace: Some("docs".to_string()),
+			origin: TemplateOrigin::External,
+		};
+
+		// 3. Plain, inline, and source-indented multi-line consumers with transformers.
+		let plain_consumer = ConsumerEntry {
+			block: Block {
+				name: "alpha".to_string(),
+				r#type: BlockType::Consumer,
+				opening: Position::new(2, 1, 80, 2, 18, 97),
+				closing: Position::new(4, 1, 107, 4, 18, 124),
+				transformers: Vec::new(),
+				arguments: Vec::new(),
+			},
+			file: root.join("src/lib.rs"),
+			content: "\nHello v8\n".to_string(),
+		};
+		let inline_consumer = ConsumerEntry {
+			block: Block {
+				name: "inlineTag".to_string(),
+				r#type: BlockType::Inline,
+				opening: Position::new(6, 5, 140, 6, 26, 161), // 12 + 9 = 21
+				closing: Position::new(6, 30, 165, 6, 51, 186),
+				transformers: Vec::new(),
+				arguments: Vec::new(),
+			},
+			file: root.join("src/lib.rs"),
+			content: "body".to_string(),
+		};
+		let complex_consumer = ConsumerEntry {
+			block: Block {
+				name: "docs.beta".to_string(),
+				r#type: BlockType::Consumer,
+				opening: Position::new(10, 5, 220, 11, 10, 260), // multi-line opening tag
+				closing: Position::new(15, 5, 290, 15, 26, 311),
+				transformers: vec![Transformer {
+					r#type: TransformerType::LinePrefix,
+					args: vec![
+						Argument::String("//! ".to_string()),
+						Argument::Boolean(true),
+					],
+				}],
+				arguments: vec!["x".to_string(), "y".to_string()],
+			},
+			file: root.join("src/lib.rs"),
+			content: "custom content".to_string(),
+		};
+
+		let entries = vec![
+			CachedFileEntry {
+				rel_key: ".templates/a.t.md".to_string(),
+				fingerprint: FileFingerprint {
+					size: 200,
+					modified_unix_ms: 1_700_000_000_000,
+					changed_unix_ns: 1_700_000_000_000_000_000,
+					content_hash: Some(0xdead_beef),
+				},
+				data: CachedFileData {
+					providers: vec![plain_provider.clone(), mutated_provider.clone()],
+					consumers: Vec::new(),
+					diagnostics: Vec::new(),
+				},
+			},
+			CachedFileEntry {
+				rel_key: "src/lib.rs".to_string(),
+				fingerprint: FileFingerprint {
+					size: 400,
+					modified_unix_ms: 1_700_000_000_500,
+					changed_unix_ns: 1_700_000_000_500_000_000,
+					content_hash: None,
+				},
+				data: CachedFileData {
+					providers: Vec::new(),
+					consumers: vec![
+						plain_consumer.clone(),
+						inline_consumer.clone(),
+						complex_consumer.clone(),
+					],
+					diagnostics: vec![ProjectDiagnostic {
+						file: root.join("src/lib.rs"),
+						kind: DiagnosticKind::UnclosedBlock {
+							name: "oops".to_string(),
+						},
+						line: 20,
+						column: 3,
+					}],
+				},
+			},
+		];
+
+		let bin_bytes = encode_binary_index(key_hash, 7, &entries);
+		let (headers, body_offset, total_payload_bytes) =
+			decode_binary_headers(&bin_bytes, key_hash, 7)
+				.unwrap_or_else(|| panic!("expected valid v8 binary headers"));
+		assert_eq!(headers.len(), 2);
+
+		let loaded = LoadedIndexCache {
+			manifest: CacheManifest {
+				schema_version: CACHE_SCHEMA_VERSION,
+				project_key: key_hex,
+				generation: 7,
+				telemetry: CacheTelemetry::default(),
+				clean_check_sig: None,
+			},
+			headers,
+			bin_bytes,
+			body_offset,
+			total_payload_bytes,
+		};
+		let body = loaded
+			.decode_body()
+			.unwrap_or_else(|| panic!("expected valid v8 body"));
+
+		// Verify decode_entry_data (incremental reuse path).
+		let decoded_tmpl = body
+			.decode_entry_data(&loaded.headers[0], root)
+			.unwrap_or_else(|| panic!("decode template entry"));
+		assert_eq!(decoded_tmpl.providers.len(), 2);
+		assert_eq!(decoded_tmpl.providers[0].block, plain_provider.block);
+		assert_eq!(decoded_tmpl.providers[0].content, plain_provider.content);
+		assert_eq!(decoded_tmpl.providers[0].namespace, None);
+		assert_eq!(decoded_tmpl.providers[0].origin, TemplateOrigin::Local);
+		assert_eq!(decoded_tmpl.providers[1].block, mutated_provider.block);
+		assert_eq!(decoded_tmpl.providers[1].content, mutated_provider.content);
+		assert_eq!(
+			decoded_tmpl.providers[1].namespace.as_deref(),
+			Some("docs")
+		);
+		assert_eq!(decoded_tmpl.providers[1].origin, TemplateOrigin::External);
+
+		let decoded_src = body
+			.decode_entry_data(&loaded.headers[1], root)
+			.unwrap_or_else(|| panic!("decode src entry"));
+		assert_eq!(decoded_src.consumers.len(), 3);
+		assert_eq!(decoded_src.consumers[0].block, plain_consumer.block);
+		assert_eq!(decoded_src.consumers[1].block, inline_consumer.block);
+		assert_eq!(decoded_src.consumers[1].block.r#type, BlockType::Inline);
+		assert_eq!(decoded_src.consumers[2].block, complex_consumer.block);
+		assert_eq!(decoded_src.diagnostics.len(), 1);
+		assert_eq!(decoded_src.diagnostics[0].line, 20);
+
+		// Verify decode_all_into_project (full cache hit path).
+		let project = body
+			.decode_all_into_project(&loaded.headers, root)
+			.unwrap_or_else(|| panic!("decode_all_into_project returned None"))
+			.unwrap_or_else(|err| panic!("decode_all_into_project failed: {err}"));
+		assert_eq!(project.providers.len(), 2);
+		assert_eq!(project.providers["alpha"].block, plain_provider.block);
+		assert_eq!(project.providers["docs.beta"].block, mutated_provider.block);
+		assert_eq!(project.consumers.len(), 3);
+		assert_eq!(project.consumers[0].block, plain_consumer.block);
+		assert_eq!(project.consumers[1].block, inline_consumer.block);
+		assert_eq!(project.consumers[2].block, complex_consumer.block);
+		assert_eq!(project.diagnostics.len(), 1);
+
+		// Single plain consumer file payload: 1 byte count + 5 bytes block = 6 bytes.
+		let single = vec![CachedFileEntry {
+			rel_key: "README.md".to_string(),
+			fingerprint: FileFingerprint {
+				size: 124,
+				modified_unix_ms: 1_700_000_000_000,
+				changed_unix_ns: 1_700_000_000_000_000_000,
+				content_hash: None,
+			},
+			data: CachedFileData {
+				providers: Vec::new(),
+				consumers: vec![plain_consumer],
+				diagnostics: Vec::new(),
+			},
+		}];
+		let compact_bin = encode_binary_index(key_hash, 1, &single);
+		let (compact_headers, _, compact_payload_bytes) =
+			decode_binary_headers(&compact_bin, key_hash, 1)
+				.unwrap_or_else(|| panic!("expected valid compact v8 headers"));
+		assert_eq!(compact_headers.len(), 1);
+		assert_eq!(compact_payload_bytes, 6);
+
+		// Verify parse_json_bytes handles valid JSON and rejects invalid UTF-8 / JSON.
+		assert!(parse_json_bytes(br#"{"ok":true}"#).is_some());
+		assert!(parse_json_bytes(&[0xff, 0xfe]).is_none());
+		assert!(parse_json_bytes(b"not-json").is_none());
 	}
 }

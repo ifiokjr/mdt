@@ -9,6 +9,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::MdtMcpServer;
+use crate::response::JsonObj;
 
 pub(crate) const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_REUSE_LIMIT: usize = 5;
@@ -258,50 +259,45 @@ pub(crate) fn dispatch_tool(
 	name: &str,
 	args: &Map<String, Value>,
 ) -> Result<CallToolResult, String> {
+	let path = opt_str(args, "path")?;
 	match name {
-		"mdt_check" => Ok(server.check(opt_str(args, "path")?, &validation_options(args)?)),
-		"mdt_doctor" => Ok(server.doctor(opt_str(args, "path")?, &validation_options(args)?)),
-		"mdt_info" => Ok(server.info(opt_str(args, "path")?)),
+		"mdt_check" => Ok(server.check(path, &validation_options(args)?)),
+		"mdt_doctor" => Ok(server.doctor(path, &validation_options(args)?)),
+		"mdt_info" => Ok(server.info(path)),
 		"mdt_update" => {
-			let path = opt_str(args, "path")?;
 			let options = validation_options(args)?;
 			let dry_run = opt_bool(args, "dry_run")?;
 			let block_names = opt_string_vec(args, "block_names")?;
 			Ok(server.update(path, &options, dry_run, &block_names))
 		}
 		"mdt_list" => {
-			let path = opt_str(args, "path")?;
 			let options = validation_options(args)?;
 			let include_content = opt_bool(args, "include_content")?;
 			Ok(server.list(path, &options, include_content))
 		}
 		"mdt_find_reuse" => {
-			let path = opt_str(args, "path")?;
 			let block_name = opt_str(args, "block_name")?;
 			let content_query = opt_str(args, "content_query")?;
 			let limit = opt_usize(args, "limit", DEFAULT_REUSE_LIMIT)?;
 			Ok(server.find_reuse(path, block_name, content_query, limit))
 		}
-		"mdt_get_block" => {
-			let path = opt_str(args, "path")?;
-			let block_name = req_str(args, "block_name")?;
-			Ok(server.get_block(path, block_name))
-		}
-		"mdt_preview" => {
-			let path = opt_str(args, "path")?;
-			let block_name = req_str(args, "block_name")?;
-			Ok(server.preview(path, block_name))
-		}
-		"mdt_init" => Ok(server.init(opt_str(args, "path")?)),
+		"mdt_get_block" => Ok(server.get_block(path, req_str(args, "block_name")?)),
+		"mdt_preview" => Ok(server.preview(path, req_str(args, "block_name")?)),
+		"mdt_init" => Ok(server.init(path)),
 		other => Err(format!("unknown tool: `{other}`")),
 	}
+}
+
+#[inline(never)]
+fn invalid_arg(key: &str, expected: &str) -> String {
+	format!("invalid `{key}`: expected {expected}")
 }
 
 fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
 	match args.get(key) {
 		None | Some(Value::Null) => Ok(None),
 		Some(Value::String(s)) => Ok(Some(s.as_str())),
-		Some(_) => Err(format!("invalid `{key}`: expected string")),
+		Some(_) => Err(invalid_arg(key, "string")),
 	}
 }
 
@@ -309,7 +305,7 @@ fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Strin
 	match args.get(key) {
 		Some(Value::String(s)) => Ok(s.as_str()),
 		None | Some(Value::Null) => Err(format!("missing required parameter `{key}`")),
-		Some(_) => Err(format!("invalid `{key}`: expected string")),
+		Some(_) => Err(invalid_arg(key, "string")),
 	}
 }
 
@@ -317,7 +313,7 @@ fn opt_bool(args: &Map<String, Value>, key: &str) -> Result<bool, String> {
 	match args.get(key) {
 		None => Ok(false),
 		Some(Value::Bool(b)) => Ok(*b),
-		Some(_) => Err(format!("invalid `{key}`: expected boolean")),
+		Some(_) => Err(invalid_arg(key, "boolean")),
 	}
 }
 
@@ -327,9 +323,9 @@ fn opt_usize(args: &Map<String, Value>, key: &str, default: usize) -> Result<usi
 		Some(Value::Number(n)) => {
 			n.as_u64()
 				.and_then(|v| usize::try_from(v).ok())
-				.ok_or_else(|| format!("invalid `{key}`: expected non-negative integer"))
+				.ok_or_else(|| invalid_arg(key, "non-negative integer"))
 		}
-		Some(_) => Err(format!("invalid `{key}`: expected non-negative integer")),
+		Some(_) => Err(invalid_arg(key, "non-negative integer")),
 	}
 }
 
@@ -340,16 +336,17 @@ fn opt_string_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, S
 			let mut out = Vec::with_capacity(items.len());
 			for item in items {
 				let Some(s) = item.as_str() else {
-					return Err(format!("invalid `{key}`: expected array of strings"));
+					return Err(invalid_arg(key, "array of strings"));
 				};
 				out.push(s.to_string());
 			}
 			Ok(out)
 		}
-		Some(_) => Err(format!("invalid `{key}`: expected array of strings")),
+		Some(_) => Err(invalid_arg(key, "array of strings")),
 	}
 }
 
+#[inline(never)]
 fn validation_options(args: &Map<String, Value>) -> Result<ValidationOptions, String> {
 	Ok(ValidationOptions {
 		ignore_unclosed_blocks: opt_bool(args, "ignore_unclosed_blocks")?,
@@ -365,28 +362,48 @@ fn flush_buf(out: &mut dyn Write, buf: &mut Vec<u8>) {
 	buf.clear();
 }
 
-fn write_rpc_raw_ok(buf: &mut Vec<u8>, id: &Value, raw_result_json: &str) {
+#[inline(never)]
+fn push_json(buf: &mut Vec<u8>, value: &Value) {
+	if let Ok(encoded) = serde_json::to_string(value) {
+		buf.extend_from_slice(encoded.as_bytes());
+	}
+}
+
+#[inline(never)]
+fn write_rpc_head(buf: &mut Vec<u8>, id: &Value, field: &[u8]) {
 	buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
-	let _ = serde_json::to_writer(&mut *buf, id);
-	buf.extend_from_slice(b",\"result\":");
+	push_json(buf, id);
+	buf.extend_from_slice(field);
+}
+
+#[inline(never)]
+fn write_rpc_raw_ok(buf: &mut Vec<u8>, id: &Value, raw_result_json: &str) {
+	write_rpc_head(buf, id, b",\"result\":");
 	buf.extend_from_slice(raw_result_json.as_bytes());
 	buf.extend_from_slice(b"}\n");
 }
 
-fn write_rpc_ok(buf: &mut Vec<u8>, id: &Value, result: &Value) {
-	buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
-	let _ = serde_json::to_writer(&mut *buf, id);
-	buf.extend_from_slice(b",\"result\":");
-	let _ = serde_json::to_writer(&mut *buf, result);
+#[inline(never)]
+fn write_rpc_value(buf: &mut Vec<u8>, id: &Value, field: &[u8], value: &Value) {
+	write_rpc_head(buf, id, field);
+	push_json(buf, value);
 	buf.extend_from_slice(b"}\n");
 }
 
+fn write_rpc_ok(buf: &mut Vec<u8>, id: &Value, result: &Value) {
+	write_rpc_value(buf, id, b",\"result\":", result);
+}
+
+#[inline(never)]
 fn write_rpc_tool_result(buf: &mut Vec<u8>, id: &Value, result: &CallToolResult) {
 	let payload_json = result.to_json_text();
-	buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
-	let _ = serde_json::to_writer(&mut *buf, id);
-	buf.extend_from_slice(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-	let _ = serde_json::to_writer(&mut *buf, payload_json.as_str());
+	let text_val = Value::String(payload_json.clone());
+	write_rpc_head(
+		buf,
+		id,
+		b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":",
+	);
+	push_json(buf, &text_val);
 	buf.extend_from_slice(b"}],\"structuredContent\":");
 	buf.extend_from_slice(payload_json.as_bytes());
 	buf.extend_from_slice(if result.is_error {
@@ -396,12 +413,9 @@ fn write_rpc_tool_result(buf: &mut Vec<u8>, id: &Value, result: &CallToolResult)
 	});
 }
 
+#[inline(never)]
 fn write_rpc_error(buf: &mut Vec<u8>, id: &Value, code: i32, message: &str) {
-	buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
-	let _ = serde_json::to_writer(&mut *buf, id);
-	buf.extend_from_slice(b",\"error\":{\"code\":");
-	let _ = write!(buf, "{code}");
-	buf.extend_from_slice(b",\"message\":");
-	let _ = serde_json::to_writer(&mut *buf, message);
-	buf.extend_from_slice(b"}}\n");
+	let mut err = JsonObj::new();
+	err.set("code", Value::from(code)).str("message", message);
+	write_rpc_value(buf, id, b",\"error\":", &err.build());
 }
