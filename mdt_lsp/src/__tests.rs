@@ -41,8 +41,7 @@ fn make_test_state(provider_content: &str, consumer_content: &str) -> (Workspace
 	);
 
 	let provider_blocks = parse(&provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(&consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(&consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -127,7 +126,7 @@ fn make_inline_test_state(
 		|arg| format!("<!-- {{~version:\"{arg}\"}} -->"),
 	);
 	let inline_doc = format!("{opening_tag}{consumer_content}<!-- {{/version}} -->\n");
-	let (blocks, parse_diagnostics) = parse_with_diagnostics(&inline_doc).unwrap_or_default();
+	let (blocks, parse_diagnostics) = parse_with_diagnostics(&inline_doc);
 	let consumer_uri = test_uri(Path::new("/tmp/test/readme.md"));
 
 	let mut consumers = Vec::new();
@@ -1036,7 +1035,7 @@ fn diagnostics_unclosed_block() {
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
 
-	let (blocks, parse_diagnostics) = parse_with_diagnostics(content).unwrap_or_default();
+	let (blocks, parse_diagnostics) = parse_with_diagnostics(content);
 
 	let mut documents = HashMap::new();
 	documents.insert(
@@ -1077,7 +1076,7 @@ fn diagnostics_unknown_transformer() {
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
 
-	let (blocks, parse_diagnostics) = parse_with_diagnostics(content).unwrap_or_default();
+	let (blocks, parse_diagnostics) = parse_with_diagnostics(content);
 
 	let mut documents = HashMap::new();
 	documents.insert(
@@ -1186,7 +1185,7 @@ fn diagnostics_missing_provider_with_suggestion() {
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
 
-	let (blocks, parse_diagnostics) = parse_with_diagnostics(content).unwrap_or_default();
+	let (blocks, parse_diagnostics) = parse_with_diagnostics(content);
 
 	let mut documents = HashMap::new();
 	documents.insert(
@@ -1240,7 +1239,7 @@ fn diagnostics_missing_provider_no_suggestion_when_too_different() {
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
 
-	let (blocks, parse_diagnostics) = parse_with_diagnostics(content).unwrap_or_default();
+	let (blocks, parse_diagnostics) = parse_with_diagnostics(content);
 
 	let mut documents = HashMap::new();
 	documents.insert(
@@ -2197,8 +2196,7 @@ fn hover_consumer_without_provider_shows_no_matching() {
 #[test]
 fn hover_consumer_with_transformers_shows_transformer_list() {
 	let consumer_doc = "<!-- {=greeting|trim|indent:\"  \"} -->\n\nstuff\n\n<!-- {/greeting} -->\n";
-	let (consumer_blocks, consumer_parse_diags) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diags) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -2913,8 +2911,7 @@ fn diagnostics_stale_consumer_with_template_data() {
 	let consumer_doc = "<!-- {=ver} -->\n\nv1.0.0\n\n<!-- {/ver} -->\n";
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -3009,8 +3006,7 @@ Old farewell
 
 <!-- {/farewell} -->
 ";
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -3966,8 +3962,7 @@ fn diagnostics_consumer_render_failure_is_an_error() {
 	);
 
 	let provider_blocks = parse(&provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(&consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(&consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4035,8 +4030,7 @@ fn hover_consumer_with_render_template_failure_shows_the_error() {
 	let consumer_doc = "# Readme\n\n<!-- {=greeting} -->\n\nold\n\n<!-- {/greeting} -->\n";
 
 	let provider_blocks = parse(&provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4191,8 +4185,7 @@ fn diagnostics_stale_consumer_with_transformers() {
 	let consumer_doc = "<!-- {=greeting|trim} -->\n\nnot trimmed content\n\n<!-- {/greeting} -->\n";
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4453,8 +4446,7 @@ fn diagnostics_stale_consumer_with_successful_template_rendering() {
 	let consumer_doc = "<!-- {=version} -->\n\nVersion: 0.9.0\n\n<!-- {/version} -->\n";
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -4528,8 +4520,7 @@ fn diagnostics_stale_consumer_with_successful_template_rendering() {
 #[test]
 fn hover_consumer_with_transformers_shows_transformed_content() {
 	let consumer_doc = "<!-- {=greeting|trim} -->\n\nstuff\n\n<!-- {/greeting} -->\n";
-	let (consumer_blocks, consumer_parse_diags) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diags) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -4834,8 +4825,7 @@ fn hover_provider_shows_raw_content_with_template_syntax() {
 fn diagnostics_multiple_blocks_mixed_states() {
 	let consumer_doc = "<!-- {=greeting} -->\n\nHello!\n\n<!-- {/greeting} -->\n\n<!-- {=missing} \
 	                    -->\n\nstuff\n\n<!-- {/missing} -->\n";
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(consumer_doc);
 	let uri = "file:///tmp/test/readme.md"
 		.parse::<Uri>()
 		.unwrap_or_else(|_| panic!("invalid test URI"));
@@ -4988,8 +4978,7 @@ fn make_args_test_state(consumer_arg: &str, consumer_body: &str) -> (WorkspaceSt
 	);
 
 	let provider_blocks = parse(provider_template).unwrap_or_default();
-	let (consumer_blocks, consumer_parse_diagnostics) =
-		parse_with_diagnostics(&consumer_doc).unwrap_or_default();
+	let (consumer_blocks, consumer_parse_diagnostics) = parse_with_diagnostics(&consumer_doc);
 
 	let provider_block = provider_blocks
 		.iter()
@@ -6196,7 +6185,7 @@ fn hover_inline_block_reports_missing_template_argument() {
 fn hover_inline_block_lists_transformers() {
 	let inline_doc = "<!-- {~version:\"{{ pkg.version }}\"|trim} --> 1.2.3 <!-- {/version} -->\n";
 	let uri = test_uri(Path::new("/tmp/test/inline.md"));
-	let (blocks, parse_diagnostics) = parse_with_diagnostics(inline_doc).unwrap_or_default();
+	let (blocks, parse_diagnostics) = parse_with_diagnostics(inline_doc);
 	let block = blocks[0].clone();
 	let state = WorkspaceState {
 		root: Some(PathBuf::from("/tmp/test")),
@@ -6291,8 +6280,8 @@ fn references_from_inline_returns_other_inline_blocks() {
 	let uri_b = test_uri(Path::new("/tmp/test/docs.md"));
 	let doc_a = "<!-- {~version:\"{{ pkg.version }}\"} -->0.0.0<!-- {/version} -->\n";
 	let doc_b = "<!-- {~version:\"{{ pkg.version }}\"} -->1.0.0<!-- {/version} -->\n";
-	let (blocks_a, diagnostics_a) = parse_with_diagnostics(doc_a).unwrap_or_default();
-	let (blocks_b, diagnostics_b) = parse_with_diagnostics(doc_b).unwrap_or_default();
+	let (blocks_a, diagnostics_a) = parse_with_diagnostics(doc_a);
+	let (blocks_b, diagnostics_b) = parse_with_diagnostics(doc_b);
 	let inline_a = blocks_a[0].clone();
 	let inline_b = blocks_b[0].clone();
 
@@ -6905,7 +6894,7 @@ fn structural_parse_diagnostics_are_published(
 fn init_tracing_keeps_an_existing_global_subscriber() {
 	// `MDT_LOG=info mdt lsp`: the CLI installs its subscriber before the
 	// server starts.
-	let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::new());
+	let _ = mdt_core::logging::init_env_logging("MDT_LOG", Some("off"));
 	init_tracing();
 }
 

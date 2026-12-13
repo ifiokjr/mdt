@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -5,11 +6,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-use serde::Deserialize;
-use serde::Serialize;
-use tracing::debug;
-use tracing::instrument;
-use tracing::trace;
+use serde_json::Map;
+use serde_json::Value;
 
 use crate::MdtError;
 use crate::MdtResult;
@@ -55,113 +53,7 @@ pub enum DataSource {
 	Script(ScriptDataSource),
 }
 
-impl<'de> Deserialize<'de> for DataSource {
-	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-	where
-		D: serde::Deserializer<'de>,
-	{
-		struct DataSourceVisitor;
-
-		impl<'de> serde::de::Visitor<'de> for DataSourceVisitor {
-			type Value = DataSource;
-
-			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-				f.write_str("a file path string or a data source table")
-			}
-
-			fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-				Ok(DataSource::Path(PathBuf::from(v)))
-			}
-
-			fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-				Ok(DataSource::Path(PathBuf::from(v)))
-			}
-
-			fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-			where
-				A: serde::de::MapAccess<'de>,
-			{
-				let mut path: Option<PathBuf> = None;
-				let mut format: Option<String> = None;
-				let mut command: Option<String> = None;
-				let mut watch: Option<Vec<PathBuf>> = None;
-
-				while let Some(key) = map.next_key::<String>()? {
-					match key.as_str() {
-						"path" => {
-							if path.is_some() {
-								return Err(serde::de::Error::duplicate_field("path"));
-							}
-							path = Some(map.next_value()?);
-						}
-						"format" => {
-							if format.is_some() {
-								return Err(serde::de::Error::duplicate_field("format"));
-							}
-							format = Some(map.next_value()?);
-						}
-						"command" => {
-							if command.is_some() {
-								return Err(serde::de::Error::duplicate_field("command"));
-							}
-							command = Some(map.next_value()?);
-						}
-						"watch" => {
-							if watch.is_some() {
-								return Err(serde::de::Error::duplicate_field("watch"));
-							}
-							watch = Some(map.next_value()?);
-						}
-						other => {
-							return Err(serde::de::Error::custom(format!(
-								"unknown data source field `{other}`, expected one of `path`, \
-								 `format`, `command`, `watch`"
-							)));
-						}
-					}
-				}
-
-				if let Some(command) = command {
-					if path.is_some() {
-						return Err(serde::de::Error::custom(
-							"data source cannot specify both `path` and `command`",
-						));
-					}
-					Ok(DataSource::Script(ScriptDataSource {
-						command,
-						format,
-						watch: watch.unwrap_or_default(),
-					}))
-				} else if let Some(path) = path {
-					if watch.is_some() {
-						return Err(serde::de::Error::custom(
-							"file data source does not support `watch`",
-						));
-					}
-					let format = format.ok_or_else(|| serde::de::Error::missing_field("format"))?;
-					Ok(DataSource::Typed(TypedDataSource { path, format }))
-				} else {
-					Err(serde::de::Error::custom(
-						"data source table must specify `path` (with `format`) or `command`",
-					))
-				}
-			}
-		}
-
-		deserializer.deserialize_any(DataSourceVisitor)
-	}
-}
-
 impl DataSource {
-	/// Returns the configured relative path for file-backed sources.
-	pub fn path(&self) -> Option<&Path> {
-		match self {
-			Self::Path(path) => Some(path.as_path()),
-			Self::Typed(typed) => Some(typed.path.as_path()),
-			Self::Script(_) => None,
-		}
-	}
-
 	/// Returns the explicit format override (if configured) for typed or script
 	/// entries.
 	pub fn format(&self) -> Option<&str> {
@@ -171,40 +63,20 @@ impl DataSource {
 			Self::Script(script) => script.format.as_deref(),
 		}
 	}
-
-	/// Returns the configured command for script-backed sources.
-	pub fn command(&self) -> Option<&str> {
-		match self {
-			Self::Script(script) => Some(script.command.as_str()),
-			_ => None,
-		}
-	}
-
-	/// Returns watched files for script-backed sources.
-	pub fn watch(&self) -> Option<&[PathBuf]> {
-		match self {
-			Self::Script(script) => Some(script.watch.as_slice()),
-			_ => None,
-		}
-	}
 }
 
 /// Typed data source configuration for `[data]` entries.
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct TypedDataSource {
 	pub path: PathBuf,
 	pub format: String,
 }
 
 /// Script-backed data source configuration for `[data]` entries.
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ScriptDataSource {
 	pub command: String,
-	#[serde(default)]
 	pub format: Option<String>,
-	#[serde(default)]
 	pub watch: Vec<PathBuf>,
 }
 
@@ -237,50 +109,39 @@ pub struct ScriptDataSource {
 ///
 /// disable_gitignore = false
 /// ```
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct MdtConfig {
 	/// Map of namespace name to relative file path for data sources.
-	#[serde(default)]
-	pub data: HashMap<String, DataSource>,
+	pub data: BTreeMap<String, DataSource>,
 	/// Exclusion configuration using gitignore-style patterns.
-	#[serde(default)]
 	pub exclude: ExcludeConfig,
 	/// Inclusion configuration — additional glob patterns to scan.
-	#[serde(default)]
 	pub include: IncludeConfig,
 	/// Template paths — additional directories to search for `*.t.md` files.
-	#[serde(default)]
 	pub templates: TemplatesConfig,
 	/// Maximum file size in bytes to scan. Files larger than this are skipped.
 	/// Defaults to 10 MB.
-	#[serde(default = "default_max_file_size")]
 	pub max_file_size: u64,
 	/// Padding configuration controlling blank lines between tags and content.
 	/// Omitted keys default to `0`, so an absent section and a present one
 	/// with omitted keys behave identically: content starts on the line after
 	/// the opening tag and the closing tag starts on its own line.
-	#[serde(default)]
 	pub padding: Option<PaddingConfig>,
 	/// Internal formatting applied to block content, independent of any
 	/// external `[[formatters]]` pipeline.
-	#[serde(default)]
 	pub format: FormatConfig,
 	/// Ordered formatter pipeline entries used to normalize full-file output.
 	/// Each matching formatter reads the candidate file from stdin and writes
 	/// the full replacement content to stdout.
-	#[serde(default)]
 	pub formatters: Vec<FormatterConfig>,
 	/// When true, `.gitignore` files are not used for filtering. By default
 	/// (`false`), mdt respects `.gitignore` patterns and skips files that
 	/// would be ignored by git. Set to `true` when working outside a git
 	/// repository or when you want full control over which files are
 	/// scanned — in that case, use `[exclude]` patterns instead.
-	#[serde(default)]
 	pub disable_gitignore: bool,
 	/// Check comparison configuration controlling how `mdt check` compares
 	/// expected vs actual block content.
-	#[serde(default)]
 	pub check: CheckConfig,
 }
 
@@ -298,17 +159,14 @@ pub struct MdtConfig {
 /// those.
 ///
 /// `mdt update` always writes exact bytes regardless of this setting.
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct CheckConfig {
 	/// Comparison mode: `"strict"` (default) or `"lenient"`.
-	#[serde(default)]
 	pub comparison: ComparisonMode,
 }
 
 /// How `mdt check` compares expected vs actual content.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ComparisonMode {
 	/// Byte-for-byte comparison (default).
 	#[default]
@@ -331,13 +189,11 @@ pub enum ComparisonMode {
 /// transformers and padding. It mirrors what markdown formatters such as
 /// dprint do to tables, so template files and formatter-owned output files
 /// converge byte-for-byte without ignoring either side.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FormatConfig {
 	/// Named rule set. `"dprint-markdown"` turns on every `[format]` rule
 	/// mdt implements; an explicit rule key overrides the preset for that
 	/// rule alone.
-	#[serde(default)]
 	pub preset: Option<FormatPreset>,
 	/// Align GFM table columns inside block content (unset: follow the
 	/// preset, else off).
@@ -345,17 +201,14 @@ pub struct FormatConfig {
 	/// When on, `mdt update` also rewrites provider blocks in `*.t.md`
 	/// files whose tables are unaligned, so templates and their consumers
 	/// carry identical table bytes.
-	#[serde(default)]
 	pub tables: Option<bool>,
 	/// Trim trailing whitespace from every line of block content, outside
 	/// fenced code blocks (unset: follow the preset, else off).
-	#[serde(default)]
 	pub trailing_whitespace: Option<bool>,
 }
 
 /// Named `[format]` rule sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatPreset {
 	/// The rules mdt implements that dprint-plugin-markdown also applies to
 	/// block content: `tables` and `trailing_whitespace`.
@@ -403,41 +256,6 @@ pub enum PaddingValue {
 	Lines(u32),
 }
 
-impl<'de> Deserialize<'de> for PaddingValue {
-	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-	where
-		D: serde::Deserializer<'de>,
-	{
-		struct PaddingValueVisitor;
-
-		impl serde::de::Visitor<'_> for PaddingValueVisitor {
-			type Value = PaddingValue;
-
-			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-				f.write_str("a boolean or non-negative integer")
-			}
-
-			fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-				Ok(PaddingValue::Bool(v))
-			}
-
-			fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-				u32::try_from(v)
-					.map(PaddingValue::Lines)
-					.map_err(|_| E::custom("padding line count out of range"))
-			}
-
-			fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-				u32::try_from(v)
-					.map(PaddingValue::Lines)
-					.map_err(|_| E::custom("padding line count must be non-negative"))
-			}
-		}
-
-		deserializer.deserialize_any(PaddingValueVisitor)
-	}
-}
-
 impl PaddingValue {
 	/// Returns the number of blank lines to add, or `None` if padding is
 	/// disabled (`false`).
@@ -468,14 +286,11 @@ impl Default for PaddingValue {
 /// next line, no blank lines. Padding applies only when configured — write
 /// `1` (or more) for blank lines, or `false` for content inline with the
 /// tag.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct PaddingConfig {
 	/// Blank lines between the opening tag and the content.
-	#[serde(default)]
 	pub before: PaddingValue,
 	/// Blank lines between the content and the closing tag.
-	#[serde(default)]
 	pub after: PaddingValue,
 }
 
@@ -508,8 +323,7 @@ pub struct PaddingConfig {
 ///
 /// Keep `*.t.md` files out of formatter scope, both in `ignore` and in the formatter's own config (dprint `excludes`, `.prettierignore`): markdown formatters rewrite provider text such as `#` lines and `**` globs. `[format] tables = true` removes the table-alignment half of that fight — mdt aligns tables inside blocks itself, the same way dprint does, in templates and outputs alike, so the formatter finds nothing left to change. CI must install the same formatter versions you use locally.
 /// <!-- {/mdtFormatterPipelineDocs} -->
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormatterConfig {
 	/// Shell command that reads file content from stdin and writes formatted
 	/// content to stdout.
@@ -519,19 +333,7 @@ pub struct FormatterConfig {
 	pub patterns: Vec<String>,
 	/// Glob patterns relative to the project root that should be excluded from
 	/// this formatter, even if they match `patterns`.
-	#[serde(default)]
 	pub ignore: Vec<String>,
-}
-
-impl FormatterConfig {
-	/// Returns true when this formatter applies to `file`, relative to `root`.
-	#[must_use]
-	pub fn matches_file(&self, root: &Path, file: &Path) -> bool {
-		let relative = file.strip_prefix(root).unwrap_or(file);
-		let key = normalize_path_key(relative);
-		FormatterRuleSet::compile(&self.patterns).is_match(&key)
-			&& !FormatterRuleSet::compile(&self.ignore).is_match(&key)
-	}
 }
 
 /// Precompiled glob rules for a formatter's `patterns` or `ignore` list.
@@ -560,7 +362,7 @@ impl FormatterRuleSet {
 
 				Glob::new(glob_pattern)
 					.ok()
-					.map(|glob| (glob.compile_matcher(), negated))
+					.map(|glob| (glob.into_matcher(), negated))
 			})
 			.collect();
 
@@ -574,7 +376,7 @@ impl FormatterRuleSet {
 		let mut matched = false;
 
 		for (matcher, negated) in &self.matchers {
-			if matcher.is_match(key) {
+			if matcher.is_match_str(key) {
 				matched = !negated;
 			}
 		}
@@ -583,29 +385,24 @@ impl FormatterRuleSet {
 	}
 }
 
-fn default_max_file_size() -> u64 {
-	DEFAULT_MAX_FILE_SIZE
-}
-
 const DATA_CACHE_SCHEMA_VERSION: u32 = 1;
 const DATA_CACHE_FILE_NAME: &str = "data-v1.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 struct DataScriptCache {
-	schema_version: u32,
 	entries: BTreeMap<String, ScriptCacheEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct ScriptCacheEntry {
 	command: String,
 	format: String,
 	watch: Vec<String>,
 	watch_fingerprints: BTreeMap<String, WatchFingerprint>,
-	value: serde_json::Value,
+	value: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WatchFingerprint {
 	/// Whether the watched path is an existing file. Script output is only
 	/// cached while every watched path is one; a typo, glob, or directory
@@ -613,8 +410,127 @@ struct WatchFingerprint {
 	exists: bool,
 	size: u64,
 	modified_unix_ms: u64,
-	#[serde(default)]
 	changed_unix_ns: u64,
+}
+
+impl DataScriptCache {
+	fn from_json(value: Value) -> Option<Self> {
+		let Value::Object(mut root) = value else {
+			return None;
+		};
+		if root.get("schema_version")?.as_u64()? != u64::from(DATA_CACHE_SCHEMA_VERSION) {
+			return None;
+		}
+		let Value::Object(raw_entries) = root.remove("entries")? else {
+			return None;
+		};
+		let mut entries = BTreeMap::new();
+		for (ns, raw_entry) in raw_entries {
+			entries.insert(ns, ScriptCacheEntry::from_json(raw_entry)?);
+		}
+		Some(Self { entries })
+	}
+
+	fn to_json(&self) -> Value {
+		let entries = self
+			.entries
+			.iter()
+			.map(|(ns, entry)| (ns.clone(), entry.to_json()))
+			.collect();
+		Value::Object(Map::from_iter([
+			(
+				"schema_version".to_string(),
+				Value::from(DATA_CACHE_SCHEMA_VERSION),
+			),
+			("entries".to_string(), Value::Object(entries)),
+		]))
+	}
+}
+
+impl ScriptCacheEntry {
+	fn from_json(value: Value) -> Option<Self> {
+		let Value::Object(mut obj) = value else {
+			return None;
+		};
+		let Value::String(command) = obj.remove("command")? else {
+			return None;
+		};
+		let Value::String(format) = obj.remove("format")? else {
+			return None;
+		};
+		let Value::Array(raw_watch) = obj.remove("watch")? else {
+			return None;
+		};
+		let mut watch = Vec::with_capacity(raw_watch.len());
+		for item in raw_watch {
+			let Value::String(s) = item else {
+				return None;
+			};
+			watch.push(s);
+		}
+		let Value::Object(raw_fps) = obj.remove("watch_fingerprints")? else {
+			return None;
+		};
+		let mut watch_fingerprints = BTreeMap::new();
+		for (path, raw_fp) in raw_fps {
+			watch_fingerprints.insert(path, WatchFingerprint::from_json(&raw_fp)?);
+		}
+		Some(Self {
+			command,
+			format,
+			watch,
+			watch_fingerprints,
+			value: obj.remove("value")?,
+		})
+	}
+
+	fn to_json(&self) -> Value {
+		let fps = self
+			.watch_fingerprints
+			.iter()
+			.map(|(path, fp)| (path.clone(), fp.to_json()))
+			.collect();
+		Value::Object(Map::from_iter([
+			("command".to_string(), Value::String(self.command.clone())),
+			("format".to_string(), Value::String(self.format.clone())),
+			(
+				"watch".to_string(),
+				Value::Array(self.watch.iter().cloned().map(Value::String).collect()),
+			),
+			("watch_fingerprints".to_string(), Value::Object(fps)),
+			("value".to_string(), self.value.clone()),
+		]))
+	}
+}
+
+impl WatchFingerprint {
+	fn from_json(value: &Value) -> Option<Self> {
+		let obj = value.as_object()?;
+		Some(Self {
+			exists: obj.get("exists")?.as_bool()?,
+			size: obj.get("size")?.as_u64()?,
+			modified_unix_ms: obj.get("modified_unix_ms")?.as_u64()?,
+			changed_unix_ns: match obj.get("changed_unix_ns") {
+				Some(v) => v.as_u64()?,
+				None => 0,
+			},
+		})
+	}
+
+	fn to_json(&self) -> Value {
+		Value::Object(Map::from_iter([
+			("exists".to_string(), Value::Bool(self.exists)),
+			("size".to_string(), Value::from(self.size)),
+			(
+				"modified_unix_ms".to_string(),
+				Value::from(self.modified_unix_ms),
+			),
+			(
+				"changed_unix_ns".to_string(),
+				Value::from(self.changed_unix_ns),
+			),
+		]))
+	}
 }
 
 fn data_cache_path(root: &Path) -> PathBuf {
@@ -624,62 +540,24 @@ fn data_cache_path(root: &Path) -> PathBuf {
 #[cold]
 #[inline(never)]
 fn load_script_cache(root: &Path) -> DataScriptCache {
-	let cache_path = data_cache_path(root);
-	let Ok(bytes) = std::fs::read(cache_path) else {
-		return DataScriptCache {
-			schema_version: DATA_CACHE_SCHEMA_VERSION,
-			entries: BTreeMap::new(),
-		};
+	let Ok(bytes) = std::fs::read(data_cache_path(root)) else {
+		return DataScriptCache::default();
 	};
 
-	let Ok(cache) = serde_json::from_slice::<DataScriptCache>(&bytes) else {
-		return DataScriptCache {
-			schema_version: DATA_CACHE_SCHEMA_VERSION,
-			entries: BTreeMap::new(),
-		};
-	};
-
-	if cache.schema_version != DATA_CACHE_SCHEMA_VERSION {
-		return DataScriptCache {
-			schema_version: DATA_CACHE_SCHEMA_VERSION,
-			entries: BTreeMap::new(),
-		};
-	}
-
-	cache
+	serde_json::from_slice::<Value>(&bytes)
+		.ok()
+		.and_then(DataScriptCache::from_json)
+		.unwrap_or_default()
 }
 
 #[cold]
 #[inline(never)]
 fn save_script_cache(root: &Path, cache: &DataScriptCache) {
 	let cache_path = data_cache_path(root);
-	let Some(cache_dir) = cache_path.parent() else {
+	let Ok(payload) = serde_json::to_vec(&cache.to_json()) else {
 		return;
 	};
-
-	if std::fs::create_dir_all(cache_dir).is_err() {
-		return;
-	}
-
-	let Ok(payload) = serde_json::to_vec_pretty(cache) else {
-		return;
-	};
-
-	let temp_path = cache_path.with_extension(format!(
-		"json.tmp-{}-{}",
-		std::process::id(),
-		std::time::SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.map_or(0, |duration| duration.as_nanos())
-	));
-
-	if std::fs::write(&temp_path, payload).is_err() {
-		return;
-	}
-
-	if std::fs::rename(&temp_path, &cache_path).is_err() {
-		let _ = std::fs::remove_file(temp_path);
-	}
+	let _ = crate::remote::write_file_atomic(&cache_path, &payload);
 }
 
 fn normalize_path_key(path: &Path) -> String {
@@ -770,48 +648,6 @@ pub enum CodeBlockFilter {
 	InfoString(String),
 }
 
-impl<'de> Deserialize<'de> for CodeBlockFilter {
-	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-	where
-		D: serde::Deserializer<'de>,
-	{
-		struct CodeBlockFilterVisitor;
-
-		impl<'de> serde::de::Visitor<'de> for CodeBlockFilterVisitor {
-			type Value = CodeBlockFilter;
-
-			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-				f.write_str("a boolean, a string, or an array of strings")
-			}
-
-			fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-				Ok(CodeBlockFilter::Bool(v))
-			}
-
-			fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-				Ok(CodeBlockFilter::InfoString(v.to_string()))
-			}
-
-			fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-				Ok(CodeBlockFilter::InfoString(v))
-			}
-
-			fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-			where
-				A: serde::de::SeqAccess<'de>,
-			{
-				let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-				while let Some(item) = seq.next_element::<String>()? {
-					items.push(item);
-				}
-				Ok(CodeBlockFilter::InfoStrings(items))
-			}
-		}
-
-		deserializer.deserialize_any(CodeBlockFilterVisitor)
-	}
-}
-
 impl Default for CodeBlockFilter {
 	fn default() -> Self {
 		Self::Bool(false)
@@ -848,14 +684,12 @@ impl CodeBlockFilter {
 /// Patterns follow gitignore syntax and are applied on top of any `.gitignore`
 /// rules (unless `disable_gitignore` is set). Supports negation (`!pattern`),
 /// directory markers (trailing `/`), and all standard gitignore wildcards.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub struct ExcludeConfig {
 	/// Gitignore-style patterns for files and directories to skip during
 	/// scanning. These are relative to the project root.
 	///
 	/// Examples: `"build/"`, `"*.generated.md"`, `"!important.md"`.
-	#[serde(default)]
 	pub patterns: Vec<String>,
 	/// Controls whether mdt tags inside fenced code blocks are processed.
 	///
@@ -865,22 +699,18 @@ pub struct ExcludeConfig {
 	///   contains the given string are skipped.
 	/// - An array of strings: tags in code blocks whose info string contains
 	///   **any** of the given strings are skipped.
-	#[serde(default)]
 	pub markdown_codeblocks: CodeBlockFilter,
 	/// Block names to exclude from processing. Any provider or consumer
 	/// block whose name appears in this list is completely ignored — it
 	/// won't be scanned, matched, or updated.
-	#[serde(default)]
 	pub blocks: Vec<String>,
 }
 
 /// Configuration for including additional files in scanning.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub struct IncludeConfig {
 	/// Additional glob patterns for files to scan.
 	/// These are relative to the project root.
-	#[serde(default)]
 	pub patterns: Vec<String>,
 }
 
@@ -909,164 +739,6 @@ pub enum TemplateNamespaceSource {
 	Url(UrlTemplateSource),
 }
 
-impl<'de> Deserialize<'de> for TemplateNamespaceSource {
-	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-	where
-		D: serde::Deserializer<'de>,
-	{
-		struct TemplateNamespaceSourceVisitor;
-
-		impl<'de> serde::de::Visitor<'de> for TemplateNamespaceSourceVisitor {
-			type Value = TemplateNamespaceSource;
-
-			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-				f.write_str("a local template path string or a template namespace table")
-			}
-
-			fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-				Ok(TemplateNamespaceSource::Path(PathBuf::from(v)))
-			}
-
-			fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-				Ok(TemplateNamespaceSource::Path(PathBuf::from(v)))
-			}
-
-			fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-			where
-				A: serde::de::MapAccess<'de>,
-			{
-				let mut path: Option<PathBuf> = None;
-				let mut git: Option<String> = None;
-				let mut rev: Option<String> = None;
-				let mut tag: Option<String> = None;
-				let mut branch: Option<String> = None;
-				let mut url: Option<String> = None;
-				let mut sha256: Option<String> = None;
-				let mut vars: Option<BTreeMap<String, serde_json::Value>> = None;
-				let mut data: Option<Vec<String>> = None;
-
-				while let Some(key) = map.next_key::<String>()? {
-					match key.as_str() {
-						"path" => {
-							if path.is_some() {
-								return Err(serde::de::Error::duplicate_field("path"));
-							}
-							path = Some(map.next_value()?);
-						}
-						"git" => {
-							if git.is_some() {
-								return Err(serde::de::Error::duplicate_field("git"));
-							}
-							git = Some(map.next_value()?);
-						}
-						"rev" => {
-							if rev.is_some() {
-								return Err(serde::de::Error::duplicate_field("rev"));
-							}
-							rev = Some(map.next_value()?);
-						}
-						"tag" => {
-							if tag.is_some() {
-								return Err(serde::de::Error::duplicate_field("tag"));
-							}
-							tag = Some(map.next_value()?);
-						}
-						"branch" => {
-							if branch.is_some() {
-								return Err(serde::de::Error::duplicate_field("branch"));
-							}
-							branch = Some(map.next_value()?);
-						}
-						"url" => {
-							if url.is_some() {
-								return Err(serde::de::Error::duplicate_field("url"));
-							}
-							url = Some(map.next_value()?);
-						}
-						"sha256" => {
-							if sha256.is_some() {
-								return Err(serde::de::Error::duplicate_field("sha256"));
-							}
-							sha256 = Some(map.next_value()?);
-						}
-						"vars" => {
-							if vars.is_some() {
-								return Err(serde::de::Error::duplicate_field("vars"));
-							}
-							vars = Some(map.next_value()?);
-						}
-						"data" => {
-							if data.is_some() {
-								return Err(serde::de::Error::duplicate_field("data"));
-							}
-							data = Some(map.next_value()?);
-						}
-						other => {
-							return Err(serde::de::Error::unknown_field(
-								other,
-								&[
-									"path", "git", "rev", "tag", "branch", "url", "sha256", "vars",
-									"data",
-								],
-							));
-						}
-					}
-				}
-
-				let vars = vars.unwrap_or_default();
-
-				if let Some(git) = git {
-					if url.is_some() || sha256.is_some() {
-						return Err(serde::de::Error::custom(
-							"git template namespace cannot specify `url` or `sha256`",
-						));
-					}
-					Ok(TemplateNamespaceSource::Git(GitTemplateSource {
-						git,
-						rev,
-						tag,
-						branch,
-						path,
-						vars,
-						data,
-					}))
-				} else if let Some(url) = url {
-					if path.is_some() || rev.is_some() || tag.is_some() || branch.is_some() {
-						return Err(serde::de::Error::custom(
-							"url template namespace cannot specify `path`, `rev`, `tag`, or \
-							 `branch`",
-						));
-					}
-					Ok(TemplateNamespaceSource::Url(UrlTemplateSource {
-						url,
-						sha256,
-						vars,
-						data,
-					}))
-				} else if let Some(path) = path {
-					if rev.is_some() || tag.is_some() || branch.is_some() || sha256.is_some() {
-						return Err(serde::de::Error::custom(
-							"local template namespace cannot specify `rev`, `tag`, `branch`, or \
-							 `sha256`",
-						));
-					}
-					Ok(TemplateNamespaceSource::Local(LocalTemplateSource {
-						path,
-						vars,
-						data,
-					}))
-				} else {
-					Err(serde::de::Error::custom(
-						"template namespace table must specify `path`, `git`, or `url`",
-					))
-				}
-			}
-		}
-
-		deserializer.deserialize_any(TemplateNamespaceSourceVisitor)
-	}
-}
-
 impl TemplateNamespaceSource {
 	/// Return the configured local path if this is a local (`Path` or `Local`) source.
 	#[must_use]
@@ -1086,7 +758,7 @@ impl TemplateNamespaceSource {
 
 	/// Return namespace-scoped template variables (`vars`), if any.
 	#[must_use]
-	pub fn vars(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
+	pub fn vars(&self) -> Option<&BTreeMap<String, Value>> {
 		let map = match self {
 			Self::Path(_) => return None,
 			Self::Local(local) => &local.vars,
@@ -1191,78 +863,61 @@ impl TemplateNamespaceSource {
 }
 
 /// Local directory or `*.t.md` file source under `[templates.namespaces]`.
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct LocalTemplateSource {
 	/// Path to a directory or `*.t.md` file, relative to the project root.
 	pub path: PathBuf,
 	/// Optional template variables scoped to providers in this namespace.
 	/// Merged over project `[data]` and overridden by consumer block arguments.
-	#[serde(default)]
-	pub vars: BTreeMap<String, serde_json::Value>,
+	pub vars: BTreeMap<String, Value>,
 	/// Optional allowlist of project `[data]` namespaces visible to this
 	/// template namespace.
-	#[serde(default)]
 	pub data: Option<Vec<String>>,
 }
 
 /// Git repository source under `[templates.namespaces]`.
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct GitTemplateSource {
 	/// Git repository URL or path (HTTPS, SSH, or local repo path).
 	pub git: String,
 	/// Exact commit SHA to check out.
-	#[serde(default)]
 	pub rev: Option<String>,
 	/// Git tag to check out.
-	#[serde(default)]
 	pub tag: Option<String>,
 	/// Git branch to check out.
-	#[serde(default)]
 	pub branch: Option<String>,
 	/// Optional subdirectory or `*.t.md` file inside the repository.
-	#[serde(default)]
 	pub path: Option<PathBuf>,
 	/// Optional template variables scoped to providers in this namespace.
-	#[serde(default)]
-	pub vars: BTreeMap<String, serde_json::Value>,
+	pub vars: BTreeMap<String, Value>,
 	/// Optional allowlist of project `[data]` namespaces visible to this
 	/// template namespace.
-	#[serde(default)]
 	pub data: Option<Vec<String>>,
 }
 
 /// Remote HTTP(S) `*.t.md` URL source under `[templates.namespaces]`.
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct UrlTemplateSource {
 	/// HTTP(S) URL of a `*.t.md` template file.
 	pub url: String,
 	/// Optional 64-character hex SHA-256 digest for integrity verification.
-	#[serde(default)]
 	pub sha256: Option<String>,
 	/// Optional template variables scoped to providers in this namespace.
-	#[serde(default)]
-	pub vars: BTreeMap<String, serde_json::Value>,
+	pub vars: BTreeMap<String, Value>,
 	/// Optional allowlist of project `[data]` namespaces visible to this
 	/// template namespace.
-	#[serde(default)]
 	pub data: Option<Vec<String>>,
 }
 
 /// Configuration for additional template search paths and template namespaces.
-#[derive(Debug, Default, Clone, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct TemplatesConfig {
 	/// Additional directories to search for global (un-namespaced) `*.t.md`
 	/// template files. These are relative to the project root.
-	#[serde(default)]
 	pub paths: Vec<PathBuf>,
 	/// Named template namespaces mapping a namespace prefix (such as `cli`,
 	/// `org`, or `"docs.api"`) to a local directory/file, Git repository, or
 	/// remote HTTP(S) URL.
-	#[serde(default)]
 	pub namespaces: BTreeMap<String, TemplateNamespaceSource>,
 }
 
@@ -1286,65 +941,63 @@ fn validate_templates(
 
 	for (namespace, source) in &templates.namespaces {
 		if !crate::lexer::is_valid_block_name(namespace) {
-			return Err(MdtError::ConfigParse(format!(
-				"{}: invalid `[templates.namespaces]` key `{namespace}`: namespace keys must \
-				 match `[A-Za-z_][A-Za-z0-9_-]*` segments separated by `.`",
-				config_path.display()
-			)));
+			return Err(cfg_err(
+				Some(config_path),
+				format!(
+					"invalid `[templates.namespaces]` key `{namespace}`: namespace keys must \
+					 match `[A-Za-z_][A-Za-z0-9_-]*` segments separated by `.`"
+				),
+			));
 		}
 
 		if let Some(allowlist) = source.data_allowlist() {
-			for key in allowlist {
-				if key.trim().is_empty() {
-					return Err(MdtError::ConfigParse(format!(
-						"{}: `[templates.namespaces.{namespace}]` `data` allowlist contains an \
-						 empty entry",
-						config_path.display()
-					)));
-				}
+			if allowlist.iter().any(|key| key.trim().is_empty()) {
+				return Err(cfg_err(
+					Some(config_path),
+					format!(
+						"`[templates.namespaces.{namespace}]` `data` allowlist contains an empty \
+						 entry"
+					),
+				));
 			}
 		}
 
 		match source {
-			TemplateNamespaceSource::Path(path) => {
-				validate_local_namespace_path(
-					namespace,
-					path,
-					root,
-					config_path,
-					&global_paths,
-					&mut seen_local_paths,
-				)?;
-			}
-			TemplateNamespaceSource::Local(local) => {
-				validate_local_namespace_path(
-					namespace,
-					&local.path,
-					root,
-					config_path,
-					&global_paths,
-					&mut seen_local_paths,
-				)?;
+			TemplateNamespaceSource::Path(_) | TemplateNamespaceSource::Local(_) => {
+				if let Some(path) = source.local_path() {
+					validate_local_namespace_path(
+						namespace,
+						path,
+						root,
+						config_path,
+						&global_paths,
+						&mut seen_local_paths,
+					)?;
+				}
 			}
 			TemplateNamespaceSource::Git(git) => {
 				let repo = git.git.trim();
 				if repo.is_empty() || repo.starts_with('-') {
-					return Err(MdtError::ConfigParse(format!(
-						"{}: `[templates.namespaces.{namespace}]` `git` must be a non-empty \
-						 repository URL or path and cannot start with `-`",
-						config_path.display()
-					)));
+					return Err(cfg_err(
+						Some(config_path),
+						format!(
+							"`[templates.namespaces.{namespace}]` `git` must be a non-empty \
+							 repository URL or path and cannot start with `-`"
+						),
+					));
 				}
 
 				let ref_count = usize::from(git.rev.is_some())
 					+ usize::from(git.tag.is_some())
 					+ usize::from(git.branch.is_some());
 				if ref_count > 1 {
-					return Err(MdtError::ConfigParse(format!(
-						"{}: `[templates.namespaces.{namespace}]` must specify at most one of \
-						 `rev`, `tag`, or `branch`",
-						config_path.display()
-					)));
+					return Err(cfg_err(
+						Some(config_path),
+						format!(
+							"`[templates.namespaces.{namespace}]` must specify at most one of \
+							 `rev`, `tag`, or `branch`"
+						),
+					));
 				}
 
 				for (label, value) in [
@@ -1355,11 +1008,13 @@ fn validate_templates(
 					if let Some(raw) = value {
 						let trimmed = raw.trim();
 						if trimmed.is_empty() || trimmed.starts_with('-') {
-							return Err(MdtError::ConfigParse(format!(
-								"{}: `[templates.namespaces.{namespace}]` `{label}` must be \
-								 non-empty and cannot start with `-`",
-								config_path.display()
-							)));
+							return Err(cfg_err(
+								Some(config_path),
+								format!(
+									"`[templates.namespaces.{namespace}]` `{label}` must be \
+									 non-empty and cannot start with `-`"
+								),
+							));
 						}
 					}
 				}
@@ -1374,12 +1029,14 @@ fn validate_templates(
 									| std::path::Component::Prefix(_)
 							)
 						}) {
-						return Err(MdtError::ConfigParse(format!(
-							"{}: `[templates.namespaces.{namespace}]` `path` (`{}`) must be a \
-							 relative path inside the repository without `..`",
-							config_path.display(),
-							subpath.display()
-						)));
+						return Err(cfg_err(
+							Some(config_path),
+							format!(
+								"`[templates.namespaces.{namespace}]` `path` (`{}`) must be a \
+								 relative path inside the repository without `..`",
+								subpath.display()
+							),
+						));
 					}
 				}
 			}
@@ -1390,20 +1047,24 @@ fn validate_templates(
 						.bytes()
 						.any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 				{
-					return Err(MdtError::ConfigParse(format!(
-						"{}: `[templates.namespaces.{namespace}]` `url` must be a valid \
-						 `http://` or `https://` URL",
-						config_path.display()
-					)));
+					return Err(cfg_err(
+						Some(config_path),
+						format!(
+							"`[templates.namespaces.{namespace}]` `url` must be a valid `http://` \
+							 or `https://` URL"
+						),
+					));
 				}
 
 				if let Some(sha) = &url.sha256 {
 					if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-						return Err(MdtError::ConfigParse(format!(
-							"{}: `[templates.namespaces.{namespace}]` `sha256` must be a \
-							 64-character hexadecimal SHA-256 digest",
-							config_path.display()
-						)));
+						return Err(cfg_err(
+							Some(config_path),
+							format!(
+								"`[templates.namespaces.{namespace}]` `sha256` must be a \
+								 64-character hexadecimal SHA-256 digest"
+							),
+						));
 					}
 				}
 			}
@@ -1422,29 +1083,33 @@ fn validate_local_namespace_path<'a>(
 	seen_local_paths: &mut HashMap<PathBuf, &'a str>,
 ) -> MdtResult<()> {
 	if path.as_os_str().is_empty() {
-		return Err(MdtError::ConfigParse(format!(
-			"{}: `[templates.namespaces.{namespace}]` path cannot be empty",
-			config_path.display()
-		)));
+		return Err(cfg_err(
+			Some(config_path),
+			format!("`[templates.namespaces.{namespace}]` path cannot be empty"),
+		));
 	}
 
 	let normalized = crate::project::normalize_lexically(&root.join(path));
 	if let Some(existing_ns) = seen_local_paths.insert(normalized.clone(), namespace) {
-		return Err(MdtError::ConfigParse(format!(
-			"{}: `[templates.namespaces]` entries `{existing_ns}` and `{namespace}` map to the \
-			 same path `{}`",
-			config_path.display(),
-			normalize_path_key(path)
-		)));
+		return Err(cfg_err(
+			Some(config_path),
+			format!(
+				"`[templates.namespaces]` entries `{existing_ns}` and `{namespace}` map to the \
+				 same path `{}`",
+				normalize_path_key(path)
+			),
+		));
 	}
 
 	if global_paths.iter().any(|global| global == &normalized) {
-		return Err(MdtError::ConfigParse(format!(
-			"{}: path `{}` cannot appear in both `[templates] paths` and \
-			 `[templates.namespaces.{namespace}]`",
-			config_path.display(),
-			normalize_path_key(path)
-		)));
+		return Err(cfg_err(
+			Some(config_path),
+			format!(
+				"path `{}` cannot appear in both `[templates] paths` and \
+				 `[templates.namespaces.{namespace}]`",
+				normalize_path_key(path)
+			),
+		));
 	}
 
 	Ok(())
@@ -1452,95 +1117,108 @@ fn validate_local_namespace_path<'a>(
 
 #[cold]
 #[inline(never)]
-fn cfg_err(config_path: &Path, message: impl std::fmt::Display) -> MdtError {
-	MdtError::ConfigParse(format!("{}: {message}", config_path.display()))
+fn cfg_err(config_path: Option<&Path>, message: impl std::fmt::Display) -> MdtError {
+	match config_path {
+		Some(path) => MdtError::ConfigParse(format!("{}: {message}", path.display())),
+		None => MdtError::ConfigParse(message.to_string()),
+	}
+}
+
+fn value_type_name(value: &Value) -> &'static str {
+	match value {
+		Value::Null => "null",
+		Value::Bool(_) => "boolean",
+		Value::Number(n) if n.is_f64() => "float",
+		Value::Number(_) => "integer",
+		Value::String(_) => "string",
+		Value::Array(_) => "array",
+		Value::Object(_) => "table",
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn type_err(config_path: Option<&Path>, field: &str, expected: &str, found: &Value) -> MdtError {
+	cfg_err(
+		config_path,
+		format!(
+			"invalid type for `{field}`: expected {expected}, found {}",
+			value_type_name(found)
+		),
+	)
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_field_err(
+	config_path: Option<&Path>,
+	section: &str,
+	field: &str,
+	expected: &str,
+) -> MdtError {
+	cfg_err(
+		config_path,
+		format!("unknown field `{field}` in `{section}`, expected {expected}"),
+	)
 }
 
 #[cold]
 #[inline(never)]
 fn expect_table(
-	value: toml::Value,
+	value: Value,
 	field: &str,
-	config_path: &Path,
-) -> MdtResult<toml::map::Map<String, toml::Value>> {
+	config_path: Option<&Path>,
+) -> MdtResult<Map<String, Value>> {
 	match value {
-		toml::Value::Table(table) => Ok(table),
-		other => {
-			Err(cfg_err(
-				config_path,
-				format!(
-					"invalid type for `{field}`: expected table, found {}",
-					other.type_str()
-				),
-			))
-		}
+		Value::Object(table) => Ok(table),
+		other => Err(type_err(config_path, field, "table", &other)),
 	}
 }
 
 #[cold]
 #[inline(never)]
-fn expect_string(value: toml::Value, field: &str, config_path: &Path) -> MdtResult<String> {
+fn expect_string(value: Value, field: &str, config_path: Option<&Path>) -> MdtResult<String> {
 	match value {
-		toml::Value::String(s) => Ok(s),
-		other => {
-			Err(cfg_err(
-				config_path,
-				format!(
-					"invalid type for `{field}`: expected string, found {}",
-					other.type_str()
-				),
-			))
-		}
+		Value::String(s) => Ok(s),
+		other => Err(type_err(config_path, field, "string", &other)),
 	}
 }
 
 #[cold]
 #[inline(never)]
-fn expect_bool(value: toml::Value, field: &str, config_path: &Path) -> MdtResult<bool> {
+fn expect_bool(value: Value, field: &str, config_path: Option<&Path>) -> MdtResult<bool> {
 	match value {
-		toml::Value::Boolean(b) => Ok(b),
-		other => {
-			Err(cfg_err(
-				config_path,
-				format!(
-					"invalid type for `{field}`: expected boolean, found {}",
-					other.type_str()
-				),
-			))
-		}
+		Value::Bool(b) => Ok(b),
+		other => Err(type_err(config_path, field, "boolean", &other)),
 	}
 }
 
 #[cold]
 #[inline(never)]
 fn expect_string_vec(
-	value: toml::Value,
+	value: Value,
 	field: &str,
-	config_path: &Path,
+	config_path: Option<&Path>,
 ) -> MdtResult<Vec<String>> {
 	match value {
-		toml::Value::Array(items) => {
+		Value::Array(items) => {
 			let mut out = Vec::with_capacity(items.len());
 			for item in items {
 				out.push(expect_string(item, field, config_path)?);
 			}
 			Ok(out)
 		}
-		other => {
-			Err(cfg_err(
-				config_path,
-				format!(
-					"invalid type for `{field}`: expected array of strings, found {}",
-					other.type_str()
-				),
-			))
-		}
+		other => Err(type_err(config_path, field, "array of strings", &other)),
 	}
 }
 
 #[cold]
 #[inline(never)]
-fn expect_path_vec(value: toml::Value, field: &str, config_path: &Path) -> MdtResult<Vec<PathBuf>> {
+fn expect_path_vec(
+	value: Value,
+	field: &str,
+	config_path: Option<&Path>,
+) -> MdtResult<Vec<PathBuf>> {
 	Ok(expect_string_vec(value, field, config_path)?
 		.into_iter()
 		.map(PathBuf::from)
@@ -1550,28 +1228,29 @@ fn expect_path_vec(value: toml::Value, field: &str, config_path: &Path) -> MdtRe
 #[cold]
 #[inline(never)]
 fn parse_padding_value(
-	value: toml::Value,
+	value: Value,
 	field: &str,
-	config_path: &Path,
+	config_path: Option<&Path>,
 ) -> MdtResult<PaddingValue> {
 	match value {
-		toml::Value::Boolean(b) => Ok(PaddingValue::Bool(b)),
-		toml::Value::Integer(i) => {
-			u32::try_from(i).map(PaddingValue::Lines).map_err(|_| {
-				cfg_err(
-					config_path,
-					format!("`{field}` must be a non-negative integer"),
-				)
-			})
+		Value::Bool(b) => Ok(PaddingValue::Bool(b)),
+		Value::Number(n) if !n.is_f64() => {
+			n.as_u64()
+				.and_then(|v| u32::try_from(v).ok())
+				.map(PaddingValue::Lines)
+				.ok_or_else(|| {
+					cfg_err(
+						config_path,
+						format!("`{field}` must be a non-negative integer"),
+					)
+				})
 		}
 		other => {
-			Err(cfg_err(
+			Err(type_err(
 				config_path,
-				format!(
-					"invalid type for `{field}`: expected boolean or non-negative integer, found \
-					 {}",
-					other.type_str()
-				),
+				field,
+				"boolean or non-negative integer",
+				&other,
 			))
 		}
 	}
@@ -1579,11 +1258,11 @@ fn parse_padding_value(
 
 #[cold]
 #[inline(never)]
-fn parse_code_block_filter(value: toml::Value, config_path: &Path) -> MdtResult<CodeBlockFilter> {
+fn parse_code_block_filter(value: Value, config_path: Option<&Path>) -> MdtResult<CodeBlockFilter> {
 	match value {
-		toml::Value::Boolean(b) => Ok(CodeBlockFilter::Bool(b)),
-		toml::Value::String(s) => Ok(CodeBlockFilter::InfoString(s)),
-		toml::Value::Array(items) => {
+		Value::Bool(b) => Ok(CodeBlockFilter::Bool(b)),
+		Value::String(s) => Ok(CodeBlockFilter::InfoString(s)),
+		Value::Array(items) => {
 			let mut out = Vec::with_capacity(items.len());
 			for item in items {
 				out.push(expect_string(
@@ -1595,13 +1274,11 @@ fn parse_code_block_filter(value: toml::Value, config_path: &Path) -> MdtResult<
 			Ok(CodeBlockFilter::InfoStrings(out))
 		}
 		other => {
-			Err(cfg_err(
+			Err(type_err(
 				config_path,
-				format!(
-					"invalid type for `exclude.markdown_codeblocks`: expected boolean, string, or \
-					 array of strings, found {}",
-					other.type_str()
-				),
+				"exclude.markdown_codeblocks",
+				"boolean, string, or array of strings",
+				&other,
 			))
 		}
 	}
@@ -1610,13 +1287,13 @@ fn parse_code_block_filter(value: toml::Value, config_path: &Path) -> MdtResult<
 #[cold]
 #[inline(never)]
 fn parse_data_source_value(
-	value: toml::Value,
+	value: Value,
 	key_name: &str,
-	config_path: &Path,
+	config_path: Option<&Path>,
 ) -> MdtResult<DataSource> {
 	match value {
-		toml::Value::String(s) => Ok(DataSource::Path(PathBuf::from(s))),
-		toml::Value::Table(table) => {
+		Value::String(s) => Ok(DataSource::Path(PathBuf::from(s))),
+		Value::Object(table) => {
 			let mut path: Option<PathBuf> = None;
 			let mut format: Option<String> = None;
 			let mut command: Option<String> = None;
@@ -1631,12 +1308,11 @@ fn parse_data_source_value(
 					"command" => command = Some(expect_string(v, "data.command", config_path)?),
 					"watch" => watch = Some(expect_path_vec(v, "data.watch", config_path)?),
 					other => {
-						return Err(cfg_err(
+						return Err(unknown_field_err(
 							config_path,
-							format!(
-								"unknown data source field `{other}` in `[data.{key_name}]`, \
-								 expected one of `path`, `format`, `command`, `watch`"
-							),
+							&format!("[data.{key_name}]"),
+							other,
+							"one of `path`, `format`, `command`, `watch`",
 						));
 					}
 				}
@@ -1681,12 +1357,11 @@ fn parse_data_source_value(
 			}
 		}
 		other => {
-			Err(cfg_err(
+			Err(type_err(
 				config_path,
-				format!(
-					"invalid type for data source `{key_name}`: expected string or table, found {}",
-					other.type_str()
-				),
+				&format!("data.{key_name}"),
+				"string or table",
+				&other,
 			))
 		}
 	}
@@ -1695,13 +1370,13 @@ fn parse_data_source_value(
 #[cold]
 #[inline(never)]
 fn parse_template_namespace_source_value(
-	value: toml::Value,
+	value: Value,
 	ns: &str,
-	config_path: &Path,
+	config_path: Option<&Path>,
 ) -> MdtResult<TemplateNamespaceSource> {
 	match value {
-		toml::Value::String(s) => Ok(TemplateNamespaceSource::Path(PathBuf::from(s))),
-		toml::Value::Table(table) => {
+		Value::String(s) => Ok(TemplateNamespaceSource::Path(PathBuf::from(s))),
+		Value::Object(table) => {
 			let mut path: Option<PathBuf> = None;
 			let mut git: Option<String> = None;
 			let mut rev: Option<String> = None;
@@ -1709,7 +1384,7 @@ fn parse_template_namespace_source_value(
 			let mut branch: Option<String> = None;
 			let mut url: Option<String> = None;
 			let mut sha256: Option<String> = None;
-			let mut vars: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+			let mut vars: BTreeMap<String, Value> = BTreeMap::new();
 			let mut data: Option<Vec<String>> = None;
 
 			for (k, v) in table {
@@ -1721,22 +1396,15 @@ fn parse_template_namespace_source_value(
 					"branch" => branch = Some(expect_string(v, "branch", config_path)?),
 					"url" => url = Some(expect_string(v, "url", config_path)?),
 					"sha256" => sha256 = Some(expect_string(v, "sha256", config_path)?),
-					"vars" => {
-						let vars_table = expect_table(v, "vars", config_path)?;
-						let path_display = config_path.display().to_string();
-						for (vk, vv) in vars_table {
-							vars.insert(vk, toml_to_json(vv, &path_display)?);
-						}
-					}
+					"vars" => vars.extend(expect_table(v, "vars", config_path)?),
 					"data" => data = Some(expect_string_vec(v, "data", config_path)?),
 					other => {
-						return Err(cfg_err(
+						return Err(unknown_field_err(
 							config_path,
-							format!(
-								"unknown field `{other}` in `[templates.namespaces.{ns}]`, \
-								 expected one of `path`, `git`, `rev`, `tag`, `branch`, `url`, \
-								 `sha256`, `vars`, `data`"
-							),
+							&format!("[templates.namespaces.{ns}]"),
+							other,
+							"one of `path`, `git`, `rev`, `tag`, `branch`, `url`, `sha256`, \
+							 `vars`, `data`",
 						));
 					}
 				}
@@ -1794,13 +1462,11 @@ fn parse_template_namespace_source_value(
 			}
 		}
 		other => {
-			Err(cfg_err(
+			Err(type_err(
 				config_path,
-				format!(
-					"invalid type for `[templates.namespaces.{ns}]`: expected string or table, \
-					 found {}",
-					other.type_str()
-				),
+				&format!("[templates.namespaces.{ns}]"),
+				"string or table",
+				&other,
 			))
 		}
 	}
@@ -1816,14 +1482,22 @@ impl MdtConfig {
 			.find(|path| path.is_file())
 	}
 
-	/// Parse an [`MdtConfig`] from a generic [`toml::Value`] tree, reusing the
-	/// single `toml::Value` deserializer shared with TOML `[data]` sources.
+	/// Parse an [`MdtConfig`] from a TOML string.
 	#[cold]
 	#[inline(never)]
-	fn from_toml_value(value: toml::Value, config_path: &Path) -> MdtResult<Self> {
+	pub fn from_toml_str(content: &str) -> MdtResult<Self> {
+		let raw = crate::data_parsers::parse_toml_str(content).map_err(MdtError::ConfigParse)?;
+		Self::from_json_value(raw, None)
+	}
+
+	/// Parse an [`MdtConfig`] from a generic [`Value`] tree produced by the
+	/// built-in TOML parser.
+	#[cold]
+	#[inline(never)]
+	fn from_json_value(value: Value, config_path: Option<&Path>) -> MdtResult<Self> {
 		let root_table = expect_table(value, "mdt.toml", config_path)?;
 
-		let mut data = HashMap::new();
+		let mut data = BTreeMap::new();
 		let mut exclude = ExcludeConfig::default();
 		let mut include = IncludeConfig::default();
 		let mut templates = TemplatesConfig::default();
@@ -1837,15 +1511,13 @@ impl MdtConfig {
 		for (key, val) in root_table {
 			match key.as_str() {
 				"data" => {
-					let table = expect_table(val, "data", config_path)?;
-					for (ns, entry) in table {
+					for (ns, entry) in expect_table(val, "data", config_path)? {
 						let parsed = parse_data_source_value(entry, &ns, config_path)?;
 						data.insert(ns, parsed);
 					}
 				}
 				"exclude" => {
-					let table = expect_table(val, "exclude", config_path)?;
-					for (k, v) in table {
+					for (k, v) in expect_table(val, "exclude", config_path)? {
 						match k.as_str() {
 							"patterns" => {
 								exclude.patterns =
@@ -1860,49 +1532,45 @@ impl MdtConfig {
 									expect_string_vec(v, "exclude.blocks", config_path)?;
 							}
 							other => {
-								return Err(cfg_err(
+								return Err(unknown_field_err(
 									config_path,
-									format!(
-										"unknown field `{other}` in `[exclude]`, expected one of \
-										 `patterns`, `markdown_codeblocks`, `blocks`"
-									),
+									"[exclude]",
+									other,
+									"one of `patterns`, `markdown_codeblocks`, `blocks`",
 								));
 							}
 						}
 					}
 				}
 				"include" => {
-					let table = expect_table(val, "include", config_path)?;
-					for (k, v) in table {
+					for (k, v) in expect_table(val, "include", config_path)? {
 						match k.as_str() {
 							"patterns" => {
 								include.patterns =
 									expect_string_vec(v, "include.patterns", config_path)?;
 							}
 							other => {
-								return Err(cfg_err(
+								return Err(unknown_field_err(
 									config_path,
-									format!(
-										"unknown field `{other}` in `[include]`, expected \
-										 `patterns`"
-									),
+									"[include]",
+									other,
+									"`patterns`",
 								));
 							}
 						}
 					}
 				}
 				"templates" => {
-					let table = expect_table(val, "templates", config_path)?;
-					for (k, v) in table {
+					for (k, v) in expect_table(val, "templates", config_path)? {
 						match k.as_str() {
 							"paths" => {
 								templates.paths =
 									expect_path_vec(v, "templates.paths", config_path)?;
 							}
 							"namespaces" => {
-								let ns_table =
-									expect_table(v, "templates.namespaces", config_path)?;
-								for (ns, src) in ns_table {
+								for (ns, src) in
+									expect_table(v, "templates.namespaces", config_path)?
+								{
 									let parsed = parse_template_namespace_source_value(
 										src,
 										&ns,
@@ -1912,12 +1580,11 @@ impl MdtConfig {
 								}
 							}
 							other => {
-								return Err(cfg_err(
+								return Err(unknown_field_err(
 									config_path,
-									format!(
-										"unknown field `{other}` in `[templates]`, expected one \
-										 of `paths`, `namespaces`"
-									),
+									"[templates]",
+									other,
+									"one of `paths`, `namespaces`",
 								));
 							}
 						}
@@ -1925,8 +1592,8 @@ impl MdtConfig {
 				}
 				"max_file_size" => {
 					match val {
-						toml::Value::Integer(i) => {
-							max_file_size = u64::try_from(i).map_err(|_| {
+						Value::Number(n) if !n.is_f64() => {
+							max_file_size = n.as_u64().ok_or_else(|| {
 								cfg_err(
 									config_path,
 									"`max_file_size` must be a non-negative integer",
@@ -1934,21 +1601,14 @@ impl MdtConfig {
 							})?;
 						}
 						other => {
-							return Err(cfg_err(
-								config_path,
-								format!(
-									"invalid type for `max_file_size`: expected integer, found {}",
-									other.type_str()
-								),
-							));
+							return Err(type_err(config_path, "max_file_size", "integer", &other));
 						}
 					}
 				}
 				"padding" => {
-					let table = expect_table(val, "padding", config_path)?;
 					let mut before = PaddingValue::default();
 					let mut after = PaddingValue::default();
-					for (k, v) in table {
+					for (k, v) in expect_table(val, "padding", config_path)? {
 						match k.as_str() {
 							"before" => {
 								before = parse_padding_value(v, "padding.before", config_path)?;
@@ -1957,12 +1617,11 @@ impl MdtConfig {
 								after = parse_padding_value(v, "padding.after", config_path)?;
 							}
 							other => {
-								return Err(cfg_err(
+								return Err(unknown_field_err(
 									config_path,
-									format!(
-										"unknown field `{other}` in `[padding]`, expected one of \
-										 `before`, `after`"
-									),
+									"[padding]",
+									other,
+									"one of `before`, `after`",
 								));
 							}
 						}
@@ -1970,8 +1629,7 @@ impl MdtConfig {
 					padding = Some(PaddingConfig { before, after });
 				}
 				"format" => {
-					let table = expect_table(val, "format", config_path)?;
-					for (k, v) in table {
+					for (k, v) in expect_table(val, "format", config_path)? {
 						match k.as_str() {
 							"preset" => {
 								let s = expect_string(v, "format.preset", config_path)?;
@@ -2001,94 +1659,69 @@ impl MdtConfig {
 								)?);
 							}
 							other => {
-								return Err(cfg_err(
+								return Err(unknown_field_err(
 									config_path,
-									format!(
-										"unknown field `{other}` in `[format]`, expected one of \
-										 `preset`, `tables`, `trailing_whitespace`"
-									),
+									"[format]",
+									other,
+									"one of `preset`, `tables`, `trailing_whitespace`",
 								));
 							}
 						}
 					}
 				}
 				"formatters" => {
-					match val {
-						toml::Value::Array(items) => {
-							for item in items {
-								let table = expect_table(item, "formatters", config_path)?;
-								let mut command: Option<String> = None;
-								let mut patterns: Option<Vec<String>> = None;
-								let mut ignore: Vec<String> = Vec::new();
-								for (k, v) in table {
-									match k.as_str() {
-										"command" => {
-											command = Some(expect_string(
-												v,
-												"formatters.command",
-												config_path,
-											)?);
-										}
-										"patterns" => {
-											patterns = Some(expect_string_vec(
-												v,
-												"formatters.patterns",
-												config_path,
-											)?);
-										}
-										"ignore" => {
-											ignore = expect_string_vec(
-												v,
-												"formatters.ignore",
-												config_path,
-											)?;
-										}
-										other => {
-											return Err(cfg_err(
-												config_path,
-												format!(
-													"unknown field `{other}` in `[[formatters]]`, \
-													 expected one of `command`, `patterns`, \
-													 `ignore`"
-												),
-											));
-										}
-									}
+					let Value::Array(items) = val else {
+						return Err(type_err(config_path, "formatters", "array of tables", &val));
+					};
+					for item in items {
+						let mut command: Option<String> = None;
+						let mut patterns: Option<Vec<String>> = None;
+						let mut ignore: Vec<String> = Vec::new();
+						for (k, v) in expect_table(item, "formatters", config_path)? {
+							match k.as_str() {
+								"command" => {
+									command =
+										Some(expect_string(v, "formatters.command", config_path)?);
 								}
-								let command = command.ok_or_else(|| {
-									cfg_err(config_path, "`[[formatters]]` entry missing `command`")
-								})?;
-								let patterns = patterns.ok_or_else(|| {
-									cfg_err(
+								"patterns" => {
+									patterns = Some(expect_string_vec(
+										v,
+										"formatters.patterns",
 										config_path,
-										"`[[formatters]]` entry missing `patterns`",
-									)
-								})?;
-								formatters.push(FormatterConfig {
-									command,
-									patterns,
-									ignore,
-								});
+									)?);
+								}
+								"ignore" => {
+									ignore =
+										expect_string_vec(v, "formatters.ignore", config_path)?;
+								}
+								other => {
+									return Err(unknown_field_err(
+										config_path,
+										"[[formatters]]",
+										other,
+										"one of `command`, `patterns`, `ignore`",
+									));
+								}
 							}
 						}
-						other => {
-							return Err(cfg_err(
-								config_path,
-								format!(
-									"invalid type for `formatters`: expected array of tables, \
-									 found {}",
-									other.type_str()
-								),
-							));
-						}
+						let command = command.ok_or_else(|| {
+							cfg_err(config_path, "`[[formatters]]` entry missing `command`")
+						})?;
+						let patterns = patterns.ok_or_else(|| {
+							cfg_err(config_path, "`[[formatters]]` entry missing `patterns`")
+						})?;
+						formatters.push(FormatterConfig {
+							command,
+							patterns,
+							ignore,
+						});
 					}
 				}
 				"disable_gitignore" => {
 					disable_gitignore = expect_bool(val, "disable_gitignore", config_path)?;
 				}
 				"check" => {
-					let table = expect_table(val, "check", config_path)?;
-					for (k, v) in table {
+					for (k, v) in expect_table(val, "check", config_path)? {
 						match k.as_str() {
 							"comparison" => {
 								let s = expect_string(v, "check.comparison", config_path)?;
@@ -2108,12 +1741,11 @@ impl MdtConfig {
 								};
 							}
 							other => {
-								return Err(cfg_err(
+								return Err(unknown_field_err(
 									config_path,
-									format!(
-										"unknown field `{other}` in `[check]`, expected \
-										 `comparison`"
-									),
+									"[check]",
+									other,
+									"`comparison`",
 								));
 							}
 						}
@@ -2146,34 +1778,39 @@ impl MdtConfig {
 		})
 	}
 
-	/// Load the config from the first discovered config file at `root`, returning
-	/// both the resolved config path and the parsed [`MdtConfig`].
-	#[instrument]
-	pub(crate) fn load_with_path(root: &Path) -> MdtResult<Option<(PathBuf, MdtConfig)>> {
-		let Some(config_path) = Self::resolve_path(root) else {
-			trace!("no config file found");
-
-			return Ok(None);
-		};
-
-		debug!(config_path = %config_path.display(), "loading config file");
-		let content = std::fs::read_to_string(&config_path)?;
-		let raw: toml::Value = toml::from_str(&content).map_err(|error| {
-			MdtError::ConfigParse(format!("{}: {error}", config_path.display()))
-		})?;
-		let config = Self::from_toml_value(raw, &config_path)?;
+	/// Load and validate an [`MdtConfig`] from an already-resolved config file path.
+	#[cold]
+	#[inline(never)]
+	pub fn load_from_file(root: &Path, config_path: &Path) -> MdtResult<Self> {
+		crate::mdt_debug!("loading config file config_path={}", config_path.display());
+		let content = std::fs::read_to_string(config_path)?;
+		let raw = crate::data_parsers::parse_toml_str(&content)
+			.map_err(|error| cfg_err(Some(config_path), error))?;
+		let config = Self::from_json_value(raw, Some(config_path))?;
 		validate_formatters(&config.formatters)?;
-		validate_templates(&config.templates, root, &config_path)?;
+		validate_templates(&config.templates, root, config_path)?;
 
 		for pattern in &config.include.patterns {
 			Glob::new(pattern).map_err(|error| {
-				MdtError::ConfigParse(format!(
-					"{}: invalid `[include] patterns` entry `{pattern}`: {error}",
-					config_path.display()
-				))
+				cfg_err(
+					Some(config_path),
+					format!("invalid `[include] patterns` entry `{pattern}`: {error}"),
+				)
 			})?;
 		}
 
+		Ok(config)
+	}
+
+	/// Load the config from the first discovered config file at `root`, returning
+	/// both the resolved config path and the parsed [`MdtConfig`].
+	pub(crate) fn load_with_path(root: &Path) -> MdtResult<Option<(PathBuf, MdtConfig)>> {
+		let Some(config_path) = Self::resolve_path(root) else {
+			crate::mdt_trace!("no config file found");
+			return Ok(None);
+		};
+
+		let config = Self::load_from_file(root, &config_path)?;
 		Ok(Some((config_path, config)))
 	}
 
@@ -2185,24 +1822,17 @@ impl MdtConfig {
 
 	/// Read each data file and parse it into a `serde_json::Value` keyed by
 	/// namespace.
-	#[instrument(skip(self), fields(data_sources = self.data.len()))]
-	pub fn load_data(&self, root: &Path) -> MdtResult<HashMap<String, serde_json::Value>> {
+	pub fn load_data(&self, root: &Path) -> MdtResult<HashMap<String, Value>> {
 		if self.data.is_empty() {
 			return Ok(HashMap::new());
 		}
 
 		let mut data = HashMap::with_capacity(self.data.len());
 		let mut script_cache: Option<DataScriptCache> = None;
+		let mut cache_dirty = false;
 
-		let mut namespaces: Vec<&str> = self.data.keys().map(String::as_str).collect();
-		namespaces.sort_unstable();
-
-		for namespace in namespaces {
-			trace!(namespace = %namespace, "loading data namespace");
-			let source = self
-				.data
-				.get(namespace)
-				.unwrap_or_else(|| panic!("missing namespace `{namespace}`"));
+		for (namespace, source) in &self.data {
+			crate::mdt_trace!("loading data namespace namespace={namespace}");
 
 			let value = match source {
 				DataSource::Path(rel_path) => {
@@ -2213,12 +1843,9 @@ impl MdtConfig {
 							reason: e.to_string(),
 						}
 					})?;
-					let format = abs_path
-						.extension()
-						.and_then(|e| e.to_str())
-						.unwrap_or("")
-						.to_ascii_lowercase();
-					parse_data_file(&content, format.as_str(), &rel_path.display().to_string())?
+					let ext = abs_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+					let format = to_ascii_lowercase_cow(ext);
+					parse_data_file(&content, &format, rel_path)?
 				}
 				DataSource::Typed(typed) => {
 					let rel_path = typed.path.as_path();
@@ -2229,30 +1856,55 @@ impl MdtConfig {
 							reason: e.to_string(),
 						}
 					})?;
-					let format = typed.format.trim().to_ascii_lowercase();
-					parse_data_file(&content, format.as_str(), &rel_path.display().to_string())?
+					let format = to_ascii_lowercase_cow(typed.format.trim());
+					parse_data_file(&content, &format, rel_path)?
 				}
 				DataSource::Script(script) => {
-					let cache = script_cache.get_or_insert_with(|| {
-						let mut loaded = load_script_cache(root);
-						loaded.schema_version = DATA_CACHE_SCHEMA_VERSION;
-						loaded
-					});
-					load_script_data_source(root, namespace, script, cache)?
+					if script.watch.is_empty() {
+						let format = script_format(script);
+						let stdout = execute_script(root, namespace, &script.command)?;
+						parse_data_file(&stdout, &format, Path::new(namespace))?
+					} else {
+						let cache = script_cache.get_or_insert_with(|| load_script_cache(root));
+						load_script_data_source(root, namespace, script, cache, &mut cache_dirty)?
+					}
 				}
 			};
 
-			data.insert(namespace.to_string(), value);
+			data.insert(namespace.clone(), value);
 		}
 
-		if let Some(cache) = script_cache {
-			save_script_cache(root, &cache);
+		if cache_dirty {
+			if let Some(cache) = script_cache.as_ref() {
+				save_script_cache(root, cache);
+			}
 		}
 
-		debug!(namespaces_loaded = data.len(), "data loading complete");
+		crate::mdt_debug!(
+			"data loading complete namespaces_loaded={} data_sources={}",
+			data.len(),
+			self.data.len()
+		);
 
 		Ok(data)
 	}
+}
+
+fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+	if s.as_bytes().iter().any(u8::is_ascii_uppercase) {
+		Cow::Owned(s.to_ascii_lowercase())
+	} else {
+		Cow::Borrowed(s)
+	}
+}
+
+fn script_format(script: &ScriptDataSource) -> Cow<'_, str> {
+	script
+		.format
+		.as_deref()
+		.map(str::trim)
+		.filter(|value| !value.is_empty())
+		.map_or(Cow::Borrowed("text"), to_ascii_lowercase_cow)
 }
 
 #[cold]
@@ -2262,13 +1914,9 @@ fn load_script_data_source(
 	namespace: &str,
 	script: &ScriptDataSource,
 	cache: &mut DataScriptCache,
-) -> MdtResult<serde_json::Value> {
-	let format = script
-		.format
-		.as_deref()
-		.map(str::trim)
-		.filter(|value| !value.is_empty())
-		.map_or_else(|| "text".to_string(), str::to_ascii_lowercase);
+	cache_dirty: &mut bool,
+) -> MdtResult<Value> {
+	let format = script_format(script);
 
 	let mut watch: Vec<String> = script
 		.watch
@@ -2293,7 +1941,7 @@ fn load_script_data_source(
 	if cacheable {
 		if let Some(cached) = cache.entries.get(namespace) {
 			if cached.command == script.command
-				&& cached.format == format
+				&& cached.format == *format
 				&& cached.watch == watch
 				&& cached.watch_fingerprints == watch_fingerprints
 			{
@@ -2303,18 +1951,21 @@ fn load_script_data_source(
 	}
 
 	let stdout = execute_script(root, namespace, &script.command)?;
-	let value = parse_data_file(&stdout, &format, namespace)?;
+	let value = parse_data_file(&stdout, &format, Path::new(namespace))?;
 
-	cache.entries.insert(
-		namespace.to_string(),
-		ScriptCacheEntry {
-			command: script.command.clone(),
-			format,
-			watch,
-			watch_fingerprints,
-			value: value.clone(),
-		},
-	);
+	if cacheable {
+		cache.entries.insert(
+			namespace.to_string(),
+			ScriptCacheEntry {
+				command: script.command.clone(),
+				format: format.into_owned(),
+				watch,
+				watch_fingerprints,
+				value: value.clone(),
+			},
+		);
+		*cache_dirty = true;
+	}
 
 	Ok(value)
 }
@@ -2361,11 +2012,7 @@ fn execute_script(root: &Path, namespace: &str, command: &str) -> MdtResult<Stri
 
 /// Parse a data file's content into a `serde_json::Value` based on its
 /// format.
-fn parse_data_file(
-	content: &str,
-	format: &str,
-	path_display: &str,
-) -> MdtResult<serde_json::Value> {
+fn parse_data_file(content: &str, format: &str, path: &Path) -> MdtResult<Value> {
 	match format {
 		"text" | "string" | "raw" | "txt" => {
 			// Drop the single trailing newline that files and command output
@@ -2374,63 +2021,20 @@ fn parse_data_file(
 				.strip_suffix("\r\n")
 				.or_else(|| content.strip_suffix('\n'))
 				.unwrap_or(content);
-			Ok(serde_json::Value::String(text.to_string()))
+			Ok(Value::String(text.to_string()))
 		}
 		"json" => {
 			serde_json::from_str(content).map_err(|e| {
 				MdtError::DataFile {
-					path: path_display.to_string(),
+					path: path.display().to_string(),
 					reason: e.to_string(),
 				}
 			})
 		}
-		"toml" => {
-			let toml_value: toml::Value = toml::from_str(content).map_err(|e| {
-				MdtError::DataFile {
-					path: path_display.to_string(),
-					reason: e.to_string(),
-				}
-			})?;
-			toml_to_json(toml_value, path_display)
-		}
-		"yaml" | "yml" => crate::data_parsers::parse_yaml(content, path_display),
-		"kdl" => crate::data_parsers::parse_kdl(content, path_display),
-		"ini" => crate::data_parsers::parse_ini(content, path_display),
+		"toml" => crate::data_parsers::parse_toml(content, path),
+		"yaml" | "yml" => crate::data_parsers::parse_yaml(content, &path.to_string_lossy()),
+		"kdl" => crate::data_parsers::parse_kdl(content, &path.to_string_lossy()),
+		"ini" => crate::data_parsers::parse_ini(content, &path.to_string_lossy()),
 		other => Err(MdtError::UnsupportedDataFormat(other.to_string())),
 	}
-}
-
-/// Convert a `toml::Value` to a `serde_json::Value`.
-fn toml_to_json(value: toml::Value, path_display: &str) -> MdtResult<serde_json::Value> {
-	let json = match value {
-		toml::Value::String(s) => serde_json::Value::String(s),
-		toml::Value::Integer(i) => serde_json::Value::from(i),
-		toml::Value::Float(f) => {
-			serde_json::Value::Number(serde_json::Number::from_f64(f).ok_or_else(|| {
-				MdtError::UnconvertibleFloat {
-					path: path_display.to_string(),
-					value: f.to_string(),
-				}
-			})?)
-		}
-		toml::Value::Boolean(b) => serde_json::Value::Bool(b),
-		toml::Value::Datetime(dt) => serde_json::Value::String(dt.to_string()),
-		toml::Value::Array(arr) => {
-			let items: MdtResult<Vec<serde_json::Value>> = arr
-				.into_iter()
-				.map(|v| toml_to_json(v, path_display))
-				.collect();
-			serde_json::Value::Array(items?)
-		}
-		toml::Value::Table(table) => {
-			let mut map = serde_json::Map::new();
-			for (k, v) in table {
-				map.insert(k, toml_to_json(v, path_display)?);
-			}
-
-			serde_json::Value::Object(map)
-		}
-	};
-
-	Ok(json)
 }

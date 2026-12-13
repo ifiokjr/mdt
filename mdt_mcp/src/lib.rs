@@ -319,11 +319,11 @@ where
 
 /// Log to stderr, filtered by `MDT_LOG` (default `info`).
 ///
-/// The `mdt` CLI installs its own global subscriber when `MDT_LOG` is set.
-/// That subscriber keeps receiving the server's events, so finding one
+/// The `mdt` CLI installs its own global logger when `MDT_LOG` is set.
+/// That logger keeps receiving the server's events, so finding one
 /// already installed is expected, not an error.
 fn init_tracing() {
 	if !mdt_core::logging::init_env_logging("MDT_LOG", Some("info")) {
-		tracing::debug!("keeping the existing tracing subscriber");
+		mdt_core::mdt_debug!("keeping the existing logger");
 	}
 }

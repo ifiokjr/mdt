@@ -226,7 +226,7 @@ impl WorkspaceState {
 
 		match scan_project_with_config(root) {
 			Ok(ctx) => self.apply_scan(ctx),
-			Err(e) => tracing::error!("failed to scan project: {e}"),
+			Err(e) => mdt_core::mdt_error!("failed to scan project: {e}"),
 		}
 	}
 
@@ -325,13 +325,11 @@ fn parse_document_content(
 	content: &str,
 	markdown_codeblocks: &CodeBlockFilter,
 ) -> (Vec<Block>, Vec<ParseDiagnostic>) {
-	let result = if is_markdown_path(Path::new(uri.path().as_str())) {
+	if is_markdown_path(Path::new(uri.path().as_str())) {
 		parse_with_diagnostics(content)
 	} else {
 		parse_source_with_diagnostics(content, markdown_codeblocks)
-	};
-
-	result.unwrap_or_default()
+	}
 }
 
 /// Qualify `raw` with `namespace` if present, borrowing without allocation when
@@ -598,7 +596,7 @@ impl MdtLanguageServer {
 
 			match scan {
 				Some(Ok(ctx)) => state.apply_scan(ctx),
-				Some(Err(e)) => tracing::error!("failed to scan project: {e}"),
+				Some(Err(e)) => mdt_core::mdt_error!("failed to scan project: {e}"),
 				None => {}
 			}
 		}
@@ -639,7 +637,7 @@ impl MdtLanguageServer {
 							if start <= end {
 								doc.content.replace_range(start..end, &change.text);
 							} else {
-								tracing::warn!(
+								mdt_core::mdt_warn!(
 									"dropping incremental change with inverted range for {}",
 									uri.path().as_str()
 								);
@@ -647,7 +645,7 @@ impl MdtLanguageServer {
 						} else {
 							// Silently dropping the change would desync the server's
 							// document from the editor's.
-							tracing::warn!(
+							mdt_core::mdt_warn!(
 								"dropping incremental change with unmappable range for {}",
 								uri.path().as_str()
 							);
@@ -690,7 +688,7 @@ impl MdtLanguageServer {
 						let mut state = self.write_state();
 						state.apply_scan(ctx);
 					}
-					Err(e) => tracing::error!("failed to scan project: {e}"),
+					Err(e) => mdt_core::mdt_error!("failed to scan project: {e}"),
 				}
 			}
 		} else {
@@ -1969,10 +1967,10 @@ fn compute_rename(
 /// Log to stderr (stdout carries the protocol), filtered by `MDT_LOG`.
 ///
 /// `mdt lsp` runs inside the CLI, which may already have installed a global
-/// subscriber (for example with `MDT_LOG=info mdt lsp`); that one is kept.
+/// logger (for example with `MDT_LOG=info mdt lsp`); that one is kept.
 fn init_tracing() {
 	if !mdt_core::logging::init_env_logging("MDT_LOG", Some("info")) {
-		tracing::debug!("keeping the tracing subscriber that is already installed");
+		mdt_core::mdt_debug!("keeping the logger that is already installed");
 	}
 }
 

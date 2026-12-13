@@ -1,7 +1,7 @@
 //! Internal markdown table normalization.
 //!
 //! mdt never reformats provider text, with one exception: when
-//! `[format] tables` is enabled, [`normalize_markdown_tables`] aligns GFM
+//! `[format] tables` is enabled, [`normalize_markdown_tables_cow`] aligns GFM
 //! table columns the same way dprint's markdown plugin does, so template
 //! files and formatter-owned output files converge byte-for-byte without
 //! excluding either side from a formatter.
@@ -50,7 +50,7 @@ enum ColumnAlignment {
 
 impl ColumnAlignment {
 	/// Number of colon characters the delimiter cell renders with.
-	fn colon_count(self) -> usize {
+	const fn colon_count(self) -> usize {
 		match self {
 			Self::None => 0,
 			Self::Left | Self::Right => 1,
@@ -59,20 +59,25 @@ impl ColumnAlignment {
 	}
 }
 
-/// A parsed GFM table block waiting to be rendered.
-struct TableBlock {
+/// A parsed GFM table block borrowing every cell directly from the source text.
+struct TableBlock<'a> {
 	/// Leading whitespace shared by every row (list indentation).
-	indent: String,
+	indent: &'a str,
 	/// Trimmed header cells.
-	header: Vec<String>,
+	header: Vec<&'a str>,
 	/// Per-column alignment from the delimiter row.
 	alignments: Vec<ColumnAlignment>,
-	/// Trimmed body cells; short rows are padded at render time.
-	rows: Vec<Vec<String>>,
+	/// Flat row-major body cells with stride `header.len()`.
+	/// Short rows are padded with `""` at parse time.
+	body_cells: Vec<&'a str>,
 }
 
 /// Apply the enabled `[format]` rules to block content, avoiding heap
 /// allocation whenever no formatting change is needed.
+///
+/// Table alignment runs first so the trailing-whitespace rule sees the
+/// re-rendered delimiter row. Both rules skip fenced code blocks: internal
+/// formatting never rewrites code.
 pub(crate) fn normalize_cow(
 	content: &str,
 	rules: crate::config::ResolvedFormatRules,
@@ -102,67 +107,74 @@ pub(crate) fn normalize_cow(
 	}
 }
 
-/// Apply the enabled `[format]` rules to block content.
-///
-/// Table alignment runs first so the trailing-whitespace rule sees the
-/// re-rendered delimiter row. Both rules skip fenced code blocks: internal
-/// formatting never rewrites code.
-#[allow(dead_code)]
-pub(crate) fn normalize(content: &str, rules: crate::config::ResolvedFormatRules) -> String {
-	normalize_cow(content, rules).into_owned()
-}
-
 /// Trim trailing whitespace from every line, leaving fenced code blocks
 /// untouched. Returns `Cow::Borrowed` without allocating when already clean.
 pub(crate) fn trim_trailing_whitespace_cow(content: &str) -> Cow<'_, str> {
-	// Fast check: scan lines without allocating to see if ANY non-fenced line
-	// actually has trailing whitespace.
-	let mut fence: Option<(char, usize)> = None;
-	let mut needs_trim = false;
-	for line in content.split('\n') {
-		if let Some((fence_char, fence_len)) = fence {
-			if is_closing_fence(line, fence_char, fence_len) {
-				fence = None;
-			}
-			continue;
-		}
-		if let Some((fence_char, fence_len)) = opening_fence(line) {
-			fence = Some((fence_char, fence_len));
-			continue;
-		}
-		if line.trim_end().len() != line.len() {
-			needs_trim = true;
-			break;
-		}
-	}
-
-	if !needs_trim {
-		return Cow::Borrowed(content);
-	}
-
-	let mut out = String::with_capacity(content.len());
-	let mut fence: Option<(char, usize)> = None;
+	let mut out: Option<String> = None;
+	let mut fence: Option<(u8, usize)> = None;
+	let mut byte_offset = 0usize;
 
 	for (i, line) in content.split('\n').enumerate() {
-		if i > 0 {
-			out.push('\n');
-		}
-		if let Some((fence_char, fence_len)) = fence {
-			if is_closing_fence(line, fence_char, fence_len) {
+		if let Some((fence_byte, fence_len)) = fence {
+			if is_closing_fence(line, fence_byte, fence_len) {
 				fence = None;
 			}
-			out.push_str(line);
+			if let Some(buf) = out.as_mut() {
+				if i > 0 {
+					buf.push('\n');
+				}
+				buf.push_str(line);
+			} else {
+				byte_offset += line.len() + 1;
+			}
 			continue;
 		}
-		if let Some((fence_char, fence_len)) = opening_fence(line) {
-			fence = Some((fence_char, fence_len));
-			out.push_str(line);
+
+		if let Some((fence_byte, fence_len)) = opening_fence(line) {
+			fence = Some((fence_byte, fence_len));
+			if let Some(buf) = out.as_mut() {
+				if i > 0 {
+					buf.push('\n');
+				}
+				buf.push_str(line);
+			} else {
+				byte_offset += line.len() + 1;
+			}
 			continue;
 		}
-		out.push_str(line.trim_end());
+
+		if let Some(buf) = out.as_mut() {
+			if i > 0 {
+				buf.push('\n');
+			}
+			buf.push_str(trim_line_end_if_needed(line).unwrap_or(line));
+		} else if let Some(trimmed) = trim_line_end_if_needed(line) {
+			let mut s = String::with_capacity(content.len());
+			s.push_str(&content[..byte_offset]);
+			s.push_str(trimmed);
+			out = Some(s);
+		} else {
+			byte_offset += line.len() + 1;
+		}
 	}
 
-	Cow::Owned(out)
+	match out {
+		Some(s) => Cow::Owned(s),
+		None => Cow::Borrowed(content),
+	}
+}
+
+/// Fast-reject lines ending in a non-whitespace ASCII byte before invoking
+/// `str::trim_end`. Returns `Some(trimmed)` only when the line actually had
+/// trailing whitespace.
+#[inline]
+fn trim_line_end_if_needed(line: &str) -> Option<&str> {
+	let last = *line.as_bytes().last()?;
+	if last < 0x80 && !matches!(last, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
+		return None;
+	}
+	let trimmed = line.trim_end();
+	(trimmed.len() != line.len()).then_some(trimmed)
 }
 
 /// Trim trailing whitespace from every line, leaving fenced code blocks
@@ -170,7 +182,7 @@ pub(crate) fn trim_trailing_whitespace_cow(content: &str) -> Cow<'_, str> {
 ///
 /// Idempotent, like every `[format]` rule: trimming already-trimmed content
 /// returns it unchanged.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn trim_trailing_whitespace(content: &str) -> String {
 	trim_trailing_whitespace_cow(content).into_owned()
 }
@@ -184,73 +196,83 @@ pub(crate) fn normalize_markdown_tables_cow(content: &str) -> Cow<'_, str> {
 
 	let lines: Vec<&str> = content.split('\n').collect();
 	let mut out: Option<String> = None;
-	// Open fence: (fence character, run length). Lines inside a fence pass
-	// through untouched.
-	let mut fence: Option<(char, usize)> = None;
-	let mut index = 0;
+	// Open fence: (fence byte, run length). Lines inside a fence pass through
+	// untouched.
+	let mut fence: Option<(u8, usize)> = None;
+	let mut table = TableBlock {
+		indent: "",
+		header: Vec::new(),
+		alignments: Vec::new(),
+		body_cells: Vec::new(),
+	};
+	let mut delimiter_cells: Vec<&str> = Vec::new();
+	let mut widths: Vec<usize> = Vec::new();
+	let mut line_buf = String::new();
+	let mut index = 0usize;
+	let mut byte_offset = 0usize;
 
 	while index < lines.len() {
 		let line = lines[index];
 
-		if let Some((fence_char, fence_len)) = fence {
+		if let Some((fence_byte, fence_len)) = fence {
 			if let Some(buf) = out.as_mut() {
-				if !buf.is_empty() || index > 0 {
+				if index > 0 {
 					buf.push('\n');
 				}
 				buf.push_str(line);
+			} else if index + 1 < lines.len() {
+				byte_offset += line.len() + 1;
 			}
-			if is_closing_fence(line, fence_char, fence_len) {
+			if is_closing_fence(line, fence_byte, fence_len) {
 				fence = None;
 			}
 			index += 1;
 			continue;
 		}
 
-		if let Some((fence_char, fence_len)) = opening_fence(line) {
+		if let Some((fence_byte, fence_len)) = opening_fence(line) {
 			if let Some(buf) = out.as_mut() {
-				if !buf.is_empty() || index > 0 {
+				if index > 0 {
 					buf.push('\n');
 				}
 				buf.push_str(line);
+			} else if index + 1 < lines.len() {
+				byte_offset += line.len() + 1;
 			}
-			fence = Some((fence_char, fence_len));
+			fence = Some((fence_byte, fence_len));
 			index += 1;
 			continue;
 		}
 
-		if let Some((table, consumed)) = try_parse_table(&lines, index) {
-			let rendered = render_table(&table);
-			let unchanged = rendered.len() == consumed
-				&& rendered
-					.iter()
-					.zip(&lines[index..index + consumed])
-					.all(|(a, b)| a == b);
-			if unchanged {
+		if let Some(consumed) = try_parse_table(&lines, index, &mut table, &mut delimiter_cells) {
+			compute_column_widths(&table, &mut widths);
+			let mut row_offset = byte_offset;
+
+			for row_idx in 0..consumed {
+				let line_idx = index + row_idx;
 				if let Some(buf) = out.as_mut() {
-					for (offset, orig) in lines[index..index + consumed].iter().enumerate() {
-						if index + offset > 0 {
-							buf.push('\n');
-						}
-						buf.push_str(orig);
-					}
-				}
-			} else {
-				let buf = out.get_or_insert_with(|| {
-					let mut s = String::with_capacity(content.len() + 64);
-					for (i, prev) in lines[..index].iter().enumerate() {
-						if i > 0 {
-							s.push('\n');
-						}
-						s.push_str(prev);
-					}
-					s
-				});
-				for (offset, rline) in rendered.iter().enumerate() {
-					if index + offset > 0 {
+					if line_idx > 0 {
 						buf.push('\n');
 					}
-					buf.push_str(rline);
+					write_table_row(buf, &table, &widths, row_idx);
+				} else {
+					line_buf.clear();
+					write_table_row(&mut line_buf, &table, &widths, row_idx);
+					if line_buf.as_str() == lines[line_idx] {
+						if line_idx + 1 < lines.len() {
+							row_offset += lines[line_idx].len() + 1;
+						}
+					} else {
+						let mut s = String::with_capacity(content.len() + 64);
+						s.push_str(&content[..row_offset]);
+						s.push_str(&line_buf);
+						out = Some(s);
+					}
 				}
+			}
+
+			if out.is_none() {
+				byte_offset = row_offset;
 			}
 			index += consumed;
 		} else {
@@ -259,6 +281,8 @@ pub(crate) fn normalize_markdown_tables_cow(content: &str) -> Cow<'_, str> {
 					buf.push('\n');
 				}
 				buf.push_str(line);
+			} else if index + 1 < lines.len() {
+				byte_offset += line.len() + 1;
 			}
 			index += 1;
 		}
@@ -275,16 +299,22 @@ pub(crate) fn normalize_markdown_tables_cow(content: &str) -> Cow<'_, str> {
 /// Idempotent: normalizing already-normalized content returns it unchanged.
 /// Content is expected to use `\n` line endings; every caller normalizes
 /// before splicing and restores afterwards.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn normalize_markdown_tables(content: &str) -> String {
 	normalize_markdown_tables_cow(content).into_owned()
 }
 
-/// Parse the table starting at `lines[start]`, if any.
+/// Parse the table starting at `lines[start]`, if any, reusing `table` and
+/// `delimiter_cells` buffers.
 ///
-/// Returns the parsed block and the number of lines it spans, or `None` when
-/// the lines do not form a table this module normalizes.
-fn try_parse_table(lines: &[&str], start: usize) -> Option<(TableBlock, usize)> {
+/// Returns the number of lines the table spans, or `None` when the lines do
+/// not form a table this module normalizes.
+fn try_parse_table<'a>(
+	lines: &[&'a str],
+	start: usize,
+	table: &mut TableBlock<'a>,
+	delimiter_cells: &mut Vec<&'a str>,
+) -> Option<usize> {
 	let header_line = lines[start];
 	let trimmed_header = header_line.trim();
 
@@ -306,150 +336,131 @@ fn try_parse_table(lines: &[&str], start: usize) -> Option<(TableBlock, usize)> 
 		}
 	}
 
-	let delimiter_line = lines.get(start + 1)?;
+	let delimiter_line = *lines.get(start + 1)?;
 	let trimmed_delimiter = delimiter_line.trim();
 
 	if trimmed_delimiter.is_empty() || !has_unescaped_pipe(trimmed_delimiter) {
 		return None;
 	}
 
-	let header = split_row_cells(header_line);
-	let delimiter_cells = split_row_cells(delimiter_line);
+	table.header.clear();
+	split_row_cells_into(header_line, &mut table.header);
+	delimiter_cells.clear();
+	split_row_cells_into(delimiter_line, delimiter_cells);
 
-	if header.is_empty() || header.len() != delimiter_cells.len() {
+	let col_count = table.header.len();
+	if col_count == 0 || col_count != delimiter_cells.len() {
 		return None;
 	}
 
-	let alignments = delimiter_cells
-		.iter()
-		.map(|cell| parse_delimiter_cell(cell))
-		.collect::<Option<Vec<_>>>()?;
+	table.alignments.clear();
+	for &cell in &*delimiter_cells {
+		table.alignments.push(parse_delimiter_cell(cell)?);
+	}
 
-	let indent = header_line
-		.chars()
-		.take_while(|character| character.is_whitespace())
-		.collect::<String>();
-
-	let mut rows = Vec::new();
+	table.body_cells.clear();
 	let mut end = start + 2;
 
-	while let Some(line) = lines.get(end) {
+	while let Some(&line) = lines.get(end) {
 		let trimmed = line.trim();
 		if trimmed.is_empty() || !has_unescaped_pipe(trimmed) {
 			break;
 		}
-		rows.push(split_row_cells(line));
+		let row_start = table.body_cells.len();
+		split_row_cells_into(line, &mut table.body_cells);
+		let row_len = table.body_cells.len() - row_start;
+		// Never truncate a row: leave tables with overflowing rows alone.
+		if row_len > col_count {
+			return None;
+		}
+		if row_len < col_count {
+			table.body_cells.resize(row_start + col_count, "");
+		}
 		end += 1;
 	}
 
-	// Never truncate a row: leave tables with overflowing rows alone.
-	if rows.iter().any(|row| row.len() > header.len()) {
-		return None;
+	let indent_len = header_line.len() - header_line.trim_start().len();
+	table.indent = &header_line[..indent_len];
+
+	Some(end - start)
+}
+
+/// Compute per-column widths into `widths`: the widest cell, the alignment's
+/// colon requirement, and at least one column so the delimiter keeps a dash.
+fn compute_column_widths(table: &TableBlock<'_>, widths: &mut Vec<usize>) {
+	let col_count = table.header.len();
+	widths.clear();
+	widths.reserve(col_count);
+
+	for (&header_cell, &alignment) in table.header.iter().zip(&table.alignments) {
+		let mut width = display_width(header_cell);
+		if alignment != ColumnAlignment::None {
+			width = width.max(alignment.colon_count() + 1);
+		}
+		widths.push(width.max(1));
 	}
 
-	Some((
-		TableBlock {
-			indent,
-			header,
-			alignments,
-			rows,
-		},
-		end - start,
-	))
-}
-
-/// Render a table as aligned lines.
-fn render_table(table: &TableBlock) -> Vec<String> {
-	let widths = column_widths(table);
-	let mut lines = Vec::with_capacity(2 + table.rows.len());
-
-	lines.push(render_row(
-		&table.indent,
-		&table.header,
-		&widths,
-		&table.alignments,
-	));
-	lines.push(render_delimiter_row(
-		&table.indent,
-		&widths,
-		&table.alignments,
-	));
-
-	for row in &table.rows {
-		let padded = pad_row(row, table.header.len());
-		lines.push(render_row(
-			&table.indent,
-			&padded,
-			&widths,
-			&table.alignments,
-		));
+	for row in table.body_cells.chunks_exact(col_count) {
+		for (width, &cell) in widths.iter_mut().zip(row) {
+			let cell_width = display_width(cell);
+			if cell_width > *width {
+				*width = cell_width;
+			}
+		}
 	}
-
-	lines
 }
 
-/// Per-column widths: the widest cell, the alignment's colon requirement,
-/// and at least one column so the delimiter keeps a dash.
-fn column_widths(table: &TableBlock) -> Vec<usize> {
-	(0..table.header.len())
-		.map(|column| {
-			let mut width = display_width(&table.header[column]);
-
-			for row in &table.rows {
-				if let Some(cell) = row.get(column) {
-					width = width.max(display_width(cell));
-				}
-			}
-
-			if table.alignments[column] != ColumnAlignment::None {
-				width = width.max(table.alignments[column].colon_count() + 1);
-			}
-
-			width.max(1)
-		})
-		.collect()
+fn write_table_row(out: &mut String, table: &TableBlock<'_>, widths: &[usize], row_idx: usize) {
+	match row_idx {
+		0 => write_row(out, table.indent, &table.header, widths, &table.alignments),
+		1 => write_delimiter_row(out, table.indent, widths, &table.alignments),
+		_ => {
+			let col_count = table.header.len();
+			let start = (row_idx - 2) * col_count;
+			let cells = &table.body_cells[start..start + col_count];
+			write_row(out, table.indent, cells, widths, &table.alignments);
+		}
+	}
 }
 
-fn render_row(
+fn write_row(
+	out: &mut String,
 	indent: &str,
-	cells: &[String],
+	cells: &[&str],
 	widths: &[usize],
 	alignments: &[ColumnAlignment],
-) -> String {
-	let total_width: usize = widths.iter().sum();
-	let mut line = String::with_capacity(indent.len() + total_width + cells.len() * 3 + 4);
-	line.push_str(indent);
-	line.push_str("| ");
+) {
+	out.push_str(indent);
+	out.push_str("| ");
 
-	for (column, cell) in cells.iter().enumerate() {
+	for (column, &width) in widths.iter().enumerate() {
 		if column > 0 {
-			line.push_str(" | ");
+			out.push_str(" | ");
 		}
 
-		push_padded_cell(
-			&mut line,
-			cell,
-			widths[column],
-			alignments
-				.get(column)
-				.copied()
-				.unwrap_or(ColumnAlignment::None),
-		);
+		let cell = cells.get(column).copied().unwrap_or("");
+		let alignment = alignments
+			.get(column)
+			.copied()
+			.unwrap_or(ColumnAlignment::None);
+		push_padded_cell(out, cell, width, alignment);
 	}
 
-	line.push_str(" |");
-	line
+	out.push_str(" |");
 }
 
-fn render_delimiter_row(indent: &str, widths: &[usize], alignments: &[ColumnAlignment]) -> String {
-	let total_width: usize = widths.iter().sum();
-	let mut line = String::with_capacity(indent.len() + total_width + widths.len() * 3 + 4);
-	line.push_str(indent);
-	line.push_str("| ");
+fn write_delimiter_row(
+	out: &mut String,
+	indent: &str,
+	widths: &[usize],
+	alignments: &[ColumnAlignment],
+) {
+	out.push_str(indent);
+	out.push_str("| ");
 
-	for (column, width) in widths.iter().enumerate() {
+	for (column, &width) in widths.iter().enumerate() {
 		if column > 0 {
-			line.push_str(" | ");
+			out.push_str(" | ");
 		}
 
 		let alignment = alignments
@@ -459,18 +470,15 @@ fn render_delimiter_row(indent: &str, widths: &[usize], alignments: &[ColumnAlig
 		let dashes = width.saturating_sub(alignment.colon_count());
 
 		if matches!(alignment, ColumnAlignment::Left | ColumnAlignment::Center) {
-			line.push(':');
+			out.push(':');
 		}
-		for _ in 0..dashes {
-			line.push('-');
-		}
+		push_dashes(out, dashes);
 		if matches!(alignment, ColumnAlignment::Right | ColumnAlignment::Center) {
-			line.push(':');
+			out.push(':');
 		}
 	}
 
-	line.push_str(" |");
-	line
+	out.push_str(" |");
 }
 
 /// Append `cell` padded to `width` according to the column alignment directly
@@ -481,86 +489,97 @@ fn push_padded_cell(out: &mut String, cell: &str, width: usize, alignment: Colum
 	match alignment {
 		ColumnAlignment::None | ColumnAlignment::Left => {
 			out.push_str(cell);
-			for _ in 0..difference {
-				out.push(' ');
-			}
+			push_spaces(out, difference);
 		}
 		ColumnAlignment::Right => {
-			for _ in 0..difference {
-				out.push(' ');
-			}
+			push_spaces(out, difference);
 			out.push_str(cell);
 		}
 		// The extra space goes on the right, matching dprint's floor/ceil
 		// split.
 		ColumnAlignment::Center => {
 			let leading = difference / 2;
-			for _ in 0..leading {
-				out.push(' ');
-			}
+			push_spaces(out, leading);
 			out.push_str(cell);
-			for _ in 0..(difference - leading) {
-				out.push(' ');
-			}
+			push_spaces(out, difference - leading);
 		}
 	}
 }
 
-/// Extend `row` with empty cells up to the header's column count.
-fn pad_row(row: &[String], columns: usize) -> Vec<String> {
-	let mut padded = row.to_vec();
-	padded.resize(columns, String::new());
-	padded
+#[inline]
+fn push_spaces(out: &mut String, mut count: usize) {
+	const SPACES: &str = "                                ";
+	while count >= SPACES.len() {
+		out.push_str(SPACES);
+		count -= SPACES.len();
+	}
+	if count > 0 {
+		out.push_str(&SPACES[..count]);
+	}
 }
 
+#[inline]
+fn push_dashes(out: &mut String, mut count: usize) {
+	const DASHES: &str = "--------------------------------";
+	while count >= DASHES.len() {
+		out.push_str(DASHES);
+		count -= DASHES.len();
+	}
+	if count > 0 {
+		out.push_str(&DASHES[..count]);
+	}
+}
+
+/// Display width of a single table cell, using a fast printable-ASCII path
+/// that matches `unicode_width::UnicodeWidthStr::width` identically for all
+/// inputs.
+#[inline]
 fn display_width(cell: &str) -> usize {
-	cell.width()
+	if cell.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+		cell.len()
+	} else {
+		cell.width()
+	}
 }
 
-/// Split a table row into cells on unescaped pipes.
+#[inline]
+fn is_escaped_pipe(bytes: &[u8], pipe_pos: usize) -> bool {
+	let mut backslashes = 0usize;
+	let mut idx = pipe_pos;
+	while idx > 0 && bytes[idx - 1] == b'\\' {
+		backslashes += 1;
+		idx -= 1;
+	}
+	backslashes & 1 == 1
+}
+
+/// Split a table row into zero-copy trimmed cell slices on unescaped pipes.
 ///
 /// A single leading or trailing pipe is dropped: `| a | b |` and `a | b`
 /// both split to `["a", "b"]`. `\|` is a literal pipe and `\\` a literal
-/// backslash, so `\\|` still separates cells. Cells are trimmed.
-fn split_row_cells(line: &str) -> Vec<String> {
+/// backslash, so `\\|` still separates cells.
+fn split_row_cells_into<'a>(line: &'a str, out: &mut Vec<&'a str>) {
 	let trimmed = line.trim();
-	let mut cells = Vec::new();
-	let mut current = String::new();
-	let mut chars = trimmed.chars().peekable();
+	let rest = trimmed.strip_prefix('|').unwrap_or(trimmed);
+	let bytes = rest.as_bytes();
+	let mut cell_start = 0usize;
+	let mut search_from = 0usize;
 
-	if chars.peek() == Some(&'|') {
-		chars.next();
-	}
-
-	let mut ends_with_separator = false;
-
-	while let Some(character) = chars.next() {
-		match character {
-			'\\' => {
-				current.push('\\');
-				if let Some(&escaped) = chars.peek() {
-					current.push(escaped);
-					chars.next();
-				}
-			}
-			'|' => {
-				ends_with_separator = chars.peek().is_none();
-				cells.push(std::mem::take(&mut current));
-			}
-			_ => current.push(character),
+	while let Some(rel) = memchr::memchr(b'|', &bytes[search_from..]) {
+		let pipe_pos = search_from + rel;
+		if is_escaped_pipe(bytes, pipe_pos) {
+			search_from = pipe_pos + 1;
+			continue;
+		}
+		out.push(rest[cell_start..pipe_pos].trim());
+		cell_start = pipe_pos + 1;
+		search_from = cell_start;
+		if cell_start == bytes.len() {
+			return;
 		}
 	}
 
-	cells.push(current);
-
-	if ends_with_separator {
-		cells.pop();
-	}
-
-	cells
-		.into_iter()
-		.map(|cell| cell.trim().to_string())
-		.collect()
+	out.push(rest[cell_start..].trim());
 }
 
 /// Parse a delimiter-row cell such as `---`, `:--`, `--:`, or `:-:`.
@@ -568,12 +587,13 @@ fn split_row_cells(line: &str) -> Vec<String> {
 /// Returns `None` when the cell is not delimiter-shaped, which means the
 /// line is not a table delimiter row.
 fn parse_delimiter_cell(cell: &str) -> Option<ColumnAlignment> {
-	let left = cell.starts_with(':');
-	let right = cell.ends_with(':') && cell.len() > usize::from(left);
+	let bytes = cell.as_bytes();
+	let left = bytes.first() == Some(&b':');
+	let right = bytes.len() > usize::from(left) && bytes.last() == Some(&b':');
 
-	let dashes = &cell[usize::from(left)..cell.len() - usize::from(right)];
+	let dashes = &bytes[usize::from(left)..bytes.len() - usize::from(right)];
 
-	if dashes.is_empty() || !dashes.chars().all(|character| character == '-') {
+	if dashes.is_empty() || !dashes.iter().all(|&b| b == b'-') {
 		return None;
 	}
 
@@ -587,40 +607,106 @@ fn parse_delimiter_cell(cell: &str) -> Option<ColumnAlignment> {
 
 /// Whether the line contains a pipe that is not backslash-escaped.
 fn has_unescaped_pipe(line: &str) -> bool {
-	let mut chars = line.chars();
+	let bytes = line.as_bytes();
+	let mut search_from = 0usize;
 
-	while let Some(character) = chars.next() {
-		match character {
-			'\\' => {
-				chars.next();
-			}
-			'|' => return true,
-			_ => {}
+	while let Some(rel) = memchr::memchr(b'|', &bytes[search_from..]) {
+		let pipe_pos = search_from + rel;
+		if !is_escaped_pipe(bytes, pipe_pos) {
+			return true;
 		}
+		search_from = pipe_pos + 1;
 	}
 
 	false
 }
 
 /// The fence a line opens, if it starts a fenced code block.
-fn opening_fence(line: &str) -> Option<(char, usize)> {
-	let trimmed = line.trim_start();
-
-	for fence_char in ['`', '~'] {
-		let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-
-		if count >= 3 {
-			return Some((fence_char, count));
-		}
+fn opening_fence(line: &str) -> Option<(u8, usize)> {
+	let bytes = line.trim_start().as_bytes();
+	let &fence_byte = bytes.first()?;
+	if fence_byte != b'`' && fence_byte != b'~' {
+		return None;
 	}
 
-	None
+	let count = bytes.iter().take_while(|&&b| b == fence_byte).count();
+	if count < 3 {
+		return None;
+	}
+
+	// CommonMark forbids backticks in the info string of a backtick fence.
+	if fence_byte == b'`' && memchr::memchr(b'`', &bytes[count..]).is_some() {
+		return None;
+	}
+
+	Some((fence_byte, count))
 }
 
 /// Whether the line closes the given open fence.
-fn is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
-	let trimmed = line.trim();
-	let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+fn is_closing_fence(line: &str, fence_byte: u8, fence_len: usize) -> bool {
+	let bytes = line.trim().as_bytes();
+	bytes.len() >= fence_len
+		&& bytes.first() == Some(&fence_byte)
+		&& bytes.iter().all(|&b| b == fence_byte)
+}
 
-	count >= fence_len && trimmed.chars().all(|c| c == fence_char)
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn already_formatted_table_borrows_without_allocating() {
+		let clean = "# Title\n\n| a   | bbbb |\n| --- | ---- |\n| ccc | d    |\n";
+		assert!(matches!(
+			normalize_markdown_tables_cow(clean),
+			Cow::Borrowed(_)
+		));
+	}
+
+	#[test]
+	fn second_table_dirty_preserves_clean_prefix_and_formats_second() {
+		let input = "| a | b |\n| - | - |\n| c | d |\n\n| ee | f |\n| --- | --- |\n| g | h |\n";
+		let expected = "| a | b |\n| - | - |\n| c | d |\n\n| ee | f |\n| -- | - |\n| g  | h |\n";
+		let out = normalize_markdown_tables_cow(input);
+		assert!(matches!(out, Cow::Owned(_)));
+		assert_eq!(out.as_ref(), expected);
+	}
+
+	#[test]
+	fn trim_trailing_whitespace_borrows_when_clean_and_handles_unicode_spaces() {
+		let clean = "hello\nworld\n日本語\n";
+		assert!(matches!(
+			trim_trailing_whitespace_cow(clean),
+			Cow::Borrowed(_)
+		));
+
+		let dirty = "clean\ndirty\u{00a0}\n```txt\nkept   \n```\ntrail \t\n";
+		let out = trim_trailing_whitespace_cow(dirty);
+		assert_eq!(out.as_ref(), "clean\ndirty\n```txt\nkept   \n```\ntrail\n");
+	}
+
+	#[test]
+	fn backtick_info_string_with_backtick_is_not_a_fence() {
+		assert!(opening_fence("```rust").is_some());
+		assert!(opening_fence("~~~rust~~~").is_some());
+		assert!(opening_fence("```inline```").is_none());
+	}
+
+	#[test]
+	fn split_row_cells_handles_escaped_pipes_and_backslashes() {
+		let mut cells = Vec::new();
+		split_row_cells_into("| a \\| b | c \\\\| d |", &mut cells);
+		assert_eq!(cells, vec!["a \\| b", "c \\\\", "d"]);
+
+		cells.clear();
+		split_row_cells_into("| a | b \\|", &mut cells);
+		assert_eq!(cells, vec!["a", "b \\|"]);
+	}
+
+	#[test]
+	fn display_width_matches_unicode_width_for_ascii_control_and_cjk() {
+		for sample in ["", "hello", "日本語", "a\tb", "x\x7fy", "a \\| b"] {
+			assert_eq!(display_width(sample), sample.width(), "sample: {sample:?}");
+		}
+	}
 }

@@ -21,9 +21,8 @@ fn remove_abort_hook() {
 fuzz_target!(|data: &str| {
 	remove_abort_hook();
 
-	if let Ok((blocks, _)) = mdt_core::parse_with_diagnostics(data) {
-		for block in &blocks {
-			let _ = mdt_core::extract_content_between_tags(data, block);
-		}
+	let (blocks, _) = mdt_core::parse_with_diagnostics(data);
+	for block in &blocks {
+		let _ = mdt_core::extract_content_between_tags(data, block);
 	}
 });

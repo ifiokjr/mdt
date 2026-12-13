@@ -14,21 +14,15 @@ description = "Core engine for mdt — lexer, parser, scanner, and template engi
 
 [dependencies]
 memchr = { workspace = true, default-features = true }
-miette = { workspace = true, default-features = true }
-minijinja = { workspace = true, default-features = false, features = ["builtins", "serde", "std_collections", "adjacent_loop_items"] }
-serde = { workspace = true, features = ["derive"], default-features = true }
+minijinja = { workspace = true, default-features = false }
 serde_json = { workspace = true, default-features = true }
-thiserror = { workspace = true, default-features = true }
-toml = { workspace = true, default-features = false, features = ["parse", "serde"] }
-tracing = { workspace = true, default-features = true }
-unicode-width = { workspace = true, default-features = true }
+unicode-width = { workspace = true, default-features = false }
 
 [dev-dependencies]
-insta = { workspace = true, features = ["yaml"], default-features = true }
+insta = { workspace = true, default-features = true }
 rstest = { workspace = true, default-features = true }
 similar-asserts = { workspace = true, default-features = true }
 tempfile = { workspace = true, default-features = true }
-tracing-test = { workspace = true, default-features = true }
 
 [lints]
 workspace = true

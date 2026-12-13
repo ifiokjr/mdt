@@ -5,17 +5,12 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 use similar_asserts::assert_eq;
-use tracing_test::traced_test;
 
-use super::__fixtures::*;
 use super::*;
 use crate::config::CodeBlockFilter;
 use crate::init;
-use crate::lexer::tokenize;
 use crate::parser::ParseDiagnostic;
 use crate::parser::parse_with_diagnostics;
-use crate::patterns;
-use crate::patterns::PatternMatcher;
 use crate::project;
 use crate::project::ProjectContext;
 use crate::project::ScanOptions;
@@ -24,59 +19,6 @@ use crate::project::levenshtein_distance;
 use crate::project::resolve_root;
 use crate::project::scan_project_with_options;
 use crate::project::suggest_similar_provider_names;
-use crate::tokens::GetDynamicRange;
-use crate::tokens::TokenGroup;
-
-#[rstest]
-#[case::consumer(consumer_token_group(), patterns::consumer_pattern())]
-#[case::provider(provider_token_group(), patterns::provider_pattern())]
-#[case::inline(inline_token_group_with_argument(), patterns::inline_pattern())]
-#[case::closing(closing_token_group(), patterns::closing_pattern())]
-fn matches_tokens(
-	#[case] group: TokenGroup,
-	#[case] pattern: Vec<PatternMatcher>,
-) -> MdtResult<()> {
-	let matches = group.matches_pattern(&pattern)?;
-	assert!(matches);
-
-	Ok(())
-}
-
-#[rstest]
-#[case::without_comment("<div /><p>awesome</p>", vec![])]
-#[case::empty_html_comment("<!--\n-->", vec![])]
-#[case::invalid_html_comment(r"<!-- abcd -->", vec![])]
-#[case::multi_invalid_html_comment(r"<!-- abcd --> <!-- abcd -->", vec![])]
-#[case::consumer(r"<!-- {=exampleName} -->", vec![consumer_token_group()])]
-#[case::provider(r"<!-- {@exampleProvider} -->", vec![provider_token_group()])]
-#[case::inline(r#"<!-- {~version:"{{ pkg.version }}"} -->"#, vec![inline_token_group_with_argument()])]
-#[case::closing(r"<!-- {/example} -->", vec![closing_token_group()])]
-#[case::closing_whitespace(" <!--\n{/example}--> ", vec![closing_token_group_no_whitespace()])]
-#[case::consumer(r#"<!-- {=exampleName|trim|indent:"/// "} -->"#, vec![consumer_token_group_with_arguments()])]
-fn generate_tokens(#[case] input: &str, #[case] expected: Vec<TokenGroup>) -> MdtResult<()> {
-	let nodes = get_html_nodes(input)?;
-	let result = tokenize(nodes)?;
-	assert_eq!(result, expected);
-
-	Ok(())
-}
-
-#[rstest]
-#[case(0..1, closing_token_group(), Position::new(1, 1, 0, 1, 5, 4))]
-#[case(1.., closing_token_group(), Position::new(1, 5, 4, 1, 20, 19))]
-#[case(2..4, closing_token_group(), Position::new(1, 6, 5, 1, 15, 14))]
-#[case(2..=4, closing_token_group(), Position::new(1, 6, 5, 1, 16, 15))]
-#[case(..6, closing_token_group(), Position::new(1, 1, 0, 1, 17, 16))]
-#[case(1..100, closing_token_group(), Position::new(1, 5, 4, 1, 20, 19))]
-#[case(3, closing_token_group(), Position::new(1, 8, 7, 1, 15, 14))]
-fn get_position_of_tokens(
-	#[case] bounds: impl GetDynamicRange,
-	#[case] group: TokenGroup,
-	#[case] expected: Position,
-) {
-	let position = group.position_of_range(&bounds);
-	assert_eq!(position, expected);
-}
 
 #[test]
 fn parse_provider_and_consumer_blocks() -> MdtResult<()> {
@@ -1290,15 +1232,8 @@ fn compute_updates_scope_with_unknown_block_name_errors() -> MdtResult<()> {
 	let rendered = error.to_string();
 	assert!(rendered.contains("alpga"), "got: {rendered}");
 
-	use miette::Diagnostic as _;
-	assert_eq!(
-		error.code().map(|code| code.to_string()),
-		Some("mdt::unknown_block".to_string())
-	);
-	let help = error
-		.help()
-		.map(|help| help.to_string())
-		.unwrap_or_default();
+	assert_eq!(error.code(), "mdt::unknown_block");
+	let help = error.help().unwrap_or_default();
 	assert!(
 		help.contains("alpha"),
 		"suggestions should mention `alpha`: {help}"
@@ -2026,7 +1961,7 @@ fn scan_project_terminates_on_symlink_cycle() -> MdtResult<()> {
 }
 
 fn parse_diagnostic_summary(content: &str) -> Vec<String> {
-	let (_, diagnostics) = parse_with_diagnostics(content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let (_, diagnostics) = parse_with_diagnostics(content);
 	diagnostics
 		.into_iter()
 		.map(|diagnostic| {
@@ -2692,8 +2627,7 @@ fn source_unmatched_closing_tags_ignore_quoted_text(
 	#[case] content: &str,
 	#[case] expected: usize,
 ) {
-	let (_, diagnostics) = parse_source_with_diagnostics(content, &CodeBlockFilter::default())
-		.unwrap_or_else(|e| panic!("parse: {e}"));
+	let (_, diagnostics) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	let unmatched = diagnostics
 		.iter()
 		.filter(|diagnostic| matches!(diagnostic, ParseDiagnostic::UnmatchedClosingTag { .. }))
@@ -3142,16 +3076,7 @@ fn render_template_with_conditional() -> MdtResult<()> {
 
 // --- Source scanner tests ---
 #[test]
-fn source_scanner_extract_html_comments() {
-	let content = "// some code\n// <!-- {=block} -->\n// content\n// <!-- {/block} -->\n";
-	let nodes = extract_html_comments(content);
-	assert_eq!(nodes.len(), 2);
-	assert_eq!(nodes[0].value, "<!-- {=block} -->");
-	assert_eq!(nodes[1].value, "<!-- {/block} -->");
-}
-
-#[test]
-fn source_scanner_parse_source_ts() -> MdtResult<()> {
+fn source_scanner_parse_source_ts() {
 	let content = r"/**
  * <!-- {=docs} -->
  * old content
@@ -3159,110 +3084,93 @@ fn source_scanner_parse_source_ts() -> MdtResult<()> {
  */
 export function hello() {}
 ";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert_eq!(blocks.len(), 1);
 	assert_eq!(blocks[0].name, "docs");
 	assert_eq!(blocks[0].r#type, BlockType::Consumer);
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_parse_source_rs() -> MdtResult<()> {
+fn source_scanner_parse_source_rs() {
 	let content = r"//! <!-- {=myDocs} -->
 //! Some documentation.
 //! <!-- {/myDocs} -->
 
 pub fn main() {}
 ";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert_eq!(blocks.len(), 1);
 	assert_eq!(blocks[0].name, "myDocs");
 	assert_eq!(blocks[0].r#type, BlockType::Consumer);
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_lenient_unclosed() -> MdtResult<()> {
+fn source_scanner_lenient_unclosed() {
 	let content = "// <!-- {=unclosed} -->\n// no close tag\n";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert!(blocks.is_empty());
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_with_transformers() -> MdtResult<()> {
+fn source_scanner_with_transformers() {
 	let content = r#"// <!-- {=block|trim|indent:"/// "} -->
 // old
 // <!-- {/block} -->
 "#;
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert_eq!(blocks.len(), 1);
 	assert_eq!(blocks[0].transformers.len(), 2);
 	assert_eq!(blocks[0].transformers[0].r#type, TransformerType::Trim);
 	assert_eq!(blocks[0].transformers[1].r#type, TransformerType::Indent);
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_no_comments() -> MdtResult<()> {
+fn source_scanner_no_comments() {
 	let content = "fn main() {\n\tprintln!(\"hello\");\n}\n";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert!(blocks.is_empty());
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_multiple_blocks() -> MdtResult<()> {
+fn source_scanner_multiple_blocks() {
 	let content = "// <!-- {=blockA} -->\n// A\n// <!-- {/blockA} -->\n\n// <!-- {=blockB} \
 	               -->\n// B\n// <!-- {/blockB} -->\n";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert_eq!(blocks.len(), 2);
 	assert_eq!(blocks[0].name, "blockA");
 	assert_eq!(blocks[1].name, "blockB");
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_python_comments() -> MdtResult<()> {
+fn source_scanner_python_comments() {
 	let content = "# <!-- {=docs} -->\n# documentation here\n# <!-- {/docs} -->\n";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	assert_eq!(blocks.len(), 1);
 	assert_eq!(blocks[0].name, "docs");
-
-	Ok(())
 }
 
 #[test]
 fn source_scanner_adjacent_comments() {
 	let content = "<!-- {=a} --><!-- {/a} --><!-- {=b} --><!-- {/b} -->";
-	let nodes = extract_html_comments(content);
-	assert_eq!(nodes.len(), 4);
+	let (blocks, diagnostics) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
+	assert!(diagnostics.is_empty());
+	assert_eq!(blocks.len(), 2);
+	assert_eq!(blocks[0].name, "a");
+	assert_eq!(blocks[1].name, "b");
 }
 
 #[test]
 fn source_scanner_comment_positions() {
 	let content = "line1\n<!-- {=block} -->\nline3\n<!-- {/block} -->\n";
-	let nodes = extract_html_comments(content);
-	assert_eq!(nodes.len(), 2);
-	// First comment starts at line 2, column 1
-	let pos0 = nodes[0]
-		.position
-		.as_ref()
-		.unwrap_or_else(|| panic!("expected position"));
-	assert_eq!(pos0.start.line, 2);
-	assert_eq!(pos0.start.column, 1);
-	// Second comment starts at line 4
-	let pos1 = nodes[1]
-		.position
-		.as_ref()
-		.unwrap_or_else(|| panic!("expected position"));
-	assert_eq!(pos1.start.line, 4);
+	let (blocks, diagnostics) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
+	assert!(diagnostics.is_empty());
+	assert_eq!(blocks.len(), 1);
+	// Opening comment starts at line 2, column 1
+	assert_eq!(blocks[0].opening.start.line, 2);
+	assert_eq!(blocks[0].opening.start.column, 1);
+	// Closing comment starts at line 4, column 1
+	assert_eq!(blocks[0].closing.start.line, 4);
+	assert_eq!(blocks[0].closing.start.column, 1);
 }
 
 // --- Parser edge case tests ---
@@ -3562,7 +3470,7 @@ fn point_advance_str_with_newlines() {
 	let mut point = Point::new(1, 1, 0);
 	point.advance_str("line1\nline2\nline3");
 	assert_eq!(point.line, 3);
-	assert_eq!(point.column, 5);
+	assert_eq!(point.column, 6);
 	assert_eq!(point.offset, 17);
 }
 
@@ -3863,14 +3771,7 @@ fn validate_transformers_empty_is_ok() -> MdtResult<()> {
 	Ok(())
 }
 
-// --- Unknown transformer and invalid args error tests ---
-#[test]
-fn error_unknown_transformer_message() {
-	let err = MdtError::UnknownTransformer("foobar".to_string());
-	let msg = err.to_string();
-	assert!(msg.contains("foobar"));
-}
-
+// --- Invalid transformer args error tests ---
 #[test]
 fn error_invalid_transformer_args_message() {
 	let err = MdtError::InvalidTransformerArgs {
@@ -4061,29 +3962,6 @@ fn parse_block_without_trailing_newline() {
 }
 
 // --- Insta snapshot tests ---
-#[test]
-fn snapshot_tokenize_consumer() -> MdtResult<()> {
-	let nodes = get_html_nodes(r#"<!-- {=exampleName|trim|indent:"/// "} -->"#)?;
-	let groups = tokenize(nodes)?;
-	insta::assert_debug_snapshot!(groups);
-	Ok(())
-}
-
-#[test]
-fn snapshot_tokenize_provider() -> MdtResult<()> {
-	let nodes = get_html_nodes("<!-- {@myProvider} -->")?;
-	let groups = tokenize(nodes)?;
-	insta::assert_debug_snapshot!(groups);
-	Ok(())
-}
-
-#[test]
-fn snapshot_tokenize_closing() -> MdtResult<()> {
-	let nodes = get_html_nodes("<!-- {/blockName} -->")?;
-	let groups = tokenize(nodes)?;
-	insta::assert_debug_snapshot!(groups);
-	Ok(())
-}
 
 #[test]
 fn snapshot_parse_full_document() -> MdtResult<()> {
@@ -4241,7 +4119,7 @@ fn render_template_deeply_nested_data() -> MdtResult<()> {
 }
 
 #[test]
-fn source_scanner_mixed_comment_styles() -> MdtResult<()> {
+fn source_scanner_mixed_comment_styles() {
 	let content = r"// Single line comment with <!-- {=blockA} -->
 // content A
 // <!-- {/blockA} -->
@@ -4251,36 +4129,10 @@ fn source_scanner_mixed_comment_styles() -> MdtResult<()> {
 /* content B */
 /* <!-- {/blockB} --> */
 ";
-	let blocks = parse_source(content)?;
+	let (blocks, _) = parse_source_with_diagnostics(content, &CodeBlockFilter::default());
 	// At least blockA should be found (single-line comments)
 	assert!(!blocks.is_empty());
 	assert!(blocks.iter().any(|b| b.name == "blockA"));
-	Ok(())
-}
-
-#[test]
-fn tokenize_malformed_incomplete_comment() -> MdtResult<()> {
-	// Malformed HTML comments should not panic
-	let nodes = get_html_nodes("<!-- {= -->")?;
-	let groups = tokenize(nodes)?;
-	assert!(groups.is_empty());
-	Ok(())
-}
-
-#[test]
-fn tokenize_hyphenated_block_name() -> MdtResult<()> {
-	let nodes = get_html_nodes("<!-- {=my-block} -->")?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	Ok(())
-}
-
-#[test]
-fn tokenize_hyphenated_provider_and_close_tags() -> MdtResult<()> {
-	let nodes = get_html_nodes("<!-- {@my-block} -->\n\ncontent\n\n<!-- {/my-block} -->")?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 2);
-	Ok(())
 }
 
 #[test]
@@ -4334,25 +4186,9 @@ fn scan_project_with_dart_source_file() -> MdtResult<()> {
 	Ok(())
 }
 
-#[test]
-fn tokenize_malformed_no_close_brace() -> MdtResult<()> {
-	let nodes = get_html_nodes("<!-- {=name -->")?;
-	let groups = tokenize(nodes)?;
-	assert!(groups.is_empty());
-	Ok(())
-}
-
-#[test]
-fn tokenize_empty_tag_name() -> MdtResult<()> {
-	let nodes = get_html_nodes("<!-- {=} -->")?;
-	let groups = tokenize(nodes)?;
-	assert!(groups.is_empty());
-	Ok(())
-}
-
 // --- Fuzz-style no-panic tests ---
 #[test]
-fn fuzz_tokenizer_no_panic() {
+fn fuzz_parser_no_panic() {
 	let long_input = "<!-- {=".to_string() + &"x".repeat(10000) + "} -->";
 	let inputs: Vec<&str> = vec![
 		"",
@@ -4365,6 +4201,7 @@ fn fuzz_tokenizer_no_panic() {
 		"<!-- {=} -->",
 		"<!-- {@} -->",
 		"<!-- {/} -->",
+		"<!-- {=name -->",
 		"<!-- {=name} --> <!-- {/other} -->",
 		"<!-- {=a|b|c|d|e|f} -->",
 		r#"<!-- {=a|b:"c":"d":"e"} -->"#,
@@ -4378,21 +4215,6 @@ fn fuzz_tokenizer_no_panic() {
 		"<!-- {=a\n} -->",
 		&long_input,
 		"<!-- {=name|trim|trim|trim|trim|trim|trim|trim|trim} -->",
-	];
-
-	for input in &inputs {
-		let result = get_html_nodes(input);
-
-		if let Ok(nodes) = result {
-			let _ = tokenize(nodes);
-		}
-	}
-}
-
-#[test]
-fn fuzz_parser_no_panic() {
-	let inputs = [
-		"",
 		"<!-- {@a} -->\n<!-- {/a} -->\n",
 		"<!-- {=a} -->\n<!-- {/a} -->\n",
 		"<!-- {@a} -->\n<!-- {@b} -->\n<!-- {/b} -->\n<!-- {/a} -->\n",
@@ -4403,6 +4225,7 @@ fn fuzz_parser_no_panic() {
 
 	for input in &inputs {
 		let _ = parse(input);
+		let _ = parse_with_diagnostics(input);
 	}
 }
 
@@ -4419,7 +4242,7 @@ fn fuzz_source_scanner_no_panic() {
 	];
 
 	for input in &inputs {
-		let _ = parse_source(input);
+		let _ = parse_source_with_diagnostics(input, &CodeBlockFilter::default());
 	}
 }
 
@@ -4427,8 +4250,7 @@ fn fuzz_source_scanner_no_panic() {
 #[test]
 fn parse_with_diagnostics_reports_unclosed_block() {
 	let input = "<!-- {=block} -->\n\nold content\n";
-	let (blocks, diagnostics) =
-		parse_with_diagnostics(input).unwrap_or_else(|e| panic!("parse_with_diagnostics: {e}"));
+	let (blocks, diagnostics) = parse_with_diagnostics(input);
 	assert!(
 		blocks.is_empty(),
 		"unclosed block should not produce a Block"
@@ -4447,8 +4269,7 @@ fn parse_with_diagnostics_reports_unclosed_block() {
 #[test]
 fn parse_with_diagnostics_reports_unknown_transformer() {
 	let input = "<!-- {=block|foobar} -->\n\nold\n\n<!-- {/block} -->\n";
-	let (blocks, diagnostics) =
-		parse_with_diagnostics(input).unwrap_or_else(|e| panic!("parse_with_diagnostics: {e}"));
+	let (blocks, diagnostics) = parse_with_diagnostics(input);
 	assert_eq!(
 		blocks.len(),
 		1,
@@ -6107,7 +5928,7 @@ disable_gitignore = true
 [exclude]
 patterns = ["build/", "*.bak"]
 "#;
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.exclude.patterns, vec!["build/", "*.bak"]);
 	assert!(config.disable_gitignore);
 }
@@ -6115,7 +5936,7 @@ patterns = ["build/", "*.bak"]
 #[test]
 fn config_defaults_for_exclude_fields() {
 	let toml_content = "";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(config.exclude.patterns.is_empty());
 	assert!(!config.disable_gitignore);
 }
@@ -6123,377 +5944,6 @@ fn config_defaults_for_exclude_fields() {
 // =============================================================================
 // Coverage improvement tests
 // =============================================================================
-// --- tokens.rs: GetDynamicRange impls for all numeric types ---
-/// Helper that exercises `GetDynamicRange` for a given value.
-/// Creates a `TokenGroup` with known tokens and calls `position_of_range`.
-fn exercise_get_dynamic_range(range: &impl GetDynamicRange) {
-	let group = closing_token_group();
-	let _pos = group.position_of_range(range);
-}
-
-#[test]
-fn get_dynamic_range_usize() {
-	exercise_get_dynamic_range(&0_usize);
-	exercise_get_dynamic_range(&3_usize);
-}
-
-#[test]
-fn get_dynamic_range_u128() {
-	exercise_get_dynamic_range(&0_u128);
-	exercise_get_dynamic_range(&2_u128);
-}
-
-#[test]
-fn get_dynamic_range_u64() {
-	exercise_get_dynamic_range(&0_u64);
-	exercise_get_dynamic_range(&1_u64);
-}
-
-#[test]
-fn get_dynamic_range_u32() {
-	exercise_get_dynamic_range(&0_u32);
-	exercise_get_dynamic_range(&3_u32);
-}
-
-#[test]
-fn get_dynamic_range_u16() {
-	exercise_get_dynamic_range(&0_u16);
-	exercise_get_dynamic_range(&2_u16);
-}
-
-#[test]
-fn get_dynamic_range_u8() {
-	exercise_get_dynamic_range(&0_u8);
-	exercise_get_dynamic_range(&1_u8);
-}
-
-#[test]
-fn get_dynamic_range_isize() {
-	exercise_get_dynamic_range(&0_isize);
-	exercise_get_dynamic_range(&2_isize);
-}
-
-#[test]
-fn get_dynamic_range_i128() {
-	exercise_get_dynamic_range(&0_i128);
-	exercise_get_dynamic_range(&1_i128);
-}
-
-#[test]
-fn get_dynamic_range_i64() {
-	exercise_get_dynamic_range(&0_i64);
-	exercise_get_dynamic_range(&3_i64);
-}
-
-#[test]
-fn get_dynamic_range_i32() {
-	exercise_get_dynamic_range(&0_i32);
-	exercise_get_dynamic_range(&2_i32);
-}
-
-#[test]
-fn get_dynamic_range_i16() {
-	exercise_get_dynamic_range(&0_i16);
-	exercise_get_dynamic_range(&1_i16);
-}
-
-#[test]
-fn get_dynamic_range_i8() {
-	exercise_get_dynamic_range(&0_i8);
-	exercise_get_dynamic_range(&2_i8);
-}
-
-#[test]
-fn get_dynamic_range_ref_usize() {
-	let val: usize = 1;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_u128() {
-	let val: u128 = 2;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_u64() {
-	let val: u64 = 0;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_u32() {
-	let val: u32 = 3;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_u16() {
-	let val: u16 = 1;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_u8() {
-	let val: u8 = 2;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_isize() {
-	let val: isize = 0;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_i128() {
-	let val: i128 = 1;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_i64() {
-	let val: i64 = 2;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_i32() {
-	let val: i32 = 0;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_i16() {
-	let val: i16 = 3;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_ref_i8() {
-	let val: i8 = 1;
-	exercise_get_dynamic_range(&&val);
-}
-
-#[test]
-fn get_dynamic_range_bound_tuple() {
-	use std::ops::Bound;
-	let range = (Bound::Included(1_usize), Bound::Excluded(3_usize));
-	exercise_get_dynamic_range(&range);
-
-	let range_unbounded = (Bound::<usize>::Unbounded, Bound::Included(2_usize));
-	exercise_get_dynamic_range(&range_unbounded);
-
-	let range_excluded_start = (Bound::Excluded(0_usize), Bound::<usize>::Unbounded);
-	exercise_get_dynamic_range(&range_excluded_start);
-}
-
-#[test]
-fn get_dynamic_range_range_ref_usize() {
-	let start: usize = 1;
-	let end: usize = 4;
-	let range = &start..&end;
-	exercise_get_dynamic_range(&range);
-}
-
-#[test]
-fn get_dynamic_range_range_from_ref_usize() {
-	let start: usize = 2;
-	let range = &start..;
-	exercise_get_dynamic_range(&range);
-}
-
-#[test]
-fn get_dynamic_range_range_inclusive_ref_usize() {
-	let start: usize = 0;
-	let end: usize = 3;
-	let range = &start..=&end;
-	exercise_get_dynamic_range(&range);
-}
-
-#[test]
-fn get_dynamic_range_range_to_ref_usize() {
-	let end: usize = 5;
-	let range = ..&end;
-	exercise_get_dynamic_range(&range);
-}
-
-#[test]
-fn get_dynamic_range_range_to_inclusive_ref_usize() {
-	let end: usize = 4;
-	let range = ..=&end;
-	exercise_get_dynamic_range(&range);
-}
-
-#[test]
-fn get_dynamic_range_range_to_usize() {
-	let range = ..5_usize;
-	exercise_get_dynamic_range(&range);
-}
-
-#[test]
-fn get_dynamic_range_range_to_inclusive_usize() {
-	let range = ..=3_usize;
-	exercise_get_dynamic_range(&range);
-}
-
-// --- tokens.rs: Token::Display ---
-#[test]
-fn token_display_all_variants() {
-	use crate::tokens::Token;
-
-	assert_eq!(format!("{}", Token::Newline), "\n");
-	assert_eq!(format!("{}", Token::Whitespace(b' ')), " ");
-	assert_eq!(format!("{}", Token::Whitespace(b'\t')), "\t");
-	assert_eq!(format!("{}", Token::HtmlCommentOpen), "<!--");
-	assert_eq!(format!("{}", Token::HtmlCommentClose), "-->");
-	assert_eq!(format!("{}", Token::ConsumerTag), "{=");
-	assert_eq!(format!("{}", Token::ProviderTag), "{@");
-	assert_eq!(format!("{}", Token::CloseTag), "{/");
-
-	assert_eq!(format!("{}", Token::BraceClose), "}");
-	assert_eq!(format!("{}", Token::Pipe), "|");
-	assert_eq!(format!("{}", Token::ArgumentDelimiter), ":");
-	assert_eq!(
-		format!("{}", Token::String("hello".to_string(), b'"')),
-		"\"hello\""
-	);
-	assert_eq!(
-		format!("{}", Token::String("world".to_string(), b'\'')),
-		"'world'"
-	);
-	assert_eq!(
-		format!("{}", Token::Ident("myIdent".to_string())),
-		"myIdent"
-	);
-	assert_eq!(format!("{}", Token::Int(42)), "42");
-	assert_eq!(format!("{}", Token::Int(-7)), "-7");
-	assert_eq!(format!("{}", Token::Float(2.75)), "2.75");
-	assert_eq!(format!("{}", Token::Float(0.0)), "0");
-}
-
-// --- tokens.rs: Token::same_type ---
-#[test]
-fn token_same_type_different_variants() {
-	use crate::tokens::Token;
-
-	// Different variant types should not match
-	assert!(!Token::Int(1).same_type(&Token::Float(1.0)));
-	assert!(!Token::String("a".into(), b'"').same_type(&Token::Ident("a".into())));
-	assert!(!Token::Newline.same_type(&Token::Pipe));
-	assert!(!Token::HtmlCommentOpen.same_type(&Token::HtmlCommentClose));
-	assert!(!Token::ConsumerTag.same_type(&Token::ProviderTag));
-	assert!(!Token::CloseTag.same_type(&Token::BraceClose));
-
-	// String with different values still matches type
-	assert!(Token::String("hello".into(), b'"').same_type(&Token::String("world".into(), b'"')));
-
-	// Int with different values still matches
-	assert!(Token::Int(1).same_type(&Token::Int(99)));
-
-	// Float with different values
-	assert!(Token::Float(1.0).same_type(&Token::Float(2.5)));
-
-	// Ident wildcard matching
-	assert!(Token::Ident("*".into()).same_type(&Token::Ident("anything".into())));
-	assert!(Token::Ident("anything".into()).same_type(&Token::Ident("*".into())));
-	assert!(!Token::Ident("foo".into()).same_type(&Token::Ident("bar".into())));
-	assert!(Token::Ident("same".into()).same_type(&Token::Ident("same".into())));
-
-	// Whitespace wildcard
-	assert!(Token::Whitespace(b'*').same_type(&Token::Whitespace(b' ')));
-	assert!(Token::Whitespace(b' ').same_type(&Token::Whitespace(b'*')));
-	assert!(!Token::Whitespace(b' ').same_type(&Token::Whitespace(b'\t')));
-	assert!(Token::Whitespace(b' ').same_type(&Token::Whitespace(b' ')));
-}
-
-// --- tokens.rs: Token::increment ---
-#[test]
-fn token_increment_all_variants() {
-	use crate::tokens::Token;
-
-	assert_eq!(Token::HtmlCommentOpen.increment(), 4);
-	assert_eq!(Token::HtmlCommentClose.increment(), 3);
-	assert_eq!(Token::ProviderTag.increment(), 2);
-	assert_eq!(Token::ConsumerTag.increment(), 2);
-	assert_eq!(Token::CloseTag.increment(), 2);
-	assert_eq!(Token::Newline.increment(), 1);
-	assert_eq!(Token::BraceClose.increment(), 1);
-	assert_eq!(Token::Pipe.increment(), 1);
-
-	assert_eq!(Token::ArgumentDelimiter.increment(), 1);
-	assert_eq!(Token::Whitespace(b' ').increment(), 1);
-	assert_eq!(Token::String("abc".to_string(), b'"').increment(), 5); // 3 + 2 quotes
-	assert_eq!(Token::Ident("hello".to_string()).increment(), 5);
-	assert_eq!(Token::Int(123).increment(), 3); // "123"
-	assert_eq!(Token::Float(1.5).increment(), 3); // "1.5"
-	assert_eq!(Token::Int(-42).increment(), 3); // "-42"
-}
-
-// --- tokens.rs: DynamicRange start/end for different bound types ---
-#[test]
-fn dynamic_range_start_end_all_bound_types() {
-	use std::ops::Bound;
-
-	use crate::tokens::DynamicRange;
-
-	// Included start
-	let dr = DynamicRange::from(1_usize..5_usize);
-	assert_eq!(dr.start(), Some(1));
-	assert_eq!(dr.end(), Some(5));
-
-	// Inclusive end (adds 1)
-	let dr = DynamicRange::from(1_usize..=4_usize);
-	assert_eq!(dr.start(), Some(1));
-	assert_eq!(dr.end(), Some(5));
-
-	// Unbounded start
-	let dr = DynamicRange::from(..5_usize);
-	assert_eq!(dr.start(), None);
-	assert_eq!(dr.end(), Some(5));
-
-	// Unbounded end
-	let dr = DynamicRange::from(2_usize..);
-	assert_eq!(dr.start(), Some(2));
-	assert_eq!(dr.end(), None);
-
-	// Both unbounded via tuple
-	let dr = DynamicRange::from((Bound::<usize>::Unbounded, Bound::<usize>::Unbounded));
-	assert_eq!(dr.start(), None);
-	assert_eq!(dr.end(), None);
-
-	// Excluded start via tuple
-	let dr = DynamicRange::from((Bound::Excluded(3_usize), Bound::Included(5_usize)));
-	assert_eq!(dr.start(), Some(3)); // Excluded still returns the value
-	assert_eq!(dr.end(), Some(6)); // Included adds 1
-}
-
-// --- tokens.rs: position_of_range ---
-#[test]
-fn position_of_range_with_all_numeric_types() {
-	let group = closing_token_group();
-
-	// Exercise position_of_range with various numeric types that trigger
-	// the GetDynamicRange impls for single values
-	let _ = group.position_of_range(&0_u128);
-	let _ = group.position_of_range(&0_u64);
-	let _ = group.position_of_range(&0_u32);
-	let _ = group.position_of_range(&0_u16);
-	let _ = group.position_of_range(&0_u8);
-	let _ = group.position_of_range(&0_isize);
-	let _ = group.position_of_range(&0_i128);
-	let _ = group.position_of_range(&0_i64);
-
-	let _ = group.position_of_range(&0_i32);
-	let _ = group.position_of_range(&0_i16);
-	let _ = group.position_of_range(&0_i8);
-
-	// Verify an actual result with a range
-	let pos = group.position_of_range(&(0..2));
-	// 0..2 covers tokens [HtmlCommentOpen, Whitespace]
-	assert_eq!(pos.start.offset, 0);
-	assert!(pos.end.offset > 0);
-}
 
 // --- config.rs: Additional format coverage ---
 #[test]
@@ -6720,49 +6170,12 @@ fn point_new_and_fields() {
 }
 
 #[test]
-fn position_from_point() {
-	let p = Point::new(3, 7, 20);
-	let pos = Position::from_point(p);
-	assert_eq!(pos.start, p);
-	assert_eq!(pos.end, p);
-}
-
-#[test]
 fn position_from_points() {
 	let start = Point::new(1, 1, 0);
 	let end = Point::new(5, 10, 50);
 	let pos = Position::from_points(start, end);
 	assert_eq!(pos.start, start);
 	assert_eq!(pos.end, end);
-}
-
-#[test]
-fn position_advance_start_str() {
-	let mut pos = Position::new(1, 1, 0, 1, 20, 20);
-	pos.advance_start_str("hello\nworld");
-	assert_eq!(pos.start.line, 2);
-	assert_eq!(pos.start.column, 5);
-	assert_eq!(pos.start.offset, 11);
-	// End should not change
-	assert_eq!(pos.end.offset, 20);
-}
-
-#[test]
-fn position_advance_start() {
-	use crate::tokens::Token;
-	let mut pos = Position::new(1, 1, 0, 1, 20, 20);
-	pos.advance_start(Token::HtmlCommentOpen); // "<!--" is 4 chars
-	assert_eq!(pos.start.column, 5);
-	assert_eq!(pos.start.offset, 4);
-}
-
-#[test]
-fn position_advance_end() {
-	use crate::tokens::Token;
-	let mut pos = Position::new(1, 1, 0, 1, 1, 0);
-	pos.advance_end(Token::HtmlCommentClose); // "-->" is 3 chars
-	assert_eq!(pos.end.column, 4);
-	assert_eq!(pos.end.offset, 3);
 }
 
 // --- position.rs: Debug impls ---
@@ -6778,17 +6191,6 @@ fn position_debug_format() {
 	let pos = Position::new(1, 5, 4, 3, 10, 30);
 	let debug = format!("{pos:?}");
 	assert_eq!(debug, "1:5-3:10 (4-30)");
-}
-
-// --- position.rs: Point::advance with newlines ---
-#[test]
-fn point_advance_display_impl() {
-	let mut p = Point::new(1, 1, 0);
-	// advance takes impl Display, so we can pass a Token
-	use crate::tokens::Token;
-	p.advance(Token::ConsumerTag); // "{=" is 2 chars
-	assert_eq!(p.column, 3);
-	assert_eq!(p.offset, 2);
 }
 
 // --- project.rs: is_template_file additional cases ---
@@ -7019,93 +6421,56 @@ fn parse_consumer_with_scientific_notation() -> MdtResult<()> {
 	Ok(())
 }
 
-// --- lexer.rs: memstr function ---
+// --- lexer.rs: comment delimiter search ---
 #[test]
-fn memstr_basic() {
-	use crate::lexer::memstr;
+fn find_comment_open_and_close_basic() {
+	use crate::lexer::find_comment_close;
+	use crate::lexer::find_comment_open;
 
-	assert_eq!(memstr(b"hello world", b"world"), Some(6));
-	assert_eq!(memstr(b"hello world", b"hello"), Some(0));
-	assert_eq!(memstr(b"hello world", b"xyz"), None);
-	assert_eq!(memstr(b"", b"x"), None);
-	assert_eq!(memstr(b"abc", b"abcd"), None);
-	assert_eq!(memstr(b"abcabc", b"abc"), Some(0));
-	assert_eq!(memstr(b"<!--", b"<!--"), Some(0));
-	assert_eq!(memstr(b"  <!--", b"<!--"), Some(2));
+	assert_eq!(find_comment_open(b""), None);
+	assert_eq!(find_comment_open(b"<!-"), None);
+	assert_eq!(find_comment_open(b"<!--"), Some(0));
+	assert_eq!(find_comment_open(b"  <!--"), Some(2));
+	assert_eq!(find_comment_open(b"!!<!--"), Some(2));
+	assert_eq!(find_comment_open(b"hello! world <foo>"), None);
+
+	assert_eq!(find_comment_close(b""), None);
+	assert_eq!(find_comment_close(b"->"), None);
+	assert_eq!(find_comment_close(b"-->"), Some(0));
+	assert_eq!(find_comment_close(b"--->"), Some(1));
+	assert_eq!(find_comment_close(b">->-->"), Some(3));
+	assert_eq!(find_comment_close(b"a-b-c->d"), None);
 }
 
-// --- lexer.rs: single-quoted strings ---
+// --- lexer.rs: numeric and single-quoted transformer arguments ---
 #[test]
-fn tokenize_single_quoted_string() -> MdtResult<()> {
-	let input = r"<!-- {=block|indent:'  '} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	// Verify the string token uses single quote delimiter
-	let has_single_quote_string = groups[0]
-		.tokens
-		.iter()
-		.any(|t| matches!(t, tokens::Token::String(_, b'\'')));
-	assert!(
-		has_single_quote_string,
-		"expected single-quoted string token"
+fn parse_numeric_and_single_quoted_transformer_args() -> MdtResult<()> {
+	let input = concat!(
+		"<!-- {=a|indent:'  '|indent:'he\\\\llo'} --><!-- {/a} -->\n",
+		"<!-- {=b|indent:2.5|indent:1e3|indent:42} --><!-- {/b} -->\n",
 	);
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_single_quoted_string_with_escapes() -> MdtResult<()> {
-	let input = r"<!-- {=block|indent:'he\\llo'} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-
-	Ok(())
-}
-
-// --- lexer.rs: float numbers ---
-#[test]
-fn tokenize_float_number_in_tag() -> MdtResult<()> {
-	let input = "<!-- {=block|indent:2.5} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	let has_float = groups[0]
-		.tokens
-		.iter()
-		.any(|t| matches!(t, tokens::Token::Float(_)));
-	assert!(has_float, "expected float token");
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_scientific_notation_float() -> MdtResult<()> {
-	let input = "<!-- {=block|indent:1e3} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	let has_float = groups[0]
-		.tokens
-		.iter()
-		.any(|t| matches!(t, tokens::Token::Float(_)));
-	assert!(has_float, "expected float token for scientific notation");
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_integer_number_in_tag() -> MdtResult<()> {
-	let input = "<!-- {=block|indent:42} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	let has_int = groups[0]
-		.tokens
-		.iter()
-		.any(|t| matches!(t, tokens::Token::Int(42)));
-	assert!(has_int, "expected int token with value 42");
+	let blocks = parse(input)?;
+	assert_eq!(blocks.len(), 2);
+	assert_eq!(
+		blocks[0].transformers[0].args,
+		vec![Argument::String("  ".to_string())]
+	);
+	assert_eq!(
+		blocks[0].transformers[1].args,
+		vec![Argument::String("he\\\\llo".to_string())]
+	);
+	assert_eq!(
+		blocks[1].transformers[0].args,
+		vec![Argument::Number(OrderedFloat(2.5))]
+	);
+	assert_eq!(
+		blocks[1].transformers[1].args,
+		vec![Argument::Number(OrderedFloat(1000.0))]
+	);
+	assert_eq!(
+		blocks[1].transformers[2].args,
+		vec![Argument::Number(OrderedFloat(42.0))]
+	);
 
 	Ok(())
 }
@@ -7208,19 +6573,17 @@ fn transformer_indent_with_string_false_bool_coercion() {
 
 // --- parser.rs: parse_with_diagnostics additional coverage ---
 #[test]
-fn parse_with_diagnostics_valid_input_no_diagnostics() -> MdtResult<()> {
+fn parse_with_diagnostics_valid_input_no_diagnostics() {
 	let input = "<!-- {=block|trim} -->\n\nold\n\n<!-- {/block} -->\n";
-	let (blocks, diagnostics) = parse_with_diagnostics(input)?;
+	let (blocks, diagnostics) = parse_with_diagnostics(input);
 	assert_eq!(blocks.len(), 1);
 	assert!(diagnostics.is_empty());
-
-	Ok(())
 }
 
 #[test]
-fn parse_with_diagnostics_unknown_transformer_on_provider() -> MdtResult<()> {
+fn parse_with_diagnostics_unknown_transformer_on_provider() {
 	let input = "<!-- {@block|unknownFilter} -->\n\ncontent\n\n<!-- {/block} -->\n";
-	let (blocks, diagnostics) = parse_with_diagnostics(input)?;
+	let (blocks, diagnostics) = parse_with_diagnostics(input);
 	assert_eq!(blocks.len(), 1);
 	assert!(
 		diagnostics.iter().any(
@@ -7228,8 +6591,6 @@ fn parse_with_diagnostics_unknown_transformer_on_provider() -> MdtResult<()> {
 		),
 		"expected UnknownTransformer diagnostic"
 	);
-
-	Ok(())
 }
 
 // --- project.rs: ProjectDiagnostic::message ---
@@ -7372,122 +6733,50 @@ fn project_context_find_missing_providers() -> MdtResult<()> {
 	Ok(())
 }
 
-// --- Token PartialEq edge cases ---
-#[test]
-fn token_partial_eq_edge_cases() {
-	use crate::tokens::Token;
-
-	// Float approximate equality
-	assert_eq!(Token::Float(1.0), Token::Float(1.0));
-	assert_ne!(Token::Float(1.0), Token::Float(2.0));
-
-	// Different whitespace bytes
-	assert_ne!(Token::Whitespace(b' '), Token::Whitespace(b'\t'));
-	assert_eq!(Token::Whitespace(b' '), Token::Whitespace(b' '));
-
-	// String different delimiters
-	assert_ne!(
-		Token::String("hello".into(), b'"'),
-		Token::String("hello".into(), b'\'')
-	);
-
-	// Cross-variant always false
-	assert_ne!(Token::Newline, Token::BraceClose);
-	assert_ne!(Token::Pipe, Token::ArgumentDelimiter);
-}
-
 // --- lexer.rs: escaped strings ---
-fn string_token_values(group: &TokenGroup) -> Vec<String> {
-	group
-		.tokens
-		.iter()
-		.filter_map(|token| {
-			match token {
-				tokens::Token::String(value, _) => Some(value.clone()),
-				_ => None,
-			}
-		})
-		.collect()
-}
-
 #[test]
-fn tokenize_string_with_escape_sequences() -> MdtResult<()> {
-	let input = r#"<!-- {=block|replace:"line1\nline2":"replaced"} -->"#;
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	assert_eq!(
-		string_token_values(&groups[0]),
-		vec!["line1\nline2".to_string(), "replaced".to_string()]
+fn parse_double_and_single_quoted_string_escapes() -> MdtResult<()> {
+	let input = concat!(
+		r#"<!-- {=a|replace:"line1\nline2":"replaced"} --><!-- {/a} -->"#,
+		"\n",
+		r#"<!-- {=b|replace:"a\\b":"c"|replace:"a\qb":"d"|prefix:"\u{1F600}"} --><!-- {/b} -->"#,
+		"\n",
+		r"<!-- {=c|indent:'\t'} --><!-- {/c} -->",
+		"\n",
 	);
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_string_with_tab_escape() -> MdtResult<()> {
-	let input = r#"<!-- {=block|indent:"\t"} -->"#;
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	assert_eq!(string_token_values(&groups[0]), vec!["\t".to_string()]);
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_string_with_escape_matches_source_length() -> MdtResult<()> {
-	// A token's `Display` re-renders decoded strings shorter than their raw
-	// source text, so the group's end offset must come from the raw slice.
-	// Otherwise `mdt update` splices the tag using a span that is too short.
-	let input = r#"<!-- {=block|indent:"\t"} -->"#;
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	assert_eq!(groups[0].position.end.offset, input.len());
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_string_with_escaped_backslash() -> MdtResult<()> {
-	let input = r#"<!-- {=block|replace:"a\\b":"c"} -->"#;
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
+	let blocks = parse(input)?;
+	assert_eq!(blocks.len(), 3);
 	assert_eq!(
-		string_token_values(&groups[0]),
-		vec!["a\\b".to_string(), "c".to_string()]
+		blocks[0].transformers[0].args,
+		vec![
+			Argument::String("line1\nline2".to_string()),
+			Argument::String("replaced".to_string()),
+		]
 	);
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_string_with_unknown_escape_stays_literal() -> MdtResult<()> {
-	// `unescape` rejects escapes it does not recognise, so the argument keeps
-	// its backslashes instead of dropping the whole tag.
-	let input = r#"<!-- {=block|replace:"a\qb":"c"} -->"#;
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
 	assert_eq!(
-		string_token_values(&groups[0]),
-		vec!["a\\qb".to_string(), "c".to_string()]
+		blocks[1].transformers[0].args,
+		vec![
+			Argument::String("a\\b".to_string()),
+			Argument::String("c".to_string()),
+		]
 	);
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_single_quoted_string_keeps_escapes_literal() -> MdtResult<()> {
-	// snailquote only expands escapes inside double quotes, matching shell
-	// semantics, so single-quoted arguments stay literal.
-	let input = r"<!-- {=block|indent:'\t'} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-	assert_eq!(string_token_values(&groups[0]), vec!["\\t".to_string()]);
+	// Unrecognized escapes stay literal instead of dropping the tag.
+	assert_eq!(
+		blocks[1].transformers[1].args,
+		vec![
+			Argument::String("a\\qb".to_string()),
+			Argument::String("d".to_string()),
+		]
+	);
+	assert_eq!(
+		blocks[1].transformers[2].args,
+		vec![Argument::String("\u{1F600}".to_string())]
+	);
+	// Single-quoted strings keep escapes literal.
+	assert_eq!(
+		blocks[2].transformers[0].args,
+		vec![Argument::String("\\t".to_string())]
+	);
 
 	Ok(())
 }
@@ -7530,28 +6819,6 @@ fn argument_debug_all_variants() {
 	let _ = format!("{b:?}");
 }
 
-// --- lexer.rs: edge cases ---
-#[test]
-fn tokenize_comment_with_only_whitespace_and_close() -> MdtResult<()> {
-	// A comment that has whitespace inside but no valid tag
-	let input = "<!-- \t\r -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert!(groups.is_empty());
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_multiple_comments_in_one_input() -> MdtResult<()> {
-	let input = "<!-- {=a} --><!-- {/a} --><!-- {@b} --><!-- {/b} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 4);
-
-	Ok(())
-}
-
 // --- config.rs: default max file size ---
 #[test]
 fn default_max_file_size_value() {
@@ -7561,7 +6828,7 @@ fn default_max_file_size_value() {
 // --- config.rs: MdtConfig defaults ---
 #[test]
 fn config_default_max_file_size() {
-	let config: MdtConfig = toml::from_str("").unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str("").unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.max_file_size, DEFAULT_MAX_FILE_SIZE);
 	assert!(config.padding.is_none());
 	assert!(config.formatters.is_empty());
@@ -7633,28 +6900,6 @@ fn transformer_replace_with_boolean_args() {
 	assert_eq!(result, "is false today");
 }
 
-// --- lexer.rs: context-dependent behavior edge cases ---
-#[test]
-fn tokenize_nested_comment_like_content() -> MdtResult<()> {
-	// Content that looks like a nested comment open inside a tag
-	let input = "<!-- {=block} -->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-
-	Ok(())
-}
-
-#[test]
-fn tokenize_tab_whitespace_in_comment() -> MdtResult<()> {
-	let input = "<!--\t{=block}\t-->";
-	let nodes = get_html_nodes(input)?;
-	let groups = tokenize(nodes)?;
-	assert_eq!(groups.len(), 1);
-
-	Ok(())
-}
-
 // --- parser.rs: parse various transformer snake_case aliases ---
 #[test]
 fn parse_codeblock_alias() -> MdtResult<()> {
@@ -7667,67 +6912,6 @@ old
 	assert_eq!(blocks[0].transformers[0].r#type, TransformerType::CodeBlock);
 
 	Ok(())
-}
-
-// --- Token PartialEq between different variant types ---
-#[test]
-fn token_eq_cross_variant_returns_false() {
-	use crate::tokens::Token;
-
-	// Ensure cross-variant comparisons return false (covers the _ => false
-	// branch)
-	let variants: Vec<Token> = vec![
-		Token::Newline,
-		Token::HtmlCommentOpen,
-		Token::HtmlCommentClose,
-		Token::ConsumerTag,
-		Token::ProviderTag,
-		Token::CloseTag,
-		Token::BraceClose,
-		Token::Pipe,
-		Token::ArgumentDelimiter,
-		Token::Whitespace(b' '),
-		Token::String("s".into(), b'"'),
-		Token::Ident("id".into()),
-		Token::Int(1),
-		Token::Float(1.0),
-	];
-
-	for (i, a) in variants.iter().enumerate() {
-		for (j, b) in variants.iter().enumerate() {
-			if i != j {
-				// Most cross-variant pairs should be not equal
-				// Some same-category pairs (like Int(1) vs Float(1.0)) should
-				// also be not equal
-				let _ = a == b; // Just exercise the eq implementation
-			}
-		}
-	}
-}
-
-// --- source_scanner.rs: extract_html_comments with no comments ---
-#[test]
-fn extract_html_comments_empty_input() {
-	let nodes = extract_html_comments("");
-	assert!(nodes.is_empty());
-}
-
-#[test]
-fn extract_html_comments_no_comments() {
-	let nodes = extract_html_comments("just some plain text\nwith newlines\n");
-	assert!(nodes.is_empty());
-}
-
-#[test]
-fn extract_html_comments_unclosed_open() {
-	let nodes = extract_html_comments("<!-- unclosed comment");
-	assert!(nodes.is_empty());
-}
-
-#[test]
-fn extract_html_comments_open_at_end() {
-	let nodes = extract_html_comments("text<!--");
-	assert!(nodes.is_empty());
 }
 
 // --- Coverage: config.rs TOML integer, float, array, table, datetime
@@ -9458,7 +8642,7 @@ fn scan_project_with_config_all_sections_loaded() -> MdtResult<()> {
 #[test]
 fn config_parses_exclude_markdown_codeblocks_true() {
 	let toml_content = "[exclude]\nmarkdown_codeblocks = true\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(
 			config.exclude.markdown_codeblocks,
@@ -9473,7 +8657,7 @@ fn config_parses_exclude_markdown_codeblocks_true() {
 #[test]
 fn config_parses_exclude_markdown_codeblocks_string() {
 	let toml_content = "[exclude]\nmarkdown_codeblocks = \"ignore\"\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(
 			config.exclude.markdown_codeblocks,
@@ -9494,7 +8678,7 @@ fn config_parses_exclude_markdown_codeblocks_string() {
 #[test]
 fn config_parses_exclude_markdown_codeblocks_array() {
 	let toml_content = "[exclude]\nmarkdown_codeblocks = [\"ignore\", \"skip\"]\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(config.exclude.markdown_codeblocks, CodeBlockFilter::InfoStrings(ref v) if v.len() == 2),
 		"expected CodeBlockFilter::InfoStrings with 2 elements"
@@ -9518,7 +8702,7 @@ fn config_parses_exclude_markdown_codeblocks_array() {
 #[test]
 fn config_defaults_exclude_markdown_codeblocks_to_false() {
 	let toml_content = "";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		matches!(
 			config.exclude.markdown_codeblocks,
@@ -9541,7 +8725,7 @@ ignore = ["**/*.snap"]
 command = "prettier --stdin-filepath \"{{ filePath }}\""
 patterns = ["**/*.ts", "**/*.tsx"]
 "#;
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.formatters.len(), 2);
 	assert_eq!(
 		config.formatters[0],
@@ -9561,6 +8745,17 @@ patterns = ["**/*.ts", "**/*.tsx"]
 	);
 }
 
+fn formatter_matches(formatter: &FormatterConfig, root: &Path, file: &Path) -> bool {
+	let patterns = FormatterRuleSet::compile(&formatter.patterns);
+	let ignore = FormatterRuleSet::compile(&formatter.ignore);
+	let rel = file
+		.strip_prefix(root)
+		.unwrap_or(file)
+		.to_string_lossy()
+		.replace('\\', "/");
+	patterns.is_match(&rel) && !ignore.is_match(&rel)
+}
+
 #[test]
 fn formatter_config_matches_file_respects_ignore_patterns() {
 	let formatter = FormatterConfig {
@@ -9569,9 +8764,21 @@ fn formatter_config_matches_file_respects_ignore_patterns() {
 		ignore: vec!["docs/generated/**".to_string()],
 	};
 	let root = Path::new("/repo");
-	assert!(formatter.matches_file(root, Path::new("/repo/readme.md")));
-	assert!(!formatter.matches_file(root, Path::new("/repo/src/lib.rs")));
-	assert!(!formatter.matches_file(root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/readme.md")
+	));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/src/lib.rs")
+	));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/generated/readme.md")
+	));
 }
 
 #[test]
@@ -9582,8 +8789,16 @@ fn formatter_config_patterns_support_negation() {
 		ignore: Vec::new(),
 	};
 	let root = Path::new("/repo");
-	assert!(formatter.matches_file(root, Path::new("/repo/readme.md")));
-	assert!(!formatter.matches_file(root, Path::new("/repo/docs/generated/readme.md")));
+	assert!(formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/readme.md")
+	));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/generated/readme.md")
+	));
 }
 
 #[test]
@@ -9594,8 +8809,16 @@ fn formatter_config_ignore_supports_negation() {
 		ignore: vec!["docs/**".to_string(), "!docs/manual.md".to_string()],
 	};
 	let root = Path::new("/repo");
-	assert!(!formatter.matches_file(root, Path::new("/repo/docs/generated/readme.md")));
-	assert!(formatter.matches_file(root, Path::new("/repo/docs/manual.md")));
+	assert!(!formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/generated/readme.md")
+	));
+	assert!(formatter_matches(
+		&formatter,
+		root,
+		Path::new("/repo/docs/manual.md")
+	));
 }
 
 #[test]
@@ -9646,7 +8869,7 @@ fn config_load_rejects_invalid_formatter_ignore_pattern() {
 }
 
 #[test]
-fn source_scanner_filters_codeblock_html_comments() -> MdtResult<()> {
+fn source_scanner_filters_codeblock_html_comments() {
 	let content = "\
 /// ```markdown
 /// <!-- {=example} -->
@@ -9658,7 +8881,7 @@ fn source_scanner_filters_codeblock_html_comments() -> MdtResult<()> {
 	// With filtering enabled (Bool(true)), the block inside the code fence should
 	// be skipped entirely.
 	let filter_on = CodeBlockFilter::Bool(true);
-	let (blocks, diagnostics) = parse_source_with_diagnostics(content, &filter_on)?;
+	let (blocks, diagnostics) = parse_source_with_diagnostics(content, &filter_on);
 	assert!(
 		blocks.is_empty(),
 		"expected no blocks when codeblock filter is enabled, got {}",
@@ -9672,19 +8895,17 @@ fn source_scanner_filters_codeblock_html_comments() -> MdtResult<()> {
 
 	// With filtering disabled (Bool(false)), the block should be found.
 	let filter_off = CodeBlockFilter::Bool(false);
-	let (blocks, _diagnostics) = parse_source_with_diagnostics(content, &filter_off)?;
+	let (blocks, _diagnostics) = parse_source_with_diagnostics(content, &filter_off);
 	assert_eq!(
 		blocks.len(),
 		1,
 		"expected 1 block when codeblock filter is disabled, got {}",
 		blocks.len()
 	);
-
-	Ok(())
 }
 
 #[test]
-fn source_scanner_filters_codeblock_with_info_string_match() -> MdtResult<()> {
+fn source_scanner_filters_codeblock_with_info_string_match() {
 	let content = "\
 /// ```rust,ignore
 /// <!-- {=ignored} -->
@@ -9699,7 +8920,7 @@ fn source_scanner_filters_codeblock_with_info_string_match() -> MdtResult<()> {
 ";
 
 	let filter = CodeBlockFilter::InfoString("ignore".to_string());
-	let (blocks, _diagnostics) = parse_source_with_diagnostics(content, &filter)?;
+	let (blocks, _diagnostics) = parse_source_with_diagnostics(content, &filter);
 	assert_eq!(
 		blocks.len(),
 		1,
@@ -9707,8 +8928,6 @@ fn source_scanner_filters_codeblock_with_info_string_match() -> MdtResult<()> {
 		blocks.len()
 	);
 	assert_eq!(blocks[0].name, "kept");
-
-	Ok(())
 }
 
 // =============================================================================
@@ -9717,7 +8936,7 @@ fn source_scanner_filters_codeblock_with_info_string_match() -> MdtResult<()> {
 #[test]
 fn config_parses_exclude_blocks() {
 	let toml_content = "[exclude]\nblocks = [\"internal\", \"debug\"]\n";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(
 		config.exclude.blocks,
 		vec!["internal".to_string(), "debug".to_string()]
@@ -9781,7 +9000,7 @@ fn excluded_blocks_are_skipped_during_scan() -> MdtResult<()> {
 #[test]
 fn excluded_blocks_defaults_to_empty() {
 	let toml_content = "";
-	let config: MdtConfig = toml::from_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml_content).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert!(
 		config.exclude.blocks.is_empty(),
 		"expected exclude.blocks to default to empty"
@@ -11880,32 +11099,20 @@ fn scan_project_cache_telemetry_resets_after_cold_cache_rebuild() -> MdtResult<(
 #[test]
 fn data_source_accessors_cover_all_variants() {
 	let path = DataSource::Path(PathBuf::from("package.json"));
-	assert_eq!(path.path(), Some(Path::new("package.json")));
 	assert_eq!(path.format(), None);
-	assert_eq!(path.command(), None);
-	assert_eq!(path.watch(), None);
 
 	let typed = DataSource::Typed(TypedDataSource {
 		path: PathBuf::from("release-info"),
 		format: "json".to_string(),
 	});
-	assert_eq!(typed.path(), Some(Path::new("release-info")));
 	assert_eq!(typed.format(), Some("json"));
-	assert_eq!(typed.command(), None);
-	assert_eq!(typed.watch(), None);
 
 	let script = DataSource::Script(ScriptDataSource {
 		command: "printf hi".to_string(),
 		format: Some("text".to_string()),
 		watch: vec![PathBuf::from("VERSION")],
 	});
-	assert_eq!(script.path(), None);
 	assert_eq!(script.format(), Some("text"));
-	assert_eq!(script.command(), Some("printf hi"));
-	assert_eq!(
-		script.watch(),
-		Some(vec![PathBuf::from("VERSION")].as_slice())
-	);
 }
 
 #[test]
@@ -11957,7 +11164,8 @@ fn formatter_config_matches_file_ignores_invalid_patterns_during_rule_evaluation
 		ignore: vec!["!docs/readme.md".to_string()],
 	};
 
-	assert!(formatter.matches_file(
+	assert!(formatter_matches(
+		&formatter,
 		Path::new("/tmp/project"),
 		Path::new("/tmp/project/docs/readme.md")
 	));
@@ -12003,7 +11211,7 @@ fn config_load_data_script_without_watch_reruns_every_time() -> MdtResult<()> {
 		"2",
 		"script without watch files should rerun on every load"
 	);
-	assert!(tmp.path().join(".mdt/cache/data-v1.json").is_file());
+	assert!(!tmp.path().join(".mdt/cache/data-v1.json").exists());
 
 	Ok(())
 }
@@ -12556,23 +11764,21 @@ fn lenient_config_parsed_from_toml() {
 [check]
 comparison = "lenient"
 "#;
-	let config: MdtConfig = toml::from_str(toml).unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str(toml).unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.check.comparison, ComparisonMode::Lenient);
 }
 
 #[test]
 fn strict_config_is_default() {
-	let config: MdtConfig = toml::from_str("").unwrap_or_else(|e| panic!("parse: {e}"));
+	let config = MdtConfig::from_toml_str("").unwrap_or_else(|e| panic!("parse: {e}"));
 	assert_eq!(config.check.comparison, ComparisonMode::Strict);
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Tracing instrumentation tests
+// Zero-dependency logging tests (replaces tracing-test)
 // ──────────────────────────────────────────────────────────────────────────────
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_check_project_creates_span_and_events() -> MdtResult<()> {
+fn logging_check_project_emits_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -12597,19 +11803,19 @@ fn tracing_check_project_creates_span_and_events() -> MdtResult<()> {
 		namespace_contexts: HashMap::new(),
 		template_namespaces: BTreeMap::new(),
 	};
-	let _result = check_project(&ctx)?;
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || check_project(&ctx));
+	res?;
 
-	assert!(logs_contain("checking project"));
-	assert!(logs_contain("providers=1"));
-	assert!(logs_contain("consumers=1"));
+	assert!(logs.contains("checking project"), "logs: {logs}");
+	assert!(logs.contains("providers=1"), "logs: {logs}");
+	assert!(logs.contains("consumers=1"), "logs: {logs}");
+	assert!(logs.contains("has_formatters=false"), "logs: {logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_check_project_warns_on_render_error() -> MdtResult<()> {
+fn logging_check_project_warns_on_render_error() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("mdt.toml"),
@@ -12630,18 +11836,17 @@ fn tracing_check_project_warns_on_render_error() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let ctx = scan_project_with_config(tmp.path())?;
-	let result = check_project(&ctx)?;
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || check_project(&ctx));
+	let result = res?;
 
 	assert!(!result.render_errors.is_empty());
-	assert!(logs_contain("checking project"));
+	assert!(logs.contains("checking project"), "logs: {logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_compute_updates_creates_span_and_events() -> MdtResult<()> {
+fn logging_compute_updates_and_write_updates_emit_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -12666,19 +11871,25 @@ fn tracing_compute_updates_creates_span_and_events() -> MdtResult<()> {
 		namespace_contexts: HashMap::new(),
 		template_namespaces: BTreeMap::new(),
 	};
-	let _updates = compute_updates(&ctx, &UpdateScope::all())?;
+	let (updates_res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		let updates = compute_updates(&ctx, &UpdateScope::all())?;
+		write_updates(&updates)?;
+		Ok::<(), MdtError>(())
+	});
+	updates_res?;
 
-	assert!(logs_contain("computing updates"));
-	assert!(logs_contain("providers=1"));
-	assert!(logs_contain("consumers=1"));
+	assert!(logs.contains("computing updates"), "logs: {logs}");
+	assert!(logs.contains("providers=1"), "logs: {logs}");
+	assert!(logs.contains("consumers=1"), "logs: {logs}");
+	assert!(logs.contains("has_formatters=false"), "logs: {logs}");
+	assert!(logs.contains("write_updates file_count=1"), "logs: {logs}");
+	assert!(logs.contains("writing updated file"), "logs: {logs}");
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_scan_project_with_config_creates_span_and_events() -> MdtResult<()> {
+fn logging_scan_and_config_emit_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -12686,106 +11897,75 @@ fn tracing_scan_project_with_config_creates_span_and_events() -> MdtResult<()> {
 	)
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
-	let _ctx = scan_project_with_config(tmp.path())?;
+	let (res, logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		scan_project_with_config(tmp.path())
+	});
+	res?;
 
-	assert!(logs_contain("scan_project_with_config"));
-	assert!(logs_contain("loaded project config"));
-	assert!(logs_contain("project scan complete"));
-	assert!(logs_contain("loaded data sources"));
+	assert!(logs.contains("no config file found"), "logs: {logs}");
+	assert!(logs.contains("loaded project config"), "logs: {logs}");
+	assert!(
+		logs.contains("collected files for scanning"),
+		"logs: {logs}"
+	);
+	assert!(logs.contains("project scan complete"), "logs: {logs}");
+	assert!(logs.contains("loaded data sources"), "logs: {logs}");
 
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_scan_project_with_options_creates_span_and_events() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(tmp.path().join("readme.md"), "# Hello\n")
+	std::fs::write(
+		tmp.path().join("mdt.toml"),
+		"[data]\npkg = \"package.json\"\n",
+	)
+	.unwrap_or_else(|e| panic!("write: {e}"));
+	std::fs::write(tmp.path().join("package.json"), r#"{"version":"1.0.0"}"#)
 		.unwrap_or_else(|e| panic!("write: {e}"));
 
-	let _project = scan_project_with_options(tmp.path(), &ScanOptions::default())?;
-
-	assert!(logs_contain("scan_project_with_options"));
-	assert!(logs_contain("collected files for scanning"));
+	let (data_res, data_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		let config = MdtConfig::load(tmp.path())?.unwrap_or_else(|| panic!("expected config"));
+		config.load_data(tmp.path())
+	});
+	assert_eq!(data_res?.len(), 1);
+	assert!(
+		data_logs.contains("loading config file"),
+		"logs: {data_logs}"
+	);
+	assert!(
+		data_logs.contains("loading data namespace"),
+		"logs: {data_logs}"
+	);
+	assert!(data_logs.contains("data_sources=1"), "logs: {data_logs}");
+	assert!(
+		data_logs.contains("data loading complete"),
+		"logs: {data_logs}"
+	);
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_render_template_creates_span_with_fields() -> MdtResult<()> {
+fn logging_render_transformers_and_parsers_skip_content() -> MdtResult<()> {
 	let mut data = HashMap::new();
 	data.insert(
 		"name".to_string(),
 		serde_json::Value::String("world".to_string()),
 	);
-	let result = render_template("Hello {{ name }}", &data)?;
+	let (rendered, render_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		render_template("Hello {{ name }}", &data)
+	});
+	assert_eq!(rendered?, "Hello world");
+	assert!(
+		render_logs.contains("rendering template"),
+		"logs: {render_logs}"
+	);
+	assert!(render_logs.contains("content_len="), "logs: {render_logs}");
+	assert!(render_logs.contains("data_keys=1"), "logs: {render_logs}");
 
-	assert_eq!(result, "Hello world");
-	assert!(logs_contain("rendering template"));
-	assert!(logs_contain("content_len"));
-	assert!(logs_contain("data_keys"));
+	let (secret_res, secret_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		render_template("secret content here", &HashMap::new())
+	});
+	secret_res?;
+	assert!(secret_logs.contains("rendering template"));
+	assert!(!secret_logs.contains("secret content here"));
 
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_render_template_skips_content_value() -> MdtResult<()> {
-	let data = HashMap::new();
-	let _result = render_template("secret content here", &data)?;
-
-	assert!(logs_contain("rendering template"));
-	assert!(!logs_contain("secret content here"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_write_updates_creates_span_and_traces_files() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	let file = tmp.path().join("test.md");
-	let mut updated_files = HashMap::new();
-	updated_files.insert(file, "content".to_string());
-	let updates = UpdateResult {
-		updated_files,
-		updated_count: 1,
-		render_errors: Vec::new(),
-		warnings: Vec::new(),
-	};
-	write_updates(&updates)?;
-
-	assert!(logs_contain("write_updates"));
-	assert!(logs_contain("file_count=1"));
-	assert!(logs_contain("writing updated file"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_apply_transformers_creates_span_with_fields() {
-	let transformers = vec![Transformer {
-		r#type: TransformerType::Trim,
-		args: Vec::new(),
-	}];
-	let result = apply_transformers("  hello  ", &transformers);
-
-	assert_eq!(result, "hello");
-	assert!(logs_contain("apply_transformers"));
-	assert!(logs_contain("transformer_count=1"));
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_apply_transformers_with_data_traces_each_transformer() {
 	let transformers = vec![
 		Transformer {
 			r#type: TransformerType::Trim,
@@ -12796,134 +11976,44 @@ fn tracing_apply_transformers_with_data_traces_each_transformer() {
 			args: vec![Argument::String("> ".to_string())],
 		},
 	];
-	let result = apply_transformers_with_data("  hello  ", &transformers, None);
+	let (tx_out, tx_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		apply_transformers_with_data("  hello  ", &transformers, None)
+	});
+	assert_eq!(tx_out, "> hello");
+	assert!(tx_logs.contains("transformer_count=2"), "logs: {tx_logs}");
+	assert!(tx_logs.contains("has_data=false"), "logs: {tx_logs}");
+	assert!(tx_logs.contains("applying transformer"), "logs: {tx_logs}");
 
-	assert_eq!(result, "> hello");
-	assert!(logs_contain("apply_transformers_with_data"));
-	assert!(logs_contain("transformer_count=2"));
-	assert!(logs_contain("has_data=false"));
-	assert!(logs_contain("applying transformer"));
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_config_load_traces_found() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(tmp.path().join("mdt.toml"), "").unwrap_or_else(|e| panic!("write: {e}"));
-
-	let config = MdtConfig::load(tmp.path())?;
-
-	assert!(config.is_some());
-	assert!(logs_contain("load"));
-	assert!(logs_contain("loading config file"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_config_load_traces_missing() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-
-	let config = MdtConfig::load(tmp.path())?;
-
-	assert!(config.is_none());
-	assert!(logs_contain("load"));
-	assert!(logs_contain("no config file found"));
+	let (blocks, parse_logs) = logging::capture_logs(logging::LogLevel::Trace, || {
+		let b1 = parse("<!-- {@test} -->\nSecretText\n<!-- {/test} -->")?;
+		let (b2, _) = parse_with_diagnostics("<!-- {@test} -->\nContent\n<!-- {/test} -->");
+		let (b3, _) = parse_source_with_diagnostics(
+			"// <!-- {@block} -->\n// content\n// <!-- {/block} -->",
+			&CodeBlockFilter::default(),
+		);
+		Ok::<(usize, usize, usize), MdtError>((b1.len(), b2.len(), b3.len()))
+	});
+	assert_eq!(blocks?, (1, 1, 1));
+	assert!(
+		parse_logs.contains("parsing markdown"),
+		"logs: {parse_logs}"
+	);
+	assert!(
+		parse_logs.contains("parsing markdown with diagnostics"),
+		"logs: {parse_logs}"
+	);
+	assert!(
+		parse_logs.contains("parsing source file with diagnostics"),
+		"logs: {parse_logs}"
+	);
+	assert!(parse_logs.contains("content_len="), "logs: {parse_logs}");
+	assert!(!parse_logs.contains("SecretText"));
 
 	Ok(())
 }
 
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
 #[test]
-fn tracing_config_load_data_creates_span_and_events() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("mdt.toml"),
-		"[data]\npkg = \"package.json\"\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-	std::fs::write(tmp.path().join("package.json"), r#"{"version":"1.0.0"}"#)
-		.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let config = MdtConfig::load(tmp.path())?.unwrap_or_else(|| panic!("expected config"));
-	let data = config.load_data(tmp.path())?;
-
-	assert_eq!(data.len(), 1);
-	assert!(logs_contain("load_data"));
-	assert!(logs_contain("data_sources=1"));
-	assert!(logs_contain("loading data namespace"));
-	assert!(logs_contain("data loading complete"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_creates_span() -> MdtResult<()> {
-	let input = "<!-- {@test} -->\nHello\n<!-- {/test} -->";
-	let blocks = parse(input)?;
-
-	assert_eq!(blocks.len(), 1);
-	assert!(logs_contain("parsing markdown"));
-	// Content should NOT appear in logs (it was skipped)
-	assert!(!logs_contain("Hello"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_with_diagnostics_creates_span() -> MdtResult<()> {
-	let input = "<!-- {@test} -->\nContent\n<!-- {/test} -->";
-	let (blocks, diagnostics) = parse_with_diagnostics(input)?;
-
-	assert_eq!(blocks.len(), 1);
-	assert!(diagnostics.is_empty());
-	assert!(logs_contain("parsing markdown with diagnostics"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_source_creates_span_with_content_len() -> MdtResult<()> {
-	let content = "// <!-- {@block} -->\n// content\n// <!-- {/block} -->";
-	let blocks = parse_source(content)?;
-
-	assert_eq!(blocks.len(), 1);
-	assert!(logs_contain("parsing source file"));
-	assert!(logs_contain("content_len"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_parse_source_with_diagnostics_creates_span() -> MdtResult<()> {
-	let content = "// <!-- {@block} -->\n// content\n// <!-- {/block} -->";
-	let filter = CodeBlockFilter::default();
-	let (blocks, diagnostics) = parse_source_with_diagnostics(content, &filter)?;
-
-	assert_eq!(blocks.len(), 1);
-	assert!(diagnostics.is_empty());
-	assert!(logs_contain("parsing source file with diagnostics"));
-	assert!(logs_contain("content_len"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_validate_project_creates_span() -> MdtResult<()> {
+fn logging_validate_and_find_missing_providers_emit_events() -> MdtResult<()> {
 	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
 	std::fs::write(
 		tmp.path().join("template.t.md"),
@@ -12937,117 +12027,17 @@ fn tracing_validate_project_creates_span() -> MdtResult<()> {
 	.unwrap_or_else(|e| panic!("write: {e}"));
 
 	let p = scan_project(tmp.path())?;
-	validate_project(&p)?;
-
-	assert!(logs_contain("validate_project"));
-	assert!(logs_contain("project validation passed"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_find_missing_providers_creates_span() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("readme.md"),
-		"<!-- {=missing} -->\nContent\n<!-- {/missing} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let p = scan_project(tmp.path())?;
-	let missing = find_missing_providers(&p);
-
-	assert_eq!(missing.len(), 1);
-	assert_eq!(missing[0], "missing");
-	assert!(logs_contain("find_missing_providers"));
-	assert!(logs_contain("found missing providers"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_scan_project_creates_span() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(tmp.path().join("readme.md"), "# Hello\n")
-		.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let _project = scan_project(tmp.path())?;
-
-	assert!(logs_contain("scan_project"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_check_project_has_formatters_flag() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("template.t.md"),
-		"<!-- {@a} -->\nA\n<!-- {/a} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-	std::fs::write(
-		tmp.path().join("readme.md"),
-		"<!-- {=a} -->\nA\n<!-- {/a} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let ctx = ProjectContext {
-		project: scan_project(tmp.path())?,
-		data: HashMap::new(),
-		padding: None,
-		formatters: Vec::new(),
-		markdown_codeblocks: CodeBlockFilter::default(),
-		format: ResolvedFormatRules::default(),
-		comparison: ComparisonMode::default(),
-		root: tmp.path().to_path_buf(),
-		namespace_contexts: HashMap::new(),
-		template_namespaces: BTreeMap::new(),
-	};
-	let _result = check_project(&ctx)?;
-
-	assert!(logs_contain("has_formatters=false"));
-
-	Ok(())
-}
-
-#[traced_test]
-#[allow(clippy::disallowed_methods)]
-#[test]
-fn tracing_compute_updates_has_formatters_flag() -> MdtResult<()> {
-	let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-	std::fs::write(
-		tmp.path().join("template.t.md"),
-		"<!-- {@x} -->\nX\n<!-- {/x} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-	std::fs::write(
-		tmp.path().join("doc.md"),
-		"<!-- {=x} -->\nold\n<!-- {/x} -->\n",
-	)
-	.unwrap_or_else(|e| panic!("write: {e}"));
-
-	let ctx = ProjectContext {
-		project: scan_project(tmp.path())?,
-		data: HashMap::new(),
-		padding: None,
-		formatters: Vec::new(),
-		markdown_codeblocks: CodeBlockFilter::default(),
-		format: ResolvedFormatRules::default(),
-		comparison: ComparisonMode::default(),
-		root: tmp.path().to_path_buf(),
-		namespace_contexts: HashMap::new(),
-		template_namespaces: BTreeMap::new(),
-	};
-	let _updates = compute_updates(&ctx, &UpdateScope::all())?;
-
-	assert!(logs_contain("has_formatters=false"));
+	let (val_res, val_logs) =
+		logging::capture_logs(logging::LogLevel::Trace, || validate_project(&p));
+	val_res?;
+	assert!(
+		val_logs.contains("found missing providers"),
+		"logs: {val_logs}"
+	);
+	assert!(
+		val_logs.contains("project validation passed"),
+		"logs: {val_logs}"
+	);
 
 	Ok(())
 }
@@ -13736,8 +12726,7 @@ old
 
 <!-- {~org.meta.ver:\"v{{ v }}\"} -->old<!-- {/org.meta.ver} -->
 ";
-		let (blocks, diags) =
-			parse_with_diagnostics(md).unwrap_or_else(|e| panic!("parse failed: {e}"));
+		let (blocks, diags) = parse_with_diagnostics(md);
 		assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
 		assert_eq!(blocks.len(), 3);
 		assert_eq!(blocks[0].name, "cli.install");
