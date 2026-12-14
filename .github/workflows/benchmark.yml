@@ -116,20 +116,56 @@ jobs:
       - name: build baseline and candidate binaries
         id: build
         shell: bash
+        env:
+          BENCHMARK_ROOT: ${{ steps.worktrees.outputs.benchmark_root }}
+          BASELINE_DIR: ${{ steps.worktrees.outputs.baseline_dir }}
+          CANDIDATE_DIR: ${{ steps.worktrees.outputs.candidate_dir }}
         run: |
           set -euo pipefail
 
-          baseline_target="${{ steps.worktrees.outputs.benchmark_root }}/target-baseline"
-          candidate_target="${{ steps.worktrees.outputs.benchmark_root }}/target-candidate"
+          baseline_target="${BENCHMARK_ROOT}/target-baseline"
+          candidate_target="${BENCHMARK_ROOT}/target-candidate"
 
-          CARGO_TARGET_DIR="${baseline_target}" cargo build --release --locked --manifest-path "${{ steps.worktrees.outputs.baseline_dir }}/mdt_cli/Cargo.toml"
-          CARGO_TARGET_DIR="${candidate_target}" cargo build --release --locked --manifest-path "${{ steps.worktrees.outputs.candidate_dir }}/mdt_cli/Cargo.toml"
+          CARGO_TARGET_DIR="${baseline_target}" cargo build --release --locked --manifest-path "${BASELINE_DIR}/mdt_cli/Cargo.toml"
+          CARGO_TARGET_DIR="${candidate_target}" cargo build --release --locked --manifest-path "${CANDIDATE_DIR}/mdt_cli/Cargo.toml"
 
           baseline_bin="${baseline_target}/release/mdt"
           candidate_bin="${candidate_target}/release/mdt"
 
-          echo "baseline_bin=${baseline_bin}" >> "${GITHUB_OUTPUT}"
-          echo "candidate_bin=${candidate_bin}" >> "${GITHUB_OUTPUT}"
+          host_target="$(rustc -vV | awk '/^host: / { print $2 }')"
+
+          build_release_binary() {
+            local worktree_dir="$1"
+            local fallback_bin="$2"
+            local target_dir="$3"
+            local helper="${worktree_dir}/scripts/release/build-compact.sh"
+            if [[ -x "${helper}" ]]; then
+              local tc
+              tc="$("${helper}" --print-toolchain)"
+              if ! rustup toolchain list | grep -q "^${tc}"; then
+                rustup toolchain install "${tc}" --profile minimal --component rust-src >&2
+              fi
+              "${helper}" --build \
+                --manifest-path "${worktree_dir}/mdt_cli/Cargo.toml" \
+                --target "${host_target}" \
+                --target-dir "${target_dir}" >&2
+              printf '%s/%s/release/mdt' "${target_dir}" "${host_target}"
+            else
+              printf '%s' "${fallback_bin}"
+            fi
+          }
+
+          baseline_release_bin="$(build_release_binary "${BASELINE_DIR}" "${baseline_bin}" "${BENCHMARK_ROOT}/target-baseline-compact")"
+          candidate_release_bin="$(build_release_binary "${CANDIDATE_DIR}" "${candidate_bin}" "${BENCHMARK_ROOT}/target-candidate-compact")"
+
+          "${candidate_release_bin}" --version
+
+          {
+            echo "baseline_bin=${baseline_bin}"
+            echo "candidate_bin=${candidate_bin}"
+            echo "baseline_release_bin=${baseline_release_bin}"
+            echo "candidate_release_bin=${candidate_release_bin}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: build baseline and candidate JS and site bundles
         id: bundles
@@ -173,6 +209,8 @@ jobs:
           CANDIDATE_REF: ${{ steps.refs.outputs.candidate_ref }}
           BASELINE_BIN: ${{ steps.build.outputs.baseline_bin }}
           CANDIDATE_BIN: ${{ steps.build.outputs.candidate_bin }}
+          BASELINE_RELEASE_BIN: ${{ steps.build.outputs.baseline_release_bin }}
+          CANDIDATE_RELEASE_BIN: ${{ steps.build.outputs.candidate_release_bin }}
           BASELINE_NPM_BUNDLE: ${{ steps.bundles.outputs.baseline_npm_bundle }}
           CANDIDATE_NPM_BUNDLE: ${{ steps.bundles.outputs.candidate_npm_bundle }}
           BASELINE_SITE: ${{ steps.bundles.outputs.baseline_site }}
@@ -184,6 +222,7 @@ jobs:
 
           scripts/benchmark/run_suite.sh \
             --binary "${BASELINE_BIN}" \
+            --release-binary "${BASELINE_RELEASE_BIN}" \
             --npm-bundle "${BASELINE_NPM_BUNDLE}" \
             --site-dir "${BASELINE_SITE}" \
             --output benchmark-results/baseline.json \
@@ -196,6 +235,7 @@ jobs:
 
           scripts/benchmark/run_suite.sh \
             --binary "${CANDIDATE_BIN}" \
+            --release-binary "${CANDIDATE_RELEASE_BIN}" \
             --npm-bundle "${CANDIDATE_NPM_BUNDLE}" \
             --site-dir "${CANDIDATE_SITE}" \
             --output benchmark-results/candidate.json \
