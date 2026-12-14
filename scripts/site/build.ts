@@ -15,7 +15,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Marked, type Tokens } from "marked";
-import { createHighlighter, type Highlighter } from "shiki";
+import {
+	type BundledLanguage,
+	createHighlighter,
+	type Highlighter,
+} from "shiki";
 import { Rolldown } from "tsdown";
 
 const root = path.resolve(
@@ -130,6 +134,115 @@ function slugify(text: string): string {
 function escapeHtml(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 		.replace(/"/g, "&quot;");
+}
+
+function escapeCodeHtml(text: string): string {
+	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function compactHex(color: string): string {
+	const lower = color.toLowerCase();
+	if (
+		/^#[0-9a-f]{6}$/.test(lower) &&
+		lower[1] === lower[2] &&
+		lower[3] === lower[4] &&
+		lower[5] === lower[6]
+	) {
+		return `#${lower[1]}${lower[3]}${lower[5]}`;
+	}
+	return lower;
+}
+
+class ShikiStyles {
+	defaultLight = "";
+	defaultDark = "";
+	private readonly classes = new Map<string, string>();
+
+	setDefault(rootStyle: string | false | undefined): void {
+		if (this.defaultLight || !rootStyle) return;
+		const light = /--shiki-light:\s*([^;]+)/.exec(rootStyle)?.[1]?.trim();
+		const dark = /--shiki-dark:\s*([^;]+)/.exec(rootStyle)?.[1]?.trim();
+		if (light && dark) {
+			this.defaultLight = compactHex(light);
+			this.defaultDark = compactHex(dark);
+		}
+	}
+
+	register(light: string, dark: string): string | null {
+		const l = compactHex(light);
+		const d = compactHex(dark);
+		if (l === this.defaultLight && d === this.defaultDark) {
+			return null;
+		}
+		const key = `${l},${d}`;
+		let cls = this.classes.get(key);
+		if (!cls) {
+			cls = `s${this.classes.size}`;
+			this.classes.set(key, cls);
+		}
+		return cls;
+	}
+
+	toCss(): string {
+		const rules: string[] = [];
+		if (this.defaultLight && this.defaultDark) {
+			rules.push(
+				`.shiki{color:light-dark(${this.defaultLight},${this.defaultDark})}`,
+			);
+		}
+		for (const [colors, cls] of this.classes) {
+			rules.push(`.${cls}{color:light-dark(${colors})}`);
+		}
+		return rules.join("");
+	}
+}
+
+function highlightCode(
+	highlighter: Highlighter,
+	styles: ShikiStyles,
+	text: string,
+	lang: string,
+): string {
+	const resolvedLang: BundledLanguage | "text" = knownLanguages.has(lang)
+		? (lang as BundledLanguage)
+		: "text";
+	const { tokens, rootStyle } = highlighter.codeToTokens(text, {
+		lang: resolvedLang,
+		themes: { light: "github-light", dark: "vitesse-dark" },
+		defaultColor: false,
+	});
+	styles.setDefault(rootStyle);
+
+	const lines = tokens.map((line) => {
+		let out = "";
+		let openClass: string | null = null;
+
+		for (const token of line) {
+			if (!token.content) continue;
+			let cls: string | null = null;
+			if (token.content.trim().length > 0 && token.htmlStyle) {
+				const light = token.htmlStyle["--shiki-light"];
+				const dark = token.htmlStyle["--shiki-dark"];
+				if (light && dark) {
+					cls = styles.register(light, dark);
+				}
+			}
+
+			if (cls !== openClass) {
+				if (openClass !== null) out += "</span>";
+				if (cls !== null) out += `<span class="${cls}">`;
+				openClass = cls;
+			}
+			out += escapeCodeHtml(token.content);
+		}
+
+		if (openClass !== null) out += "</span>";
+		return out;
+	});
+
+	return `<pre class="shiki" tabindex="0"><code>${
+		lines.join("\n")
+	}</code></pre>`;
 }
 
 function escapeRegex(text: string): string {
@@ -259,7 +372,7 @@ function rewriteHref(
 	return hash ? `${relative}#${hash}` : relative;
 }
 
-function createMarkdownRenderer(highlighter: Highlighter) {
+function createMarkdownRenderer(highlighter: Highlighter, styles: ShikiStyles) {
 	let currentPage: DocPage;
 	let currentHeadings: Heading[] = [];
 	let currentSeen = new Map<string, number>();
@@ -286,11 +399,7 @@ function createMarkdownRenderer(highlighter: Highlighter) {
 			code(token: Tokens.Code) {
 				const requested = (token.lang ?? "").trim().split(/\s+/)[0];
 				const lang = languageAliases[requested] ?? requested;
-				const highlighted = highlighter.codeToHtml(token.text, {
-					lang: knownLanguages.has(lang) ? lang : "text",
-					themes: { light: "github-light", dark: "vitesse-dark" },
-					defaultColor: false,
-				});
+				const highlighted = highlightCode(highlighter, styles, token.text, lang);
 				const label = requested && requested !== "text"
 					? `<span class="code-lang">${escapeHtml(requested)}</span>`
 					: "";
@@ -523,7 +632,8 @@ async function main(): Promise<void> {
 
 	const pages = parseSummary(summary);
 	const sections = groupSections(pages);
-	const renderMarkdown = createMarkdownRenderer(highlighter);
+	const styles = new ShikiStyles();
+	const renderMarkdown = createMarkdownRenderer(highlighter, styles);
 
 	const [rawPages] = await Promise.all([
 		Promise.all(
@@ -579,7 +689,10 @@ async function main(): Promise<void> {
 		),
 		write(path.join(outDir, "404.html"), notFound),
 		write(path.join(outDir, "assets/search.json"), JSON.stringify(search)),
-		write(path.join(outDir, "assets/style.css"), minifyCss(rawCss)),
+		write(
+			path.join(outDir, "assets/style.css"),
+			minifyCss(rawCss) + styles.toCss(),
+		),
 		write(path.join(outDir, "assets/app.js"), minifiedJs),
 		cp(path.join(staticDir, "og.png"), path.join(outDir, "assets/og.png")),
 		cp(
