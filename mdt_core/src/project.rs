@@ -735,9 +735,26 @@ type OptionsScanResult = (
 
 type ParsedFileResult = (index_cache::CachedFileData, Option<RetainedFile>);
 
-/// [`OptionsScanResult`] plus the manifest persisted by the scan (only when
-/// the index cache was written successfully).
-type CoreScanResult = (OptionsScanResult, Option<index_cache::CacheManifest>);
+/// Cache persistence state returned alongside [`OptionsScanResult`].
+#[derive(Debug)]
+enum CoreCacheState {
+	/// Manifest already persisted by this scan (`write_cache == true`).
+	SavedManifest(index_cache::CacheManifest),
+	/// Manifest to persist on clean no-op when `index-v3.bin` already matches disk.
+	DeferredManifest(index_cache::CacheManifest),
+	/// Full cache snapshot to persist only when an update turns out to be a clean no-op.
+	DeferredFull {
+		key_hex: String,
+		previous_telemetry: Option<index_cache::CacheTelemetry>,
+		previous_generation: u64,
+		reused_files: usize,
+		reparsed_files: usize,
+		files: Vec<(String, FileFingerprint)>,
+	},
+}
+
+/// [`OptionsScanResult`] plus optional cache persistence state.
+type CoreScanResult = (OptionsScanResult, Option<CoreCacheState>);
 
 /// Outcome of [`scan_project_for_check`].
 #[derive(Debug)]
@@ -765,6 +782,39 @@ pub enum CheckScanOutcome {
 #[derive(Debug)]
 pub struct CleanCheckStamp {
 	manifest: index_cache::CacheManifest,
+	sig: String,
+}
+
+/// Outcome of [`scan_project_for_update_checked`].
+#[derive(Debug)]
+pub enum UpdateScanOutcome {
+	/// Every scanned file, `[data]` source, strict comparison setting, and
+	/// validation flag matched a previously verified clean project state, so
+	/// binary block decoding, `[data]` parsing, and consumer evaluation were
+	/// skipped.
+	CleanHit,
+	/// A full or incremental scan produced a [`ProjectContext`] and retained
+	/// consumer file contents for updating.
+	Scanned {
+		context: Box<ProjectContext>,
+		retained: HashMap<PathBuf, RetainedFile>,
+		/// Pending clean-cache state to pass to [`record_clean_update`] when
+		/// the update writes no files and has no errors, orphans, warnings, or
+		/// visible diagnostics.
+		clean_update_stamp: Option<CleanUpdateStamp>,
+	},
+}
+
+/// Opaque, pending clean-update cache state produced by
+/// [`scan_project_for_update_checked`].
+#[derive(Debug)]
+pub struct CleanUpdateStamp {
+	inner: Box<CleanUpdateStampInner>,
+}
+
+#[derive(Debug)]
+struct CleanUpdateStampInner {
+	state: CoreCacheState,
 	sig: String,
 }
 
@@ -840,6 +890,67 @@ fn scan_project_with_config_inner(
 	Ok((ctx, cache_inspection, retained))
 }
 
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn scan_with_clean_fast_path(
+	root: &Path,
+	validation: &ValidationOptions,
+	remote_options: RemoteFetchOptions,
+	require_strict_comparison: bool,
+	cache_write: CacheWriteMode,
+	retain_consumers: bool,
+) -> MdtResult<
+	Option<(
+		ProjectContext,
+		HashMap<PathBuf, RetainedFile>,
+		Option<(String, CoreCacheState)>,
+	)>,
+> {
+	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
+	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
+	let strict_ok = !require_strict_comparison
+		|| config
+			.as_ref()
+			.is_none_or(|cfg| cfg.check.comparison == crate::config::ComparisonMode::Strict);
+	let fast_clean_eligible = strict_ok
+		&& !config
+			.as_ref()
+			.is_some_and(config_disables_fast_clean_check);
+	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
+	let (key_hash, key_hex) = build_project_cache_key_parts(root, &options);
+	let expected_clean_sig = if fast_clean_eligible && !options.cache_verify_hash {
+		compute_clean_check_sig(root, key_hash, config.as_ref(), validation)
+	} else {
+		None
+	};
+
+	let effective_cache_write = match cache_write {
+		CacheWriteMode::Deferred if expected_clean_sig.is_none() => CacheWriteMode::Skip,
+		mode => mode,
+	};
+	let args = ScanCoreArgs {
+		root,
+		options: &options,
+		key_hash,
+		key_hex: &key_hex,
+		cache_write: effective_cache_write,
+		retain_consumers,
+		expected_clean_sig: expected_clean_sig.as_deref(),
+	};
+	let Some(((project, _inspection, retained), cache_state)) =
+		scan_project_with_options_core(&args)?
+	else {
+		return Ok(None);
+	};
+
+	let pending = match (expected_clean_sig, cache_state) {
+		(Some(sig), Some(state)) => Some((sig, state)),
+		_ => None,
+	};
+	let ctx = build_project_context(root, project, config, options, true)?;
+	Ok(Some((ctx, retained, pending)))
+}
+
 /// Fused single-walk scan for `mdt check`.
 ///
 /// Loads `mdt.toml`, walks and fingerprints project files, and reads
@@ -860,41 +971,26 @@ pub fn scan_project_for_check(
 	validation: &ValidationOptions,
 	remote_options: RemoteFetchOptions,
 ) -> MdtResult<CheckScanOutcome> {
-	let mut config = MdtConfig::load_with_path(root)?.map(|(_, cfg)| cfg);
-	crate::mdt_debug!("loaded project config config_found={}", config.is_some());
-	let fast_clean_eligible = !config
-		.as_ref()
-		.is_some_and(config_disables_fast_clean_check);
-	let options = ScanOptions::from_config_taking(config.as_mut(), remote_options);
-	let (key_hash, key_hex) = build_project_cache_key_parts(root, &options);
-	let expected_clean_sig = if fast_clean_eligible && !options.cache_verify_hash {
-		compute_clean_check_sig(root, key_hash, config.as_ref(), validation)
-	} else {
-		None
-	};
-
-	let args = ScanCoreArgs {
+	let Some((ctx, _retained, pending)) = scan_with_clean_fast_path(
 		root,
-		options: &options,
-		key_hash,
-		key_hex: &key_hex,
-		write_cache: true,
-		retain_consumers: false,
-		expected_clean_sig: expected_clean_sig.as_deref(),
-	};
-	let Some(((project, _inspection, _retained), saved_manifest)) =
-		scan_project_with_options_core(&args)?
+		validation,
+		remote_options,
+		false,
+		CacheWriteMode::Eager,
+		false,
+	)?
 	else {
 		return Ok(CheckScanOutcome::CleanHit);
 	};
 
 	// Only offer a stamp when the scan persisted a manifest for this exact
 	// project key and generation, so stamping never resurrects a stale cache.
-	let clean_check_stamp = match (expected_clean_sig, saved_manifest) {
-		(Some(sig), Some(manifest)) => Some(CleanCheckStamp { manifest, sig }),
+	let clean_check_stamp = match pending {
+		Some((sig, CoreCacheState::SavedManifest(manifest))) => {
+			Some(CleanCheckStamp { manifest, sig })
+		}
 		_ => None,
 	};
-	let ctx = build_project_context(root, project, config, options, true)?;
 	Ok(CheckScanOutcome::Scanned {
 		context: Box::new(ctx),
 		clean_check_stamp,
@@ -951,6 +1047,55 @@ pub fn scan_project_for_update(
 ) -> MdtResult<(ProjectContext, HashMap<PathBuf, RetainedFile>)> {
 	scan_project_with_config_inner(root, remote_options, true, false, true)
 		.map(|(ctx, _, retained)| (ctx, retained))
+}
+
+/// Fused single-walk scan for unscoped `mdt update`.
+///
+/// Under [`ComparisonMode::Strict`](crate::config::ComparisonMode::Strict)
+/// (the default) with no formatters, remote namespaces, or script data
+/// sources, returns [`UpdateScanOutcome::CleanHit`] when every scanned file,
+/// `[data]` file, config setting, and [`ValidationOptions`] flag matches a
+/// previously verified clean state. Under `ComparisonMode::Lenient`, never
+/// short-circuits because lenient `mdt check` can pass while `mdt update`
+/// still normalizes whitespace inside consumer blocks.
+///
+/// On a cache miss, skips eager index-cache writes so mutating updates pay
+/// zero wasted cache I/O, and returns a [`CleanUpdateStamp`] that callers can
+/// pass to [`record_clean_update`] when the update turns out to be a clean
+/// no-op.
+///
+/// # Errors
+///
+/// Returns [`MdtError`] if config loading, remote materialization, data file
+/// reading, or I/O operations fail.
+pub fn scan_project_for_update_checked(
+	root: &Path,
+	validation: &ValidationOptions,
+	remote_options: RemoteFetchOptions,
+	retain_consumers: bool,
+) -> MdtResult<UpdateScanOutcome> {
+	let Some((ctx, retained, pending)) = scan_with_clean_fast_path(
+		root,
+		validation,
+		remote_options,
+		true,
+		CacheWriteMode::Deferred,
+		retain_consumers,
+	)?
+	else {
+		return Ok(UpdateScanOutcome::CleanHit);
+	};
+
+	let clean_update_stamp = pending.map(|(sig, state)| {
+		CleanUpdateStamp {
+			inner: Box::new(CleanUpdateStampInner { state, sig }),
+		}
+	});
+	Ok(UpdateScanOutcome::Scanned {
+		context: Box::new(ctx),
+		retained,
+		clean_update_stamp,
+	})
 }
 
 /// Scan a project with config while skipping `[data]` loading (for read-only
@@ -1127,6 +1272,126 @@ pub fn record_clean_check_sig(
 
 	manifest.clean_check_sig = Some(sig);
 	let _ = index_cache::save_manifest_only(root, &manifest);
+}
+
+/// Persist the pending clean-cache state from [`scan_project_for_update_checked`]
+/// when an unscoped strict update wrote zero files and had zero render errors
+/// and zero template warnings.
+///
+/// Reuses the scanned [`Project`] entries by value (zero string clones) when
+/// writing the binary index cache, and automatically skips persistence when
+/// `stamp` is `None`, orphan consumers exist, or visible scan diagnostics are
+/// present.
+pub fn record_clean_update(
+	root: &Path,
+	ctx: ProjectContext,
+	validation: &ValidationOptions,
+	stamp: Option<CleanUpdateStamp>,
+) {
+	let Some(stamp) = stamp else {
+		return;
+	};
+	let CleanUpdateStampInner { state, sig } = *stamp.inner;
+	let has_orphans = ctx.project.consumers.iter().any(|consumer| {
+		consumer.block.r#type == BlockType::Consumer
+			&& !ctx.project.providers.contains_key(&consumer.block.name)
+	});
+	if has_orphans || !can_record_clean_check(&ctx, validation) {
+		return;
+	}
+
+	match state {
+		CoreCacheState::SavedManifest(mut manifest)
+		| CoreCacheState::DeferredManifest(mut manifest) => {
+			if manifest.clean_check_sig.as_deref() == Some(sig.as_str()) {
+				return;
+			}
+			manifest.clean_check_sig = Some(sig);
+			let _ = index_cache::save_manifest_only(root, &manifest);
+		}
+		CoreCacheState::DeferredFull {
+			key_hex,
+			previous_telemetry,
+			previous_generation,
+			reused_files,
+			reparsed_files,
+			files,
+		} => {
+			let total_files = files.len();
+			let mut entries: Vec<CachedFileEntry> = files
+				.into_iter()
+				.map(|(rel_key, fingerprint)| {
+					CachedFileEntry {
+						rel_key,
+						fingerprint,
+						data: index_cache::CachedFileData {
+							providers: Vec::new(),
+							consumers: Vec::new(),
+							diagnostics: Vec::new(),
+						},
+					}
+				})
+				.collect();
+			let lookup = |entries: &[CachedFileEntry], path: &Path| -> Option<usize> {
+				let rel_key = index_cache::relative_file_key(root, path);
+				entries
+					.binary_search_by(|entry| entry.rel_key.as_str().cmp(rel_key.as_str()))
+					.ok()
+			};
+
+			for (_, provider) in ctx.project.providers {
+				if let Some(idx) = lookup(&entries, &provider.file) {
+					entries[idx].data.providers.push(provider);
+				}
+			}
+			let mut last_consumer_idx: Option<usize> = None;
+			for consumer in ctx.project.consumers {
+				let idx = match last_consumer_idx {
+					Some(prev)
+						if entries[prev]
+							.data
+							.consumers
+							.last()
+							.is_some_and(|c| c.file == consumer.file) =>
+					{
+						Some(prev)
+					}
+					_ => lookup(&entries, &consumer.file),
+				};
+				if let Some(idx) = idx {
+					last_consumer_idx = Some(idx);
+					entries[idx].data.consumers.push(consumer);
+				}
+			}
+			for diag in ctx.project.diagnostics {
+				if matches!(diag.kind, DiagnosticKind::UnusedProvider { .. }) {
+					continue;
+				}
+				if let Some(idx) = lookup(&entries, &diag.file) {
+					entries[idx].data.diagnostics.push(diag);
+				}
+			}
+			for entry in &mut entries {
+				if entry.data.providers.len() > 1 {
+					crate::sort::sort_slice_by(&mut entry.data.providers, |a, b| {
+						(a.block.opening.start.line, a.block.opening.start.column)
+							.cmp(&(b.block.opening.start.line, b.block.opening.start.column))
+					});
+				}
+			}
+
+			let mut next_cache =
+				ProjectIndexCache::new(key_hex, entries, previous_telemetry, previous_generation);
+			next_cache.manifest.telemetry.record_scan(
+				false,
+				reused_files,
+				reparsed_files,
+				total_files,
+			);
+			next_cache.manifest.clean_check_sig = Some(sig);
+			let _ = index_cache::save(root, &next_cache);
+		}
+	}
 }
 
 /// Build a `GlobSet` from a list of glob pattern strings.
@@ -2132,6 +2397,7 @@ fn check_duplicate_providers(root: &Path, entries: &[CachedFileEntry]) -> MdtRes
 fn build_project_from_entries_owned(
 	root: &Path,
 	entries: Vec<CachedFileEntry>,
+	mut out_files: Option<&mut Vec<(String, FileFingerprint)>>,
 ) -> MdtResult<Project> {
 	let total_consumers: usize = entries.iter().map(|e| e.data.consumers.len()).sum();
 	let mut providers: HashMap<String, ProviderEntry> = HashMap::new();
@@ -2159,6 +2425,10 @@ fn build_project_from_entries_owned(
 			if inside_root {
 				consumers.extend(entry.data.consumers);
 			}
+		}
+
+		if let Some(files) = out_files.as_deref_mut() {
+			files.push((entry.rel_key, entry.fingerprint));
 		}
 	}
 
@@ -2244,12 +2514,23 @@ pub(crate) fn scan_project_with_options_detailed(
 		.map(|(project, inspection, _)| (project, inspection))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheWriteMode {
+	/// Leave the on-disk index cache untouched.
+	Skip,
+	/// Persist the index cache during scanning.
+	Eager,
+	/// Skip eager writes during scanning, capturing lightweight state so the
+	/// caller can persist the cache if the command turns out to be a clean no-op.
+	Deferred,
+}
+
 struct ScanCoreArgs<'a> {
 	root: &'a Path,
 	options: &'a ScanOptions,
 	key_hash: [u8; 16],
 	key_hex: &'a str,
-	write_cache: bool,
+	cache_write: CacheWriteMode,
 	retain_consumers: bool,
 	expected_clean_sig: Option<&'a str>,
 }
@@ -2350,7 +2631,7 @@ fn finalize_scanned_entries(
 	let total_files = entries.len();
 	let hash_verify = args.options.cache_verify_hash;
 
-	if args.write_cache {
+	if args.cache_write == CacheWriteMode::Eager {
 		check_duplicate_providers(args.root, &entries)?;
 		let (prev_telemetry, prev_generation) = match previous_manifest {
 			Some(manifest) => (Some(manifest.telemetry), manifest.generation),
@@ -2367,7 +2648,7 @@ fn finalize_scanned_entries(
 			.telemetry
 			.record_scan(false, reused_files, reparsed_files, total_files);
 		let saved = index_cache::save(args.root, &next_cache);
-		let project = build_project_from_entries_owned(args.root, next_cache.entries)?;
+		let project = build_project_from_entries_owned(args.root, next_cache.entries, None)?;
 		if saved {
 			let inspection = inspection_from_manifest(
 				args.root,
@@ -2375,21 +2656,67 @@ fn finalize_scanned_entries(
 				args.key_hex,
 				hash_verify,
 			);
-			return Ok(((project, inspection, retained), Some(next_cache.manifest)));
+			return Ok((
+				(project, inspection, retained),
+				Some(CoreCacheState::SavedManifest(next_cache.manifest)),
+			));
 		}
 		let inspection = inspect_project_cache_with_key(args.root, hash_verify, args.key_hex);
 		return Ok(((project, inspection, retained), None));
 	}
 
-	let project = build_project_from_entries_owned(args.root, entries)?;
-	let inspection = if let Some(manifest) = previous_manifest {
-		inspection_from_manifest(args.root, &manifest, args.key_hex, hash_verify)
-	} else if manifest_existed {
-		inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
+	let mut captured_files = if args.cache_write == CacheWriteMode::Deferred {
+		Some(Vec::with_capacity(total_files))
 	} else {
-		empty_cache_inspection(args.root, hash_verify)
+		None
 	};
-	Ok(((project, inspection, retained), None))
+	let project = build_project_from_entries_owned(args.root, entries, captured_files.as_mut())?;
+	let (inspection, deferred_state) = match (previous_manifest, captured_files) {
+		(Some(manifest), Some(files)) => {
+			let inspection =
+				inspection_from_manifest(args.root, &manifest, args.key_hex, hash_verify);
+			let state = CoreCacheState::DeferredFull {
+				key_hex: args.key_hex.to_string(),
+				previous_telemetry: Some(manifest.telemetry),
+				previous_generation: manifest.generation,
+				reused_files,
+				reparsed_files,
+				files,
+			};
+			(inspection, Some(state))
+		}
+		(None, Some(files)) => {
+			let inspection = if manifest_existed {
+				inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
+			} else {
+				empty_cache_inspection(args.root, hash_verify)
+			};
+			let state = CoreCacheState::DeferredFull {
+				key_hex: args.key_hex.to_string(),
+				previous_telemetry: None,
+				previous_generation: 0,
+				reused_files,
+				reparsed_files,
+				files,
+			};
+			(inspection, Some(state))
+		}
+		(Some(manifest), None) => {
+			(
+				inspection_from_manifest(args.root, &manifest, args.key_hex, hash_verify),
+				None,
+			)
+		}
+		(None, None) => {
+			let inspection = if manifest_existed {
+				inspect_project_cache_with_key(args.root, hash_verify, args.key_hex)
+			} else {
+				empty_cache_inspection(args.root, hash_verify)
+			};
+			(inspection, None)
+		}
+	};
+	Ok(((project, inspection, retained), deferred_state))
 }
 
 #[inline(never)]
@@ -2546,41 +2873,64 @@ fn scan_project_with_options_core(args: &ScanCoreArgs<'_>) -> MdtResult<Option<C
 					);
 
 					let hash_verify = args.options.cache_verify_hash;
-					let (inspection, saved_manifest) = if args.write_cache {
-						loaded
-							.manifest
-							.telemetry
-							.record_scan(true, total_files, 0, total_files);
-						if index_cache::save_manifest_only(args.root, &loaded.manifest) {
+					let (inspection, cache_state) = match args.cache_write {
+						CacheWriteMode::Eager => {
+							loaded.manifest.telemetry.record_scan(
+								true,
+								total_files,
+								0,
+								total_files,
+							);
+							if index_cache::save_manifest_only(args.root, &loaded.manifest) {
+								let inspection = inspection_from_manifest(
+									args.root,
+									&loaded.manifest,
+									args.key_hex,
+									hash_verify,
+								);
+								(
+									inspection,
+									Some(CoreCacheState::SavedManifest(loaded.manifest)),
+								)
+							} else {
+								let inspection = inspect_project_cache_with_key(
+									args.root,
+									hash_verify,
+									args.key_hex,
+								);
+								(inspection, None)
+							}
+						}
+						CacheWriteMode::Deferred => {
+							loaded.manifest.telemetry.record_scan(
+								true,
+								total_files,
+								0,
+								total_files,
+							);
 							let inspection = inspection_from_manifest(
 								args.root,
 								&loaded.manifest,
 								args.key_hex,
 								hash_verify,
 							);
-							(inspection, Some(loaded.manifest))
-						} else {
-							let inspection = inspect_project_cache_with_key(
+							(
+								inspection,
+								Some(CoreCacheState::DeferredManifest(loaded.manifest)),
+							)
+						}
+						CacheWriteMode::Skip => {
+							let inspection = inspection_from_manifest(
 								args.root,
-								hash_verify,
+								&loaded.manifest,
 								args.key_hex,
+								hash_verify,
 							);
 							(inspection, None)
 						}
-					} else {
-						let inspection = inspection_from_manifest(
-							args.root,
-							&loaded.manifest,
-							args.key_hex,
-							hash_verify,
-						);
-						(inspection, None)
 					};
 
-					return Ok(Some((
-						(project, inspection, HashMap::new()),
-						saved_manifest,
-					)));
+					return Ok(Some(((project, inspection, HashMap::new()), cache_state)));
 				}
 			}
 		} else if let Some(result) = try_incremental_reuse(args, loaded, &mut collected, &mounts)? {
@@ -2629,12 +2979,16 @@ fn scan_project_with_options_inner(
 		options,
 		key_hash,
 		key_hex: &key_hex,
-		write_cache,
+		cache_write: if write_cache {
+			CacheWriteMode::Eager
+		} else {
+			CacheWriteMode::Skip
+		},
 		retain_consumers,
 		expected_clean_sig: None,
 	};
 	match scan_project_with_options_core(&args)? {
-		Some((result, _saved_manifest)) => Ok(result),
+		Some((result, _cache_state)) => Ok(result),
 		None => unreachable!("clean-check fast path requires an expected signature"),
 	}
 }
@@ -4137,6 +4491,161 @@ Hello from mdt!
 		assert!(matches!(
 			scan_project_for_check(tmp.path(), &validation, remote)?,
 			CheckScanOutcome::Scanned { .. }
+		));
+
+		Ok(())
+	}
+
+	#[test]
+	fn scan_project_for_update_checked_clean_hit_deferred_cache_and_lenient_safety() -> MdtResult<()>
+	{
+		let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+		let templates_dir = tmp.path().join(".templates");
+		std::fs::create_dir_all(&templates_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+		let config_path = tmp.path().join("mdt.toml");
+		let data_path = tmp.path().join("pkg.json");
+		let template_path = templates_dir.join("main.t.md");
+		let doc_path = tmp.path().join("README.md");
+
+		std::fs::write(
+			&config_path,
+			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = [\".templates\"]\n",
+		)
+		.unwrap_or_else(|e| panic!("write config: {e}"));
+		std::fs::write(&data_path, r#"{"version":"1.0.0"}"#)
+			.unwrap_or_else(|e| panic!("write data: {e}"));
+		std::fs::write(
+			&template_path,
+			concat!(
+				"<!-- {",
+				"@ver} -->\n\n{{ pkg.version }}\n\n<!-- {/ver} -->\n"
+			),
+		)
+		.unwrap_or_else(|e| panic!("write template: {e}"));
+		std::fs::write(
+			&doc_path,
+			concat!("<!-- {", "=ver} -->\n\n1.0.0\n\n<!-- {/ver} -->\n"),
+		)
+		.unwrap_or_else(|e| panic!("write doc: {e}"));
+
+		let validation = ValidationOptions::default();
+		let remote = RemoteFetchOptions::default();
+
+		// 1. Cold clean update skips eager cache writes, retains consumer contents,
+		//    and returns a deferred stamp.
+		let (ctx, retained, stamp) =
+			match scan_project_for_update_checked(tmp.path(), &validation, remote, true)? {
+				UpdateScanOutcome::Scanned {
+					context,
+					retained,
+					clean_update_stamp,
+				} => (*context, retained, clean_update_stamp),
+				UpdateScanOutcome::CleanHit => panic!("cold update must not return CleanHit"),
+			};
+		assert!(
+			!project_cache_path(tmp.path()).exists(),
+			"update scan must not write cache before confirming no files change"
+		);
+		assert!(retained.contains_key(&doc_path));
+		assert!(stamp.is_some());
+
+		// 2. Recording a clean no-op update persists the cache and enables immediate
+		//    CleanHit for both subsequent updates and checks.
+		record_clean_update(tmp.path(), ctx, &validation, stamp);
+		assert!(project_cache_path(tmp.path()).exists());
+		assert!(matches!(
+			scan_project_for_update_checked(tmp.path(), &validation, remote, true)?,
+			UpdateScanOutcome::CleanHit
+		));
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
+
+		// 3. Editing the consumer invalidates CleanHit.
+		std::fs::write(
+			&doc_path,
+			concat!("<!-- {", "=ver} -->\n\nold\n\n<!-- {/ver} -->\n"),
+		)
+		.unwrap_or_else(|e| panic!("edit doc: {e}"));
+		assert!(matches!(
+			scan_project_for_update_checked(tmp.path(), &validation, remote, true)?,
+			UpdateScanOutcome::Scanned { .. }
+		));
+
+		// 4. Lenient comparison: `mdt check` can pass and stamp `clean_check_sig`
+		//    when whitespace differs, so `mdt update` MUST NOT take `CleanHit`.
+		std::fs::write(
+			&config_path,
+			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = \
+			 [\".templates\"]\n\n[check]\ncomparison = \"lenient\"\n",
+		)
+		.unwrap_or_else(|e| panic!("write lenient config: {e}"));
+		std::fs::write(
+			&doc_path,
+			concat!("<!-- {", "=ver} -->\n\n\n1.0.0   \n\n<!-- {/ver} -->\n"),
+		)
+		.unwrap_or_else(|e| panic!("write lenient doc: {e}"));
+		let (check_ctx, check_stamp) =
+			match scan_project_for_check(tmp.path(), &validation, remote)? {
+				CheckScanOutcome::Scanned {
+					context,
+					clean_check_stamp,
+				} => (context, clean_check_stamp),
+				CheckScanOutcome::CleanHit => panic!("lenient config change must invalidate cache"),
+			};
+		let check_res = crate::check_project(&check_ctx)?;
+		assert!(check_res.is_ok(), "lenient check should pass");
+		record_clean_check_sig(tmp.path(), &check_ctx, &validation, check_stamp);
+		assert!(matches!(
+			scan_project_for_check(tmp.path(), &validation, remote)?,
+			CheckScanOutcome::CleanHit
+		));
+		let update_outcome =
+			scan_project_for_update_checked(tmp.path(), &validation, remote, true)?;
+		match update_outcome {
+			UpdateScanOutcome::Scanned {
+				clean_update_stamp, ..
+			} => {
+				assert!(
+					clean_update_stamp.is_none(),
+					"lenient mode must not produce a clean update stamp"
+				);
+			}
+			UpdateScanOutcome::CleanHit => {
+				panic!("lenient mode must never short-circuit mdt update")
+			}
+		}
+
+		// 5. Orphan consumers must block clean update stamping under strict mode.
+		std::fs::write(
+			&config_path,
+			"[data]\npkg = \"pkg.json\"\n\n[templates]\npaths = [\".templates\"]\n",
+		)
+		.unwrap_or_else(|e| panic!("restore strict config: {e}"));
+		std::fs::write(
+			&doc_path,
+			concat!(
+				"<!-- {",
+				"=ver} -->\n\n1.0.0\n\n<!-- {/ver} -->\n",
+				"<!-- {",
+				"=missing} -->\n\n<!-- {/missing} -->\n",
+			),
+		)
+		.unwrap_or_else(|e| panic!("write orphan doc: {e}"));
+		let (ctx, stamp) =
+			match scan_project_for_update_checked(tmp.path(), &validation, remote, true)? {
+				UpdateScanOutcome::Scanned {
+					context,
+					clean_update_stamp,
+					..
+				} => (*context, clean_update_stamp),
+				UpdateScanOutcome::CleanHit => panic!("orphan edit must invalidate CleanHit"),
+			};
+		record_clean_update(tmp.path(), ctx, &validation, stamp);
+		assert!(matches!(
+			scan_project_for_update_checked(tmp.path(), &validation, remote, true)?,
+			UpdateScanOutcome::Scanned { .. }
 		));
 
 		Ok(())

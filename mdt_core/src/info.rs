@@ -21,9 +21,10 @@ use crate::doctor::push_json_str;
 use crate::doctor::ratio_percent_string;
 use crate::project::Project;
 use crate::project::ProjectCacheInspection;
+use crate::project::ScanOptions;
 use crate::project::ValidationOptions;
 use crate::project::relative_display_path;
-use crate::project::scan_project_with_config_detailed;
+use crate::project::scan_project_with_options_detailed;
 use crate::remote::RemoteFetchOptions;
 use crate::remote::inspect_remote_namespace_with_snapshot;
 use crate::remote::load_remote_cache_snapshot;
@@ -858,9 +859,10 @@ pub fn info_report_with_remote_options(
 		None => None,
 	};
 
-	let (ctx, cache_inspection) =
-		scan_project_with_config_detailed(root, remote_options, false, true)?;
-	let project = ctx.project;
+	let mut scan_options = ScanOptions::from_config(loaded_config.as_ref());
+	scan_options.remote_options = remote_options;
+	let (project, cache_inspection) =
+		scan_project_with_options_detailed(root, &scan_options, true)?;
 
 	let (blocks, diagnostics) = summarize_blocks_and_diagnostics(&project, options);
 

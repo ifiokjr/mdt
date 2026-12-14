@@ -28,8 +28,8 @@ use crate::project::ScanOptions;
 use crate::project::ValidationOptions;
 use crate::project::inspect_project_cache;
 use crate::project::relative_display_path;
-use crate::project::scan_project_with_config_detailed;
 use crate::project::scan_project_with_options;
+use crate::project::scan_project_with_options_detailed;
 use crate::project::suggest_similar_provider_names;
 use crate::remote::RemoteFetchOptions;
 
@@ -512,8 +512,8 @@ pub fn doctor_report_with_remote_options(
 	// cache inspection returned alongside the scan to avoid reading the index
 	// cache manifest twice.
 	let (scan_result, cache_inspection) = if config_error.is_none() {
-		match scan_project_with_config_detailed(root, remote_options, false, true) {
-			Ok((ctx, cache)) => (Ok(ctx.project), Some(cache)),
+		match scan_project_with_options_detailed(root, &scan_options, true) {
+			Ok((project, cache)) => (Ok(project), Some(cache)),
 			Err(error) => (Err(error), None),
 		}
 	} else {

@@ -45,17 +45,21 @@ use mdt_core::doctor::orphan_description;
 use mdt_core::fetch_remote_namespaces;
 use mdt_core::project::CheckScanOutcome;
 use mdt_core::project::CleanCheckStamp;
+use mdt_core::project::CleanUpdateStamp;
 use mdt_core::project::ConsumerEntry;
 use mdt_core::project::ProjectContext;
 use mdt_core::project::ProjectDiagnostic;
+use mdt_core::project::UpdateScanOutcome;
 use mdt_core::project::ValidationOptions;
 use mdt_core::project::normalize_lexically;
 use mdt_core::project::record_clean_check_sig;
+use mdt_core::project::record_clean_update;
 use mdt_core::project::relative_display_path;
 use mdt_core::project::resolve_root as resolve_root_path;
 use mdt_core::project::scan_project_for_check;
 use mdt_core::project::scan_project_for_list;
 use mdt_core::project::scan_project_for_update;
+use mdt_core::project::scan_project_for_update_checked;
 use mdt_core::project::scan_project_with_config_and_remote_options;
 use mdt_core::project::suggest_similar_provider_names;
 use mdt_core::sort::sort_indices;
@@ -425,9 +429,11 @@ fn print_error(e: Box<dyn std::error::Error>) {
 }
 
 #[inline(never)]
-fn print_section(title: &str) {
-	println!();
-	println!("{}", styled!(stdout, title, bold));
+fn write_section(out: &mut String, title: &str) {
+	use std::fmt::Write as _;
+
+	let _ = writeln!(out);
+	let _ = writeln!(out, "{}", styled!(stdout, title, bold));
 }
 
 /// The project root and whether it was discovered from an enclosing directory:
@@ -482,18 +488,24 @@ fn validate_project_root(args: &MdtCli) -> Result<(), Box<dyn std::error::Error>
 }
 
 #[inline(never)]
-fn print_field_args(label: &str, value: fmt::Arguments<'_>) {
-	println!("{label:<28} {value}");
+fn write_field_args(out: &mut String, label: &str, value: fmt::Arguments<'_>) {
+	use std::fmt::Write as _;
+
+	let _ = writeln!(out, "{label:<28} {value}");
 }
 
 #[inline(never)]
-fn print_field_str(label: &str, value: &str) {
-	println!("{label:<28} {value}");
+fn write_field_str(out: &mut String, label: &str, value: &str) {
+	use std::fmt::Write as _;
+
+	let _ = writeln!(out, "{label:<28} {value}");
 }
 
 #[inline(never)]
-fn print_field_num(label: &str, value: u64) {
-	println!("{label:<28} {value}");
+fn write_field_num(out: &mut String, label: &str, value: u64) {
+	use std::fmt::Write as _;
+
+	let _ = writeln!(out, "{label:<28} {value}");
 }
 
 #[inline(never)]
@@ -1912,7 +1924,11 @@ fn print_sorted_relative_paths(paths: &[PathBuf], root: &Path) {
 	}
 }
 
-type UpdateScanOutput = (ProjectContext, HashMap<PathBuf, mdt_core::RetainedFile>);
+type UpdateScanOutput = (
+	ProjectContext,
+	HashMap<PathBuf, mdt_core::RetainedFile>,
+	Option<CleanUpdateStamp>,
+);
 
 #[inline(never)]
 fn scan_for_update_run(
@@ -1922,12 +1938,12 @@ fn scan_for_update_run(
 	refresh: bool,
 ) -> Result<UpdateScanOutput, Box<dyn std::error::Error>> {
 	if dry_run {
-		scan_with_refresh(args, root, refresh).map(|ctx| (ctx, HashMap::new()))
+		scan_with_refresh(args, root, refresh).map(|ctx| (ctx, HashMap::new(), None))
 	} else {
 		let (ctx, retained) =
 			scan_project_for_update(root, remote_options_from_args(args, refresh))?;
 		print_verbose_scan(args, root, &ctx);
-		Ok((ctx, retained))
+		Ok((ctx, retained, None))
 	}
 }
 
@@ -1993,8 +2009,50 @@ fn run_update_once(
 	refresh: bool,
 	format: OutputMode,
 ) -> Result<UpdateStatus, Box<dyn std::error::Error>> {
-	let (ctx, retained) = match (scan_for_update_run(args, root, dry_run, refresh), format) {
-		(Ok(pair), _) => pair,
+	let options = validation_options(args);
+	let scoped = !blocks.is_empty() || !files.is_empty();
+
+	let scan_res: Result<UpdateScanOutput, Box<dyn std::error::Error>> =
+		if !scoped && !args.verbose && !refresh {
+			match scan_project_for_update_checked(
+				root,
+				&options,
+				remote_options_from_args(args, false),
+				!dry_run,
+			) {
+				Ok(UpdateScanOutcome::CleanHit) => {
+					match format {
+						OutputMode::Text => {
+							println!("All consumer blocks are already up to date.");
+						}
+						OutputMode::Json => {
+							print_update_json(
+								true,
+								dry_run,
+								0,
+								Vec::new(),
+								Vec::new(),
+								Vec::new(),
+								Vec::new(),
+								Vec::new(),
+							);
+						}
+					}
+					return Ok(UpdateStatus::Clean);
+				}
+				Ok(UpdateScanOutcome::Scanned {
+					context,
+					retained,
+					clean_update_stamp,
+				}) => Ok((*context, retained, clean_update_stamp)),
+				Err(err) => Err(err.into()),
+			}
+		} else {
+			scan_for_update_run(args, root, dry_run, refresh)
+		};
+
+	let (ctx, retained, clean_update_stamp) = match (scan_res, format) {
+		(Ok(triple), _) => triple,
 		(Err(error), OutputMode::Text) => return Err(error),
 		// Machine output reports scan failures (bad config, duplicate
 		// providers, unreadable files) in its own shape instead of leaving
@@ -2008,7 +2066,6 @@ fn run_update_once(
 			return Ok(UpdateStatus::Invalid);
 		}
 	};
-	let options = validation_options(args);
 
 	let visible_diagnostics = match format {
 		OutputMode::Text => {
@@ -2032,7 +2089,6 @@ fn run_update_once(
 	};
 
 	let scope = resolve_update_scope(&ctx, root, blocks, files)?;
-	let scoped = !blocks.is_empty() || !files.is_empty();
 
 	let orphan_count = if matches!(format, OutputMode::Text) {
 		if let Some(description) = describe_update_scope(root, blocks, files) {
@@ -2077,11 +2133,22 @@ fn run_update_once(
 		);
 	}
 
-	Ok(if render_errors.is_empty() {
+	let status = if render_errors.is_empty() {
 		UpdateStatus::Clean
 	} else {
 		UpdateStatus::PartialFailure
-	})
+	};
+
+	if summary.updated_paths.is_empty()
+		&& summary.render_errors.is_empty()
+		&& summary.warnings.is_empty()
+	{
+		drop(render_errors);
+		drop(visible_diagnostics);
+		record_clean_update(root, ctx, &options, clean_update_stamp);
+	}
+
+	Ok(status)
 }
 
 #[inline(never)]
@@ -2449,6 +2516,9 @@ fn run_info(
 	root: &Path,
 	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	use std::fmt::Write as _;
+	use std::io::Write as _;
+
 	let options = validation_options(args);
 	let report = mdt_core::info::info_report_with_remote_options(
 		root,
@@ -2467,25 +2537,35 @@ fn run_info(
 		report.templates.configured_dirs.join(", ")
 	};
 
-	println!("{}", styled!(stdout, "mdt info", bold));
+	let mut out = String::with_capacity(2048);
+	let _ = writeln!(out, "{}", styled!(stdout, "mdt info", bold));
 
-	print_section("Project");
-	print_field_str("Project root", &report.project.root);
-	print_field_str("Resolved config", &report.project.resolved_config);
+	write_section(&mut out, "Project");
+	write_field_str(&mut out, "Project root", &report.project.root);
+	write_field_str(&mut out, "Resolved config", &report.project.resolved_config);
 
-	print_section("Blocks");
-	print_field_num("Providers", report.blocks.providers as u64);
-	print_field_num("Consumers", report.blocks.consumers as u64);
-	print_field_num("Orphan consumers", report.blocks.orphan_consumers as u64);
-	print_field_num("Unused providers", report.blocks.unused_providers as u64);
+	write_section(&mut out, "Blocks");
+	write_field_num(&mut out, "Providers", report.blocks.providers as u64);
+	write_field_num(&mut out, "Consumers", report.blocks.consumers as u64);
+	write_field_num(
+		&mut out,
+		"Orphan consumers",
+		report.blocks.orphan_consumers as u64,
+	);
+	write_field_num(
+		&mut out,
+		"Unused providers",
+		report.blocks.unused_providers as u64,
+	);
 
-	print_section("Data");
-	print_field_num("Namespaces", report.data.namespace_count as u64);
+	write_section(&mut out, "Data");
+	write_field_num(&mut out, "Namespaces", report.data.namespace_count as u64);
 	if report.data.namespaces.is_empty() {
-		print_field_str("Source files", "none");
+		write_field_str(&mut out, "Source files", "none");
 	} else {
 		for source in &report.data.namespaces {
-			print_field_args(
+			write_field_args(
+				&mut out,
 				"source",
 				format_args!(
 					"{} [{}] -> {}",
@@ -2495,15 +2575,24 @@ fn run_info(
 		}
 	}
 
-	print_section("Templates");
-	print_field_num("Template files", report.templates.file_count as u64);
-	print_field_str("Configured dirs", &configured_dirs);
-	print_field_str(
+	write_section(&mut out, "Templates");
+	write_field_num(
+		&mut out,
+		"Template files",
+		report.templates.file_count as u64,
+	);
+	write_field_str(&mut out, "Configured dirs", &configured_dirs);
+	write_field_str(
+		&mut out,
 		"Canonical hints",
 		&report.templates.canonical_hints.join(", "),
 	);
 	if !report.templates.namespaces.is_empty() {
-		print_field_num("Namespaces", report.templates.namespaces.len() as u64);
+		write_field_num(
+			&mut out,
+			"Namespaces",
+			report.templates.namespaces.len() as u64,
+		);
 		for ns in &report.templates.namespaces {
 			let mut details = format!("{} [{}] -> {}", ns.namespace, ns.kind, ns.location);
 			if let Some(rev) = &ns.resolved_rev {
@@ -2518,36 +2607,38 @@ fn run_info(
 			if let Some(cached) = ns.cached {
 				details.push_str(if cached { " [cached]" } else { " [not cached]" });
 			}
-			print_field_str("namespace", &details);
+			write_field_str(&mut out, "namespace", &details);
 		}
 	}
 	if report.templates.discovered_files.is_empty() {
-		print_field_str("Discovered files", "none");
+		write_field_str(&mut out, "Discovered files", "none");
 	} else {
 		for file in &report.templates.discovered_files {
-			print_field_str("template file", file);
+			write_field_str(&mut out, "template file", file);
 		}
 	}
 
-	print_section("Diagnostics");
-	print_field_num("Total", report.diagnostics.total as u64);
-	print_field_num("Errors", report.diagnostics.errors as u64);
-	print_field_num("Warnings", report.diagnostics.warnings as u64);
-	print_field_num(
+	write_section(&mut out, "Diagnostics");
+	write_field_num(&mut out, "Total", report.diagnostics.total as u64);
+	write_field_num(&mut out, "Errors", report.diagnostics.errors as u64);
+	write_field_num(&mut out, "Warnings", report.diagnostics.warnings as u64);
+	write_field_num(
+		&mut out,
 		"Missing providers",
 		report.diagnostics.missing_provider_count as u64,
 	);
 	if report.diagnostics.missing_provider_names.is_empty() {
-		print_field_str("Missing names", "none");
+		write_field_str(&mut out, "Missing names", "none");
 	} else {
-		print_field_str(
+		write_field_str(
+			&mut out,
 			"Missing names",
 			&report.diagnostics.missing_provider_names.join(", "),
 		);
 	}
 
-	print_section("Cache");
-	print_field_str("Artifact path", &report.cache.path);
+	write_section(&mut out, "Cache");
+	write_field_str(&mut out, "Artifact path", &report.cache.path);
 	let cache_status = if !report.cache.artifact.exists {
 		"missing"
 	} else if !report.cache.artifact.readable {
@@ -2558,18 +2649,23 @@ fn run_info(
 		"ok"
 	};
 
-	print_field_str("Artifact status", cache_status);
+	write_field_str(&mut out, "Artifact status", cache_status);
 	if let Some(schema) = report.cache.schema_version {
 		let status = if report.cache.compatibility.schema_supported {
 			"supported"
 		} else {
 			"unsupported"
 		};
-		print_field_args("Schema version", format_args!("{schema} ({status})"));
+		write_field_args(
+			&mut out,
+			"Schema version",
+			format_args!("{schema} ({status})"),
+		);
 	} else {
-		print_field_str("Schema version", "unknown");
+		write_field_str(&mut out, "Schema version", "unknown");
 	}
-	print_field_str(
+	write_field_str(
+		&mut out,
 		"Project key match",
 		if report.cache.compatibility.project_key_matches {
 			"yes"
@@ -2577,7 +2673,8 @@ fn run_info(
 			"no"
 		},
 	);
-	print_field_str(
+	write_field_str(
+		&mut out,
 		"Hash verification",
 		if report.cache.compatibility.hash_verification_enabled {
 			"enabled"
@@ -2585,15 +2682,17 @@ fn run_info(
 			"disabled"
 		},
 	);
-	print_field_num("Scans recorded", report.cache.scan_count);
-	print_field_args(
+	write_field_num(&mut out, "Scans recorded", report.cache.scan_count);
+	write_field_args(
+		&mut out,
 		"Full project hits",
 		format_args!(
 			"{} ({})",
 			report.cache.full_project_hit_count, report.cache.full_project_hit_rate
 		),
 	);
-	print_field_args(
+	write_field_args(
+		&mut out,
 		"File reuse totals",
 		format_args!(
 			"{} reused / {} reparsed ({})",
@@ -2603,7 +2702,8 @@ fn run_info(
 		),
 	);
 	if let Some(last_scan) = &report.cache.last_scan {
-		print_field_str(
+		write_field_str(
+			&mut out,
 			"Last scan mode",
 			if last_scan.full_project_hit {
 				"full cache hit"
@@ -2611,18 +2711,20 @@ fn run_info(
 				"incremental reuse"
 			},
 		);
-		print_field_args(
+		write_field_args(
+			&mut out,
 			"Last scan files",
 			format_args!(
 				"{} reused / {} reparsed / {} total",
 				last_scan.reused_files, last_scan.reparsed_files, last_scan.total_files
 			),
 		);
-		print_field_num("Last scan unix ms", last_scan.timestamp_unix_ms);
+		write_field_num(&mut out, "Last scan unix ms", last_scan.timestamp_unix_ms);
 	} else {
-		print_field_str("Last scan", "none");
+		write_field_str(&mut out, "Last scan", "none");
 	}
 
+	std::io::stdout().lock().write_all(out.as_bytes())?;
 	Ok(())
 }
 
@@ -2632,6 +2734,9 @@ fn run_doctor(
 	root: &Path,
 	format: OutputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	use std::fmt::Write as _;
+	use std::io::Write as _;
+
 	let options = validation_options(args);
 	let report = mdt_core::doctor::doctor_report_with_remote_options(
 		root,
@@ -2644,7 +2749,8 @@ fn run_doctor(
 			println!("{}", report.to_json_pretty());
 		}
 		OutputMode::Text => {
-			println!("{}", styled!(stdout, "mdt doctor", bold));
+			let mut out = String::with_capacity(1024);
+			let _ = writeln!(out, "{}", styled!(stdout, "mdt doctor", bold));
 			for check in &report.checks {
 				let tag = match check.status {
 					DoctorStatus::Pass => styled!(stdout, check.status.tag(), green_bold),
@@ -2652,17 +2758,19 @@ fn run_doctor(
 					DoctorStatus::Fail => styled!(stdout, check.status.tag(), red_bold),
 					DoctorStatus::Skip => paint(check.status.tag(), "", "", false),
 				};
-				println!("[{tag}] {:<22} {}", check.title, check.message);
+				let _ = writeln!(out, "[{tag}] {:<22} {}", check.title, check.message);
 
 				if let Some(hint) = &check.hint {
-					println!("       hint: {hint}");
+					let _ = writeln!(out, "       hint: {hint}");
 				}
 			}
 
-			println!(
+			let _ = writeln!(
+				out,
 				"\nsummary: {} pass, {} warn, {} fail, {} skip",
 				report.summary.pass, report.summary.warn, report.summary.fail, report.summary.skip
 			);
+			std::io::stdout().lock().write_all(out.as_bytes())?;
 		}
 	}
 
