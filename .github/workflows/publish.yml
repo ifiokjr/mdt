@@ -118,27 +118,33 @@ jobs:
             exit 1
           fi
 
+      - name: resolve compact build settings
+        id: compact
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "toolchain=$(scripts/release/build-compact.sh --print-toolchain)" >> "$GITHUB_OUTPUT"
+
       - name: install rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         with:
-          toolchain: stable
+          toolchain: ${{ steps.compact.outputs.toolchain }}
+          components: rust-src
+          targets: ${{ matrix.target }}
 
       - name: setup cross toolchain
-        if: startsWith(matrix.os, 'ubuntu') && !contains(matrix.target, '-musl')
+        if: startsWith(matrix.os, 'ubuntu')
         uses: taiki-e/setup-cross-toolchain-action@926f9eb3af2b3f41b71e29cebb5615c3114be767 # v1.44.0
         with:
           target: ${{ matrix.target }}
 
-      - name: install cross
-        if: contains(matrix.target, '-musl')
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        with:
-          tool: cross
-
-      - name: set static crt linkage
-        if: endsWith(matrix.target, 'windows-msvc')
+      - name: configure compact release build flags
         shell: bash
-        run: echo "RUSTFLAGS=${RUSTFLAGS:-} -C target-feature=+crt-static" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          scripts/release/build-compact.sh --print-env --target "$TARGET" >> "$GITHUB_ENV"
 
       - name: upload binaries
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
@@ -146,6 +152,7 @@ jobs:
           bin: mdt
           manifest-path: mdt_cli/Cargo.toml
           profile: release
+          build-tool: cargo
           ref: ${{ inputs.checkout_ref || format('refs/tags/{0}', env.RELEASE_TAG) }}
           archive: $bin-$target-${{ env.RELEASE_TAG }}
           target: ${{ matrix.target }}
@@ -156,6 +163,23 @@ jobs:
           dry-run: ${{ inputs.dry_run == true }}
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256,sha512
+
+      - name: report release binary size
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin_path="target/${TARGET}/release/mdt"
+          if [[ "$TARGET" == *windows* ]]; then
+            bin_path="${bin_path}.exe"
+          fi
+          if [[ -f "$bin_path" ]]; then
+            raw_bytes=$(wc -c < "$bin_path" | tr -d '[:space:]')
+            gzip_bytes=$(gzip -6 -c "$bin_path" | wc -c | tr -d '[:space:]')
+            echo "Built ${TARGET}: raw=${raw_bytes} bytes, gzip=${gzip_bytes} bytes"
+            echo "| \`${TARGET}\` | ${raw_bytes} B | ${gzip_bytes} B |" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   attest_assets:
     name: attest release assets
