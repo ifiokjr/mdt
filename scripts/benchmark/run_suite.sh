@@ -9,6 +9,9 @@ Usage:
   scripts/benchmark/run_suite.sh \
     --binary <path> \
     --output <path> \
+    [--release-binary <path>] \
+    [--npm-bundle <path>] \
+    [--site-dir <path>] \
     [--label <name>] \
     [--iterations <count>] \
     [--warmup <count>] \
@@ -17,14 +20,17 @@ Usage:
     [--workdir <path>]
 
 Options:
-  --binary <path>        Path to the mdt binary to benchmark (required).
-  --output <path>        JSON output path (required).
-  --label <name>         Logical label for this result set (default: unnamed).
-  --iterations <count>   Timed iterations per scenario (default: 9).
-  --warmup <count>       Warmup iterations per scenario (default: 2).
-  --files <count>        Number of generated fixture files (default: 180).
-  --heavy-files <count>  Number of generated heavy-markdown files (default: 24).
-  --workdir <path>       Working directory for temporary benchmark fixtures.
+  --binary <path>          Path to the mdt binary to benchmark (required).
+  --output <path>          JSON output path (required).
+  --release-binary <path>  Optional compact release binary for footprint tracking.
+  --npm-bundle <path>      Optional built @m-d-t/cli launcher JS for size and startup tracking.
+  --site-dir <path>        Optional built docs site directory for asset size tracking.
+  --label <name>           Logical label for this result set (default: unnamed).
+  --iterations <count>     Timed iterations per scenario (default: 9).
+  --warmup <count>         Warmup iterations per scenario (default: 2).
+  --files <count>          Number of generated fixture files (default: 180).
+  --heavy-files <count>    Number of generated heavy-markdown files (default: 24).
+  --workdir <path>         Working directory for temporary benchmark fixtures.
 USAGE
 }
 
@@ -274,8 +280,86 @@ run_mutating_scenario() {
 	record_scenario "$name" "${command[*]}" "$expected_exit" "${samples[@]}"
 }
 
+resolve_abs_path() {
+	local target="$1"
+	local dir
+	dir=$(cd "$(dirname "$target")" && pwd)
+	printf '%s/%s' "$dir" "$(basename "$target")"
+}
+
+sum_files_bytes() {
+	local dir="$1"
+	shift
+	if [[ ! -d "$dir" ]]; then
+		printf '0'
+		return
+	fi
+	local total
+	total=$(find "$dir" -type f "$@" -exec cat {} + 2>/dev/null | wc -c | tr -d '[:space:]')
+	printf '%s' "${total:-0}"
+}
+
+run_npm_launcher_scenario() {
+	local launcher_src="$1"
+	if ! command -v node >/dev/null 2>&1; then
+		return
+	fi
+
+	local platform_arch
+	platform_arch=$(node -e 'process.stdout.write(process.platform + ":" + process.arch)')
+	local pkg_names=()
+	case "$platform_arch" in
+	linux:x64)
+		pkg_names=("@m-d-t/cli-linux-x64-gnu" "@m-d-t/cli-linux-x64-musl")
+		;;
+	linux:arm64)
+		pkg_names=("@m-d-t/cli-linux-arm64-gnu" "@m-d-t/cli-linux-arm64-musl")
+		;;
+	darwin:arm64)
+		pkg_names=("@m-d-t/cli-darwin-arm64")
+		;;
+	darwin:x64)
+		pkg_names=("@m-d-t/cli-darwin-x64")
+		;;
+	*)
+		return
+		;;
+	esac
+
+	local npm_case_dir="$suite_dir/case-npm_launcher_version"
+	local npm_node_modules="$npm_case_dir/node_modules"
+	local launcher_copy="$npm_case_dir/mdt.js"
+	local abs_binary
+	abs_binary=$(resolve_abs_path "$binary")
+
+	rm -rf "$npm_case_dir"
+	mkdir -p "$npm_node_modules"
+	cp "$launcher_src" "$launcher_copy"
+
+	for pkg in "${pkg_names[@]}"; do
+		local pkg_dir="$npm_node_modules/$pkg"
+		mkdir -p "$pkg_dir/bin"
+		printf '{"name":"%s","version":"0.0.0"}\n' "$pkg" >"$pkg_dir/package.json"
+		ln -sf "$abs_binary" "$pkg_dir/bin/mdt"
+	done
+
+	local samples=()
+	for ((i = 1; i <= warmup; i++)); do
+		run_exec_timed 0 env "NODE_PATH=$npm_node_modules" node "$launcher_copy" --version >/dev/null
+	done
+
+	for ((i = 1; i <= iterations; i++)); do
+		samples+=("$(run_exec_timed 0 env "NODE_PATH=$npm_node_modules" node "$launcher_copy" --version)")
+	done
+
+	record_scenario "npm_launcher_version" "node mdt.js --version" 0 "${samples[@]}"
+}
+
 binary=""
 output=""
+release_binary=""
+npm_bundle=""
+site_dir=""
 label="unnamed"
 iterations=9
 warmup=2
@@ -291,6 +375,18 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--output)
 		output="${2:-}"
+		shift 2
+		;;
+	--release-binary)
+		release_binary="${2:-}"
+		shift 2
+		;;
+	--npm-bundle)
+		npm_bundle="${2:-}"
+		shift 2
+		;;
+	--site-dir)
+		site_dir="${2:-}"
 		shift 2
 		;;
 	--label)
@@ -341,6 +437,21 @@ fi
 
 if [[ ! -x "$binary" ]]; then
 	echo "binary is not executable: $binary" >&2
+	exit 1
+fi
+
+if [[ -n "$release_binary" && ! -x "$release_binary" ]]; then
+	echo "release binary is not executable: $release_binary" >&2
+	exit 1
+fi
+
+if [[ -n "$npm_bundle" && ! -f "$npm_bundle" ]]; then
+	echo "npm bundle does not exist: $npm_bundle" >&2
+	exit 1
+fi
+
+if [[ -n "$site_dir" && ! -d "$site_dir" ]]; then
+	echo "site directory does not exist: $site_dir" >&2
 	exit 1
 fi
 
@@ -404,12 +515,63 @@ cp -R "$stale_fixture" "$clean_fixture"
 
 binary_bytes=$(wc -c <"$binary" | tr -d '[:space:]')
 binary_gzip_bytes=$(gzip -6 -c "$binary" | wc -c | tr -d '[:space:]')
-cache_bytes=0
-if [[ -d "$clean_fixture/.mdt/cache" ]]; then
-	cache_bytes=$(find "$clean_fixture/.mdt/cache" -type f -exec cat {} + 2>/dev/null | wc -c | tr -d '[:space:]')
+cache_bytes=$(sum_files_bytes "$clean_fixture/.mdt/cache")
+
+metrics_json_entries=(
+	"\"binary_bytes\": ${binary_bytes}"
+	"\"binary_gzip_bytes\": ${binary_gzip_bytes}"
+)
+
+if [[ -n "$release_binary" ]]; then
+	release_binary_bytes=$(wc -c <"$release_binary" | tr -d '[:space:]')
+	release_binary_gzip_bytes=$(gzip -6 -c "$release_binary" | wc -c | tr -d '[:space:]')
+	metrics_json_entries+=(
+		"\"release_binary_bytes\": ${release_binary_bytes}"
+		"\"release_binary_gzip_bytes\": ${release_binary_gzip_bytes}"
+	)
+fi
+
+metrics_json_entries+=("\"cache_bytes\": ${cache_bytes}")
+
+if [[ -n "$npm_bundle" ]]; then
+	npm_bundle_bytes=$(wc -c <"$npm_bundle" | tr -d '[:space:]')
+	npm_bundle_gzip_bytes=$(gzip -6 -c "$npm_bundle" | wc -c | tr -d '[:space:]')
+	metrics_json_entries+=(
+		"\"npm_bundle_bytes\": ${npm_bundle_bytes}"
+		"\"npm_bundle_gzip_bytes\": ${npm_bundle_gzip_bytes}"
+	)
+fi
+
+if [[ -n "$site_dir" ]]; then
+	site_total_bytes=$(sum_files_bytes "$site_dir")
+	site_html_bytes=$(sum_files_bytes "$site_dir" -name '*.html')
+	site_assets_bytes=$(sum_files_bytes "$site_dir/assets")
+	site_css_bytes=0
+	if [[ -f "$site_dir/assets/style.css" ]]; then
+		site_css_bytes=$(wc -c <"$site_dir/assets/style.css" | tr -d '[:space:]')
+	fi
+	site_js_bytes=0
+	if [[ -f "$site_dir/assets/app.js" ]]; then
+		site_js_bytes=$(wc -c <"$site_dir/assets/app.js" | tr -d '[:space:]')
+	fi
+	site_search_json_bytes=0
+	if [[ -f "$site_dir/assets/search.json" ]]; then
+		site_search_json_bytes=$(wc -c <"$site_dir/assets/search.json" | tr -d '[:space:]')
+	fi
+	metrics_json_entries+=(
+		"\"site_total_bytes\": ${site_total_bytes}"
+		"\"site_html_bytes\": ${site_html_bytes}"
+		"\"site_assets_bytes\": ${site_assets_bytes}"
+		"\"site_css_bytes\": ${site_css_bytes}"
+		"\"site_js_bytes\": ${site_js_bytes}"
+		"\"site_search_json_bytes\": ${site_search_json_bytes}"
+	)
 fi
 
 run_standalone_scenario "startup_version" 0 --version
+if [[ -n "$npm_bundle" ]]; then
+	run_npm_launcher_scenario "$npm_bundle"
+fi
 run_non_mutating_scenario "check_cold_clean" "$clean_fixture" "cold" 0 check
 run_non_mutating_scenario "check_warm_clean" "$clean_fixture" "warm" 0 check
 run_incremental_scenario "check_incremental_1file" "$clean_fixture" "modules/group-01/module-0001.md" 0 check
@@ -417,6 +579,7 @@ run_non_mutating_scenario "check_cold_stale" "$stale_fixture" "cold" 1 check
 run_non_mutating_scenario "check_diff_stale" "$stale_fixture" "cold" 1 check --diff
 run_mutating_scenario "update_stale" "$stale_fixture" 0 update
 run_mutating_scenario "update_noop_clean" "$clean_fixture" 0 update
+run_non_mutating_scenario "update_noop_warm" "$clean_fixture" "warm" 0 update
 run_non_mutating_scenario "list_clean" "$clean_fixture" "warm" 0 list
 run_non_mutating_scenario "info_clean" "$clean_fixture" "warm" 0 info
 run_non_mutating_scenario "doctor_warm" "$clean_fixture" "warm" 0 doctor
@@ -427,6 +590,7 @@ mkdir -p "$(dirname "$output")"
 escaped_label=$(json_escape "$label")
 escaped_binary=$(json_escape "$binary")
 generated_at_utc=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+metrics_joined=$(join_by $',\n\t\t' "${metrics_json_entries[@]}")
 scenario_joined=$(join_by , "${scenario_json_entries[@]}")
 
 cat >"$output" <<EOF_JSON
@@ -440,9 +604,7 @@ cat >"$output" <<EOF_JSON
 	"file_count": ${file_count},
 	"heavy_file_count": ${heavy_file_count},
 	"metrics": {
-		"binary_bytes": ${binary_bytes},
-		"binary_gzip_bytes": ${binary_gzip_bytes},
-		"cache_bytes": ${cache_bytes}
+		${metrics_joined}
 	},
 	"scenarios": [${scenario_joined}]
 }

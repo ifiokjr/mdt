@@ -15,18 +15,20 @@ Usage:
     [--absolute-threshold-ms <value>] \
     [--size-relative-threshold-pct <value>] \
     [--size-absolute-threshold-bytes <value>] \
+    [--bundle-absolute-threshold-bytes <value>] \
     [--fail-on-regression]
 
 Options:
-  --baseline <path>                        Baseline benchmark JSON (required).
-  --candidate <path>                       Candidate benchmark JSON (required).
-  --output <path>                          Comparison JSON output (required).
-  --markdown <path>                        Optional markdown report path.
-  --relative-threshold-pct <value>         Percentage threshold for latency regressions (default: 10).
-  --absolute-threshold-ms <value>          Absolute ms threshold for latency regressions (default: 5).
-  --size-relative-threshold-pct <value>    Percentage threshold for binary/cache size regressions (default: 5).
-  --size-absolute-threshold-bytes <value>  Absolute byte threshold for binary/cache size regressions (default: 32768).
-  --fail-on-regression                     Exit non-zero when regressions are detected.
+  --baseline <path>                          Baseline benchmark JSON (required).
+  --candidate <path>                         Candidate benchmark JSON (required).
+  --output <path>                            Comparison JSON output (required).
+  --markdown <path>                          Optional markdown report path.
+  --relative-threshold-pct <value>           Percentage threshold for latency regressions (default: 15).
+  --absolute-threshold-ms <value>            Absolute ms threshold for latency regressions (default: 1).
+  --size-relative-threshold-pct <value>      Percentage threshold for footprint regressions (default: 5).
+  --size-absolute-threshold-bytes <value>    Absolute byte threshold for native binary regressions (default: 16384).
+  --bundle-absolute-threshold-bytes <value>  Absolute byte threshold for cache/npm/site bundle regressions (default: 256).
+  --fail-on-regression                       Exit non-zero when regressions are detected.
 USAGE
 }
 
@@ -34,10 +36,11 @@ baseline=""
 candidate=""
 output=""
 markdown=""
-relative_threshold_pct="10"
-absolute_threshold_ms="5"
+relative_threshold_pct="15"
+absolute_threshold_ms="1"
 size_relative_threshold_pct="5"
-size_absolute_threshold_bytes="32768"
+size_absolute_threshold_bytes="16384"
+bundle_absolute_threshold_bytes="256"
 fail_on_regression=false
 
 while [[ $# -gt 0 ]]; do
@@ -72,6 +75,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--size-absolute-threshold-bytes)
 		size_absolute_threshold_bytes="${2:-}"
+		shift 2
+		;;
+	--bundle-absolute-threshold-bytes)
+		bundle_absolute_threshold_bytes="${2:-}"
 		shift 2
 		;;
 	--fail-on-regression)
@@ -109,7 +116,8 @@ jq -n \
 	--argjson relative_threshold_pct "$relative_threshold_pct" \
 	--argjson absolute_threshold_ms "$absolute_threshold_ms" \
 	--argjson size_relative_threshold_pct "$size_relative_threshold_pct" \
-	--argjson size_absolute_threshold_bytes "$size_absolute_threshold_bytes" '
+	--argjson size_absolute_threshold_bytes "$size_absolute_threshold_bytes" \
+	--argjson bundle_absolute_threshold_bytes "$bundle_absolute_threshold_bytes" '
 	def to_map($arr):
 		reduce $arr[] as $item ({}; .[$item.name] = $item);
 
@@ -122,7 +130,21 @@ jq -n \
 	| (((($baseline_map | keys) + ($candidate_map | keys)) | unique | sort)) as $scenario_names
 	| ($baseline_doc.metrics // {}) as $baseline_metrics
 	| ($candidate_doc.metrics // {}) as $candidate_metrics
-	| ["binary_bytes", "binary_gzip_bytes", "cache_bytes"] as $metric_names
+	| [
+		{ name: "binary_bytes", kind: "binary" },
+		{ name: "binary_gzip_bytes", kind: "binary" },
+		{ name: "release_binary_bytes", kind: "binary" },
+		{ name: "release_binary_gzip_bytes", kind: "binary" },
+		{ name: "cache_bytes", kind: "bundle" },
+		{ name: "npm_bundle_bytes", kind: "bundle" },
+		{ name: "npm_bundle_gzip_bytes", kind: "bundle" },
+		{ name: "site_total_bytes", kind: "bundle" },
+		{ name: "site_html_bytes", kind: "bundle" },
+		{ name: "site_assets_bytes", kind: "bundle" },
+		{ name: "site_css_bytes", kind: "bundle" },
+		{ name: "site_js_bytes", kind: "bundle" },
+		{ name: "site_search_json_bytes", kind: "bundle" }
+	] as $metric_specs
 	| {
 		schema_version: 2,
 		generated_at_utc: (now | strftime("%Y-%m-%dT%H:%M:%SZ")),
@@ -140,6 +162,7 @@ jq -n \
 		absolute_threshold_ms: $absolute_threshold_ms,
 		size_relative_threshold_pct: $size_relative_threshold_pct,
 		size_absolute_threshold_bytes: $size_absolute_threshold_bytes,
+		bundle_absolute_threshold_bytes: $bundle_absolute_threshold_bytes,
 		scenarios: [
 			$scenario_names[] as $name
 			| ($baseline_map[$name]) as $base
@@ -170,21 +193,25 @@ jq -n \
 			end
 		],
 		metrics: [
-			$metric_names[] as $name
+			$metric_specs[] as $spec
+			| ($spec.name) as $name
 			| ($baseline_metrics[$name]) as $base_val
 			| ($candidate_metrics[$name]) as $cand_val
 			| select($base_val != null and $cand_val != null)
+			| (if $spec.kind == "binary" then $size_absolute_threshold_bytes else $bundle_absolute_threshold_bytes end) as $abs_threshold
 			| ($cand_val - $base_val) as $delta_bytes
 			| (if $base_val == 0 then 0 else ($delta_bytes / $base_val * 100) end) as $delta_pct
 			| {
 				name: $name,
+				kind: $spec.kind,
+				threshold_bytes: $abs_threshold,
 				baseline_bytes: $base_val,
 				candidate_bytes: $cand_val,
 				delta_bytes: $delta_bytes,
 				delta_pct: $delta_pct,
 				status: (
-					if ($delta_bytes > $size_absolute_threshold_bytes and $delta_pct > $size_relative_threshold_pct) then "regression"
-					elif ($delta_bytes < (-$size_absolute_threshold_bytes) and $delta_pct < (-$size_relative_threshold_pct)) then "improvement"
+					if ($delta_bytes > $abs_threshold and $delta_pct > $size_relative_threshold_pct) then "regression"
+					elif ($delta_bytes < (-$abs_threshold) and $delta_pct < (-$size_relative_threshold_pct)) then "improvement"
 					else "neutral"
 					end
 				)
@@ -224,7 +251,8 @@ if [[ -n "$markdown" ]]; then
 		echo "- Baseline: \`$(jq -r '.baseline.label' "$output")\`"
 		echo "- Candidate: \`$(jq -r '.candidate.label' "$output")\`"
 		echo "- Latency thresholds: > ${relative_threshold_pct}% and > ${absolute_threshold_ms}ms"
-		echo "- Size thresholds: > ${size_relative_threshold_pct}% and > ${size_absolute_threshold_bytes} bytes"
+		echo "- Native binary size thresholds: > ${size_relative_threshold_pct}% and > ${size_absolute_threshold_bytes} bytes"
+		echo "- Cache & bundle size thresholds: > ${size_relative_threshold_pct}% and > ${bundle_absolute_threshold_bytes} bytes"
 		echo
 		echo "### ⚡ Latency"
 		echo
@@ -252,7 +280,7 @@ if [[ -n "$markdown" ]]; then
 		' "$output"
 		if (($(jq '.metrics | length' "$output") > 0)); then
 			echo
-			echo "### 📦 Binary & Cache Footprint"
+			echo "### 📦 Binary, Cache & Bundle Footprint"
 			echo
 			echo "| Metric | Baseline | Candidate | Delta | Delta (%) | Status |"
 			echo "| --- | ---: | ---: | ---: | ---: | --- |"
