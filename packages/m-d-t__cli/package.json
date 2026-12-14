@@ -1,7 +1,7 @@
 {
 	"name": "@m-d-t/cli",
 	"version": "0.9.10",
-	"type": "module",
+	"type": "commonjs",
 	"description": "CLI for managing markdown templates across your project — keep docs, READMEs, and source comments in sync",
 	"keywords": [
 		"markdown",

@@ -1,36 +1,35 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import { constants as osConstants } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const require = createRequire(import.meta.url);
-
-const PLATFORM_PACKAGES: Record<string, Record<string, string[]>> = {
-	darwin: {
-		arm64: ["@m-d-t/cli-darwin-arm64"],
-		x64: ["@m-d-t/cli-darwin-x64"],
-	},
-	linux: {
-		arm64: ["@m-d-t/cli-linux-arm64-gnu", "@m-d-t/cli-linux-arm64-musl"],
-		x64: ["@m-d-t/cli-linux-x64-gnu", "@m-d-t/cli-linux-x64-musl"],
-	},
-	win32: {
-		arm64: ["@m-d-t/cli-win32-arm64-msvc"],
-		x64: ["@m-d-t/cli-win32-x64-msvc"],
-	},
+const PLATFORM_SUFFIXES: Record<string, string[]> = {
+	darwin: [""],
+	linux: ["-gnu", "-musl"],
+	win32: ["-msvc"],
 };
-
-interface ResolvedCandidate {
-	pkgName: string;
-	binaryPath: string;
-}
 
 function isMusl(): boolean {
 	try {
-		const report = process.report?.getReport?.() as
+		// Native Node.js `process.report` exposes `reportOnFatalError`, while
+		// test doubles pass a minimal `{ getReport }` stub. On native Linux,
+		// reading `/proc/self/maps` (~0.2ms) avoids the ~5-6ms diagnostic report.
+		const reportApi = process.report;
+		if (reportApi && "reportOnFatalError" in reportApi) {
+			try {
+				const maps = readFileSync("/proc/self/maps", "utf8");
+				if (/ld-musl-|libc\.musl-/.test(maps)) {
+					return true;
+				}
+				if (/libc\.so\.|libc-2\./.test(maps)) {
+					return false;
+				}
+			} catch {
+				// Fall through to process.report.getReport().
+			}
+		}
+		const report = reportApi?.getReport?.() as
 			| { header?: { glibcVersionRuntime?: string } }
 			| undefined;
 		return !report?.header?.glibcVersionRuntime;
@@ -40,15 +39,19 @@ function isMusl(): boolean {
 }
 
 function getCandidatePackages(): string[] {
-	return PLATFORM_PACKAGES[process.platform]?.[process.arch] ?? [];
+	const { arch, platform } = process;
+	if (arch !== "arm64" && arch !== "x64") {
+		return [];
+	}
+	const suffixes = PLATFORM_SUFFIXES[platform] ?? [];
+	return suffixes.map((suffix) => `@m-d-t/cli-${platform}-${arch}${suffix}`);
 }
 
 function resolveBinary(pkgName: string): string | null {
 	try {
 		const packageJsonPath = require.resolve(`${pkgName}/package.json`);
-		const packageDir = dirname(packageJsonPath);
 		const binaryName = process.platform === "win32" ? "mdt.exe" : "mdt";
-		const binaryPath = join(packageDir, "bin", binaryName);
+		const binaryPath = join(dirname(packageJsonPath), "bin", binaryName);
 
 		if (existsSync(binaryPath)) {
 			return binaryPath;
@@ -82,7 +85,8 @@ function exitWithResult(result: ReturnType<typeof spawnSync>): never {
 		} catch {
 			// Fall back to POSIX signal exit code if re-signaling fails.
 		}
-		const signalNumber = osConstants.signals[result.signal];
+		const { constants } = require("node:os") as typeof import("node:os");
+		const signalNumber = constants.signals[result.signal];
 		process.exit(signalNumber ? 128 + signalNumber : 1);
 	}
 
@@ -100,16 +104,16 @@ function main(): void {
 		process.exit(1);
 	}
 
-	const resolved: ResolvedCandidate[] = [];
+	const resolved: Array<[string, string]> = [];
 	for (const pkgName of candidates) {
 		const binaryPath = resolveBinary(pkgName);
 		if (binaryPath) {
-			resolved.push({ pkgName, binaryPath });
+			resolved.push([pkgName, binaryPath]);
 		}
 	}
 
-	// Only pay the process.report.getReport() cost when multiple Linux binaries
-	// are installed on disk so the matching libc candidate is tried first.
+	// Only pay the libc detection cost when multiple Linux binaries are
+	// installed on disk so the matching libc candidate is tried first.
 	if (resolved.length > 1 && process.platform === "linux" && isMusl()) {
 		resolved.reverse();
 	}
@@ -118,16 +122,14 @@ function main(): void {
 	const failures: string[] = [];
 
 	for (let i = 0; i < resolved.length; i++) {
-		const { pkgName, binaryPath } = resolved[i];
-		const hasFallback = i < resolved.length - 1;
+		const [pkgName, binaryPath] = resolved[i];
 
-		if (hasFallback) {
+		if (i < resolved.length - 1) {
 			// Probe launchability before running with inherited stdio so streaming
 			// subcommands (lsp, mcp, --watch) and TTY color detection are preserved.
 			const probe = spawnSync(binaryPath, ["--version"], {
 				encoding: "utf8",
 				stdio: ["ignore", "ignore", "pipe"],
-				windowsHide: false,
 			});
 
 			if (shouldTryNextPackage(probe)) {
@@ -138,10 +140,7 @@ function main(): void {
 			}
 		}
 
-		const result = spawnSync(binaryPath, args, {
-			stdio: "inherit",
-			windowsHide: false,
-		});
+		const result = spawnSync(binaryPath, args, { stdio: "inherit" });
 
 		if (result.error) {
 			failures.push(`${pkgName}: ${result.error.message}`);

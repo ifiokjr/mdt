@@ -1,12 +1,14 @@
 {
 	"$schema": "https://raw.githubusercontent.com/sxzz/tsdown/main/schema.json",
+	"cwd": "packages/m-d-t__cli",
 	"entry": {
-		"packages/m-d-t__cli/bin/mdt": "packages/m-d-t__cli/src/mdt.ts"
+		"bin/mdt": "src/mdt.ts"
 	},
 	"format": [
-		"esm"
+		"cjs"
 	],
 	"target": "node18",
+	"tsconfig": "../../tsconfig.json",
 	"outDir": ".",
 	"clean": false,
 	"sourcemap": false,
