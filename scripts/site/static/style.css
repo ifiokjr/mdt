@@ -1281,10 +1281,6 @@ pre {
 	color: var(--green);
 }
 
-.shiki span {
-	color: light-dark(var(--shiki-light), var(--shiki-dark));
-}
-
 .table {
 	margin: 0 0 22px;
 	border: 1px solid var(--rule);
