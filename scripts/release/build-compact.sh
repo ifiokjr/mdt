@@ -6,7 +6,7 @@ set -euo pipefail
 readonly COMPACT_TOOLCHAIN="nightly-2026-12-13"
 readonly COMPACT_BUILD_STD="std,panic_abort"
 readonly COMPACT_BUILD_STD_FEATURES="optimize_for_size"
-readonly COMPACT_RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Zlocation-detail=none"
+readonly COMPACT_RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort -Zlocation-detail=none"
 
 usage() {
 	cat <<'USAGE'
@@ -64,6 +64,9 @@ done
 
 resolved_rustflags() {
 	local flags="${RUSTFLAGS:+${RUSTFLAGS} }${COMPACT_RUSTFLAGS}"
+	if [[ "$target" != *windows* ]]; then
+		flags="${flags} -Cforce-unwind-tables=no"
+	fi
 	if [[ "$target" == *windows-msvc ]]; then
 		flags="${flags} -C target-feature=+crt-static"
 	fi
