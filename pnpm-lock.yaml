@@ -33,7 +33,7 @@ importers:
         version: 4.6.0
       tsdown:
         specifier: ^0.23.7
-        version: 0.23.7(tsx@4.23.15)(typescript@7.0.2)(unrun@0.2.39)
+        version: 0.23.7(tsx@4.23.15)(typescript@7.0.2)
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
@@ -47,28 +47,28 @@ importers:
   packages/m-d-t__cli:
     optionalDependencies:
       "@m-d-t/cli-darwin-arm64":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-darwin-arm64
       "@m-d-t/cli-darwin-x64":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-darwin-x64
       "@m-d-t/cli-linux-arm64-gnu":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-linux-arm64-gnu
       "@m-d-t/cli-linux-arm64-musl":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-linux-arm64-musl
       "@m-d-t/cli-linux-x64-gnu":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-linux-x64-gnu
       "@m-d-t/cli-linux-x64-musl":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-linux-x64-musl
       "@m-d-t/cli-win32-arm64-msvc":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-win32-arm64-msvc
       "@m-d-t/cli-win32-x64-msvc":
-        specifier: ^0.9.10
+        specifier: ^0.9.11
         version: link:../m-d-t__cli-win32-x64-msvc
 
   packages/m-d-t__cli-darwin-arm64: {}
@@ -90,11 +90,6 @@ importers:
   packages/m-d-t__skills: {}
 
 packages:
-  "@emnapi/core@1.10.0":
-    resolution: {
-      integrity: sha512-yq6OkJ4p82CAfPl0u9mQebQHKPJkY7WrIuk205cTYnYe+k2Z8YBh11FrbRG/H6ihirqcacOgl2BIO8oyMQLeXw==,
-    }
-
   "@emnapi/core@1.11.1":
     resolution: {
       integrity: sha512-RSvbQmHzdKzNsLYa/wHrbc3KN4sYLKAdPZxqiM2HATqv/SBk2/ENSHpvXGaLOMcsAyz0poEGqkmmKYG3OWiJEQ==,
@@ -105,11 +100,6 @@ packages:
       integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==,
     }
 
-  "@emnapi/runtime@1.10.0":
-    resolution: {
-      integrity: sha512-ewvYlk86xUoGI0zQRNq/mC+16R1QeDlKQy21Ki3oSYXNgLb45GV1P6A0M+/s6nyCuNDqe5VpaY84BzXGwVbwFA==,
-    }
-
   "@emnapi/runtime@1.11.1":
     resolution: {
       integrity: sha512-vgj7R3y3Wgx24IQaGPA/R6YFXLHVMOZ0uVEyIQPaWs+rd1AzfEMXlAC22FYwO1XkKR6NPsq7mUandH8oIRdZFw==,
@@ -118,11 +108,6 @@ packages:
   "@emnapi/runtime@2.0.0-beta.2":
     resolution: {
       integrity: sha512-JcrSPzPvZuNZvJqPTF9Fw25LbOJ8avzFVlaf2grmH4Cku0oGP47tRgqPZadcfj3YoZMHkFVnCYFbQM8I+i5QEw==,
-    }
-
-  "@emnapi/wasi-threads@1.2.1":
-    resolution: {
-      integrity: sha512-uTII7OYF+/Mes/MrcIOYp5yOtSMLBWSIoLPpcgwipoiKbli6k322tcoFsxoIIxPDqW01SQGAgko4EzZi2BNv2w==,
     }
 
   "@emnapi/wasi-threads@1.2.2":
@@ -375,11 +360,6 @@ packages:
     peerDependencies:
       "@emnapi/core": ^1.7.1 || 2.0.0-beta.2
       "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2
-
-  "@oxc-project/types@0.127.0":
-    resolution: {
-      integrity: sha512-aIYXQBo4lCbO4z0R3FHeucQHpF46l2LbMdxRvqvuRuW2OxdnSkcng5B8+K12spgLDj93rtN3+J2Vac/TIO+ciQ==,
-    }
 
   "@oxc-project/types@0.139.0":
     resolution: {
@@ -766,14 +746,6 @@ packages:
     cpu: [arm]
     os: [android]
 
-  "@rolldown/binding-android-arm64@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-s70pVGhw4zqGeFnXWvAzJDlvxhlRollagdCCKRgOsgUOH3N1l0LIxf83AtGzmb5SiVM4Hjl5HyarMRfdfj3DaQ==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm64]
-    os: [android]
-
   "@rolldown/binding-android-arm64@1.1.8":
     resolution: {
       integrity: sha512-yBy+BGoNYRh7qdsPTT8fj9nSrwEB/2LkIY9s0s9/PCsTNbrmJi0G0jS3PKJQ5NEbjnjbzkHqT7SN1ubuAykZ9w==,
@@ -790,14 +762,6 @@ packages:
     cpu: [arm64]
     os: [android]
 
-  "@rolldown/binding-darwin-arm64@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-4ksWc9n0mhlZpZ9PMZgTGjeOPRu8MB1Z3Tz0Mo02eWfWCHMW1zN82Qz/pL/rC+yQa+8ZnutMF0JjJe7PjwasYw==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm64]
-    os: [darwin]
-
   "@rolldown/binding-darwin-arm64@1.1.8":
     resolution: {
       integrity: sha512-U/K7P+QWIVDhPKZwky0hZU3tSDZ8CW9BQp96ebyc8A9R5WumAgJxnNAm/85HmYNBmdoCpliRrL90nk61lBE/UQ==,
@@ -812,14 +776,6 @@ packages:
     }
     engines: { node: ^20.19.0 || >=22.12.0 }
     cpu: [arm64]
-    os: [darwin]
-
-  "@rolldown/binding-darwin-x64@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-SUSDOI6WwUVNcWxd02QEBjLdY1VPHvlEkw6T/8nYG322iYWCTxRb1vzk4E+mWWYehTp7ERibq54LSJGjmouOsw==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [x64]
     os: [darwin]
 
   "@rolldown/binding-darwin-x64@1.1.8":
@@ -838,14 +794,6 @@ packages:
     cpu: [x64]
     os: [darwin]
 
-  "@rolldown/binding-freebsd-x64@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-hwnz3nw9dbJ05EDO/PvcjaaewqqDy7Y1rn1UO81l8iIK1GjenME75dl16ajbvSSMfv66WXSRCYKIqfgq2KCfxw==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [x64]
-    os: [freebsd]
-
   "@rolldown/binding-freebsd-x64@1.1.8":
     resolution: {
       integrity: sha512-pZGUfncYS01m4QVGsZn686UDTAVvG+McN/l7y6NXYU7o1AG+yelH0aQmwD2ahNT7fJUQ9OOLNxKI4AUXTV+stw==,
@@ -862,14 +810,6 @@ packages:
     cpu: [x64]
     os: [freebsd]
 
-  "@rolldown/binding-linux-arm-gnueabihf@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-IS+W7epTcwANmFSQFrS1SivEXHtl1JtuQA9wlxrZTcNi6mx+FDOYrakGevvvTwgj2JvWiK8B29/qD9BELZPyXQ==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm]
-    os: [linux]
-
   "@rolldown/binding-linux-arm-gnueabihf@1.1.8":
     resolution: {
       integrity: sha512-VXquzD6435ouqkDS6WaB5pMfMKNR6X/hW5d5VcImYrPKU26QGo8pa27+WBpT+qVCxLLOuNekevcIClz4fFY/Qg==,
@@ -885,15 +825,6 @@ packages:
     engines: { node: ^20.19.0 || >=22.12.0 }
     cpu: [arm]
     os: [linux]
-
-  "@rolldown/binding-linux-arm64-gnu@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-e6usGaHKW5BMNZOymS1UcEYGowQMWcgZ71Z17Sl/h2+ZziNJ1a9n3Zvcz6LdRyIW5572wBCTH/Z+bKuZouGk9Q==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
 
   "@rolldown/binding-linux-arm64-gnu@1.1.8":
     resolution: {
@@ -913,15 +844,6 @@ packages:
     os: [linux]
     libc: [glibc]
 
-  "@rolldown/binding-linux-arm64-musl@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-b/CgbwAJpmrRLp02RPfhbudf5tZnN9nsPWK82znefso832etkem8H7FSZwxrOI9djcdTP7U6YfNhbRnh7djErg==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm64]
-    os: [linux]
-    libc: [musl]
-
   "@rolldown/binding-linux-arm64-musl@1.1.8":
     resolution: {
       integrity: sha512-aZnX74L/zcKgZ4LwoAfRLkysIBzU2bpNszR7y8UCkABiTlaUsAM90NAfsV/Wn6kDU9TwMWQsxiqDL7q4pzVv4Q==,
@@ -940,15 +862,6 @@ packages:
     os: [linux]
     libc: [musl]
 
-  "@rolldown/binding-linux-ppc64-gnu@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-4EII1iNGRUN5WwGbF/kOh/EIkoDN9HsupgLQoXfY+D1oyJm7/F4t5PYU5n8SWZgG0FEwakyM8pGgwcBYruGTlA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [ppc64]
-    os: [linux]
-    libc: [glibc]
-
   "@rolldown/binding-linux-ppc64-gnu@1.1.8":
     resolution: {
       integrity: sha512-jv4AgWy8oNcXF4bqjlgpSB4mPzbitcA9DYusT3HKXRli/5+W2uBQCMrcC9v6IvyFgOTIcbck2gklp74wnogGYA==,
@@ -964,15 +877,6 @@ packages:
     }
     engines: { node: ^20.19.0 || >=22.12.0 }
     cpu: [ppc64]
-    os: [linux]
-    libc: [glibc]
-
-  "@rolldown/binding-linux-s390x-gnu@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-AH8oq3XqQo4IibpVXvPeLDI5pzkpYn0WiZAfT05kFzoJ6tQNzwRdDYQ45M8I/gslbodRZwW8uxLhbSBbkv96rA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [s390x]
     os: [linux]
     libc: [glibc]
 
@@ -994,15 +898,6 @@ packages:
     os: [linux]
     libc: [glibc]
 
-  "@rolldown/binding-linux-x64-gnu@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-cLnjV3xfo7KslbU41Z7z8BH/E1y5mzUYzAqih1d1MDaIGZRCMqTijqLv76/P7fyHuvUcfGsIpqCdddbxLLK9rA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
   "@rolldown/binding-linux-x64-gnu@1.1.8":
     resolution: {
       integrity: sha512-TDdWNZPFqSwp103hVxTWQZi6iwOrwB+BJzw+Xsc0DjKrRI7HSfc2CxhafZi0cSa3Xb+Dkf88rvPaeRWgkvY8rA==,
@@ -1020,15 +915,6 @@ packages:
     cpu: [x64]
     os: [linux]
     libc: [glibc]
-
-  "@rolldown/binding-linux-x64-musl@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-0phclDw1spsL7dUB37sIARuis2tAgomCJXAHZlpt8PXZ4Ba0dRP1e+66lsRqrfhISeN9bEGNjQs+T/Fbd7oYGw==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [x64]
-    os: [linux]
-    libc: [musl]
 
   "@rolldown/binding-linux-x64-musl@1.1.8":
     resolution: {
@@ -1048,14 +934,6 @@ packages:
     os: [linux]
     libc: [musl]
 
-  "@rolldown/binding-openharmony-arm64@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-0ag/hEgXOwgw4t8QyQvUCxvEg+V0KBcA6YuOx9g0r02MprutRF5dyljgm3EmR02O292UX7UeS6HzWHAl6KgyhA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm64]
-    os: [openharmony]
-
   "@rolldown/binding-openharmony-arm64@1.1.8":
     resolution: {
       integrity: sha512-Krg6+XkBZYLQLhTMwM9nLVCoawzwOBqsMP0ID2GsFMjmFCFg/lot8bUP1Dsup8hAfSPzbEekupVtAW3mJ1mydA==,
@@ -1072,13 +950,6 @@ packages:
     cpu: [arm64]
     os: [openharmony]
 
-  "@rolldown/binding-wasm32-wasi@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-LEXei6vo0E5wTGwpkJ4KoT3OZJRnglwldt5ziLzOlc6qqb55z4tWNq2A+PFqCJuvWWdP53CVhG1Z9NtToDPJrA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [wasm32]
-
   "@rolldown/binding-wasm32-wasi@1.1.8":
     resolution: {
       integrity: sha512-e9eQU3d7fcxLVgChl2ptJsPqBg+4R46n8u8PNm5iovRGFyEfsZdSpyHoVzwGr6pqJzByzgkh/PgQXYHriPr6Eg==,
@@ -1092,14 +963,6 @@ packages:
     }
     engines: { node: ^20.19.0 || ^22.13.0 || >=23.5.0 }
     cpu: [wasm32]
-
-  "@rolldown/binding-win32-arm64-msvc@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-gUmyzBl3SPMa6hrqFUth9sVfcLBlYsbMzBx5PlexMroZStgzGqlZ26pYG89rBb45Mnia+oil6YAIFeEWGWhoZA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [arm64]
-    os: [win32]
 
   "@rolldown/binding-win32-arm64-msvc@1.1.8":
     resolution: {
@@ -1117,14 +980,6 @@ packages:
     cpu: [arm64]
     os: [win32]
 
-  "@rolldown/binding-win32-x64-msvc@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-3hkiolcUAvPB9FLb3UZdfjVVNWherN1f/skkGWJP/fgSQhYUZpSIRr0/I8ZK9TkF3F7kxvJAk0+IcKvPHk9qQg==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    cpu: [x64]
-    os: [win32]
-
   "@rolldown/binding-win32-x64-msvc@1.1.8":
     resolution: {
       integrity: sha512-nOq87ZXHflxsdEWeNTkD3KjqV5+QxvM/nRYyZlbnlpkxdlUvnifC+oM2hVxQ02SFztT7ReqoqMyvcM4T9T/BQg==,
@@ -1140,11 +995,6 @@ packages:
     engines: { node: ^20.19.0 || >=22.12.0 }
     cpu: [x64]
     os: [win32]
-
-  "@rolldown/pluginutils@1.0.0-rc.17":
-    resolution: {
-      integrity: sha512-n8iosDOt6Ig1UhJ2AYqoIhHWh/isz0xpicHTzpKBeotdVsTEcxsSA/i3EVM7gQAj0rU27OLAxCjzlj15IWY7bg==,
-    }
 
   "@rolldown/pluginutils@1.0.1":
     resolution: {
@@ -1576,6 +1426,7 @@ packages:
       integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==,
     }
     engines: { node: ^22.18.0 || >=24.0.0 }
+    deprecated: "Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration"
     peerDependencies:
       oxc-resolver: ">=11.0.0"
     peerDependenciesMeta:
@@ -1934,13 +1785,6 @@ packages:
       vue-tsc:
         optional: true
 
-  rolldown@1.0.0-rc.17:
-    resolution: {
-      integrity: sha512-ZrT53oAKrtA4+YtBWPQbtPOxIbVDbxT0orcYERKd63VJTF13zPcgXTvD4843L8pcsI7M6MErt8QtON6lrB9tyA==,
-    }
-    engines: { node: ^20.19.0 || >=22.12.0 }
-    hasBin: true
-
   rolldown@1.1.8:
     resolution: {
       integrity: sha512-YvKOji41VFBeXSo2yPDwZDI+0k4MY6zpRDDHjVdfeiVJB2KvOfGuXAKlLtrS2cgMNd9kCBxM9Z+gmuc0H84UOw==,
@@ -2106,18 +1950,6 @@ packages:
       integrity: sha512-m+vIdyeCOpdr/QeQCu2EzxX/ohgS8KbnPDgFni4dQsfSCtpz8UqDyY5GjRru8PDKuYn7Fq19j1CQ+nJSsGKOzg==,
     }
 
-  unrun@0.2.39:
-    resolution: {
-      integrity: sha512-h9FxYVpztY/wwq+bauLOh6Y3CWu2IVeRLq5lxzneBiIU9Tn86OGp9xiQrGhnYspAmg5dzdY0Cc8+Y70kuTARCg==,
-    }
-    engines: { node: ">=20.19.0" }
-    hasBin: true
-    peerDependencies:
-      synckit: ^0.11.11
-    peerDependenciesMeta:
-      synckit:
-        optional: true
-
   verkit@0.5.0:
     resolution: {
       integrity: sha512-u4J1hr6Y+C/hit34GwL3eIcUf3wngT8TlYUjK7tk0jxydKLAq3sYvifjdTDA6U3KCKRcQCQDGf/srjxfZF3l7g==,
@@ -2246,12 +2078,6 @@ packages:
     }
 
 snapshots:
-  "@emnapi/core@1.10.0":
-    dependencies:
-      "@emnapi/wasi-threads": 1.2.1
-      tslib: 2.8.1
-    optional: true
-
   "@emnapi/core@1.11.1":
     dependencies:
       "@emnapi/wasi-threads": 1.2.2
@@ -2264,22 +2090,12 @@ snapshots:
       tslib: 2.8.1
     optional: true
 
-  "@emnapi/runtime@1.10.0":
-    dependencies:
-      tslib: 2.8.1
-    optional: true
-
   "@emnapi/runtime@1.11.1":
     dependencies:
       tslib: 2.8.1
     optional: true
 
   "@emnapi/runtime@2.0.0-beta.2":
-    dependencies:
-      tslib: 2.8.1
-    optional: true
-
-  "@emnapi/wasi-threads@1.2.1":
     dependencies:
       tslib: 2.8.1
     optional: true
@@ -2388,21 +2204,11 @@ snapshots:
       "@tybys/wasm-util": 0.10.3
     optional: true
 
-  "@napi-rs/wasm-runtime@1.2.6(@emnapi/core@1.10.0)(@emnapi/runtime@1.10.0)":
-    dependencies:
-      "@emnapi/core": 1.10.0
-      "@emnapi/runtime": 1.10.0
-      "@tybys/wasm-util": 0.10.3
-    optional: true
-
   "@napi-rs/wasm-runtime@1.2.6(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2)":
     dependencies:
       "@emnapi/core": 2.0.0-beta.2
       "@emnapi/runtime": 2.0.0-beta.2
       "@tybys/wasm-util": 0.10.3
-    optional: true
-
-  "@oxc-project/types@0.127.0":
     optional: true
 
   "@oxc-project/types@0.139.0": {}
@@ -2548,16 +2354,10 @@ snapshots:
   "@rolldown/binding-android-arm-eabi@1.3.0":
     optional: true
 
-  "@rolldown/binding-android-arm64@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-android-arm64@1.1.8":
     optional: true
 
   "@rolldown/binding-android-arm64@1.3.0":
-    optional: true
-
-  "@rolldown/binding-darwin-arm64@1.0.0-rc.17":
     optional: true
 
   "@rolldown/binding-darwin-arm64@1.1.8":
@@ -2566,16 +2366,10 @@ snapshots:
   "@rolldown/binding-darwin-arm64@1.3.0":
     optional: true
 
-  "@rolldown/binding-darwin-x64@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-darwin-x64@1.1.8":
     optional: true
 
   "@rolldown/binding-darwin-x64@1.3.0":
-    optional: true
-
-  "@rolldown/binding-freebsd-x64@1.0.0-rc.17":
     optional: true
 
   "@rolldown/binding-freebsd-x64@1.1.8":
@@ -2584,16 +2378,10 @@ snapshots:
   "@rolldown/binding-freebsd-x64@1.3.0":
     optional: true
 
-  "@rolldown/binding-linux-arm-gnueabihf@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-linux-arm-gnueabihf@1.1.8":
     optional: true
 
   "@rolldown/binding-linux-arm-gnueabihf@1.3.0":
-    optional: true
-
-  "@rolldown/binding-linux-arm64-gnu@1.0.0-rc.17":
     optional: true
 
   "@rolldown/binding-linux-arm64-gnu@1.1.8":
@@ -2602,16 +2390,10 @@ snapshots:
   "@rolldown/binding-linux-arm64-gnu@1.3.0":
     optional: true
 
-  "@rolldown/binding-linux-arm64-musl@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-linux-arm64-musl@1.1.8":
     optional: true
 
   "@rolldown/binding-linux-arm64-musl@1.3.0":
-    optional: true
-
-  "@rolldown/binding-linux-ppc64-gnu@1.0.0-rc.17":
     optional: true
 
   "@rolldown/binding-linux-ppc64-gnu@1.1.8":
@@ -2620,16 +2402,10 @@ snapshots:
   "@rolldown/binding-linux-ppc64-gnu@1.3.0":
     optional: true
 
-  "@rolldown/binding-linux-s390x-gnu@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-linux-s390x-gnu@1.1.8":
     optional: true
 
   "@rolldown/binding-linux-s390x-gnu@1.3.0":
-    optional: true
-
-  "@rolldown/binding-linux-x64-gnu@1.0.0-rc.17":
     optional: true
 
   "@rolldown/binding-linux-x64-gnu@1.1.8":
@@ -2638,29 +2414,16 @@ snapshots:
   "@rolldown/binding-linux-x64-gnu@1.3.0":
     optional: true
 
-  "@rolldown/binding-linux-x64-musl@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-linux-x64-musl@1.1.8":
     optional: true
 
   "@rolldown/binding-linux-x64-musl@1.3.0":
     optional: true
 
-  "@rolldown/binding-openharmony-arm64@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-openharmony-arm64@1.1.8":
     optional: true
 
   "@rolldown/binding-openharmony-arm64@1.3.0":
-    optional: true
-
-  "@rolldown/binding-wasm32-wasi@1.0.0-rc.17":
-    dependencies:
-      "@emnapi/core": 1.10.0
-      "@emnapi/runtime": 1.10.0
-      "@napi-rs/wasm-runtime": 1.2.6(@emnapi/core@1.10.0)(@emnapi/runtime@1.10.0)
     optional: true
 
   "@rolldown/binding-wasm32-wasi@1.1.8":
@@ -2677,25 +2440,16 @@ snapshots:
       "@napi-rs/wasm-runtime": 1.2.6(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2)
     optional: true
 
-  "@rolldown/binding-win32-arm64-msvc@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-win32-arm64-msvc@1.1.8":
     optional: true
 
   "@rolldown/binding-win32-arm64-msvc@1.3.0":
     optional: true
 
-  "@rolldown/binding-win32-x64-msvc@1.0.0-rc.17":
-    optional: true
-
   "@rolldown/binding-win32-x64-msvc@1.1.8":
     optional: true
 
   "@rolldown/binding-win32-x64-msvc@1.3.0":
-    optional: true
-
-  "@rolldown/pluginutils@1.0.0-rc.17":
     optional: true
 
   "@rolldown/pluginutils@1.0.1": {}
@@ -3177,28 +2931,6 @@ snapshots:
       - "@yuku-toolchain/wasm"
       - oxc-resolver
 
-  rolldown@1.0.0-rc.17:
-    dependencies:
-      "@oxc-project/types": 0.127.0
-      "@rolldown/pluginutils": 1.0.0-rc.17
-    optionalDependencies:
-      "@rolldown/binding-android-arm64": 1.0.0-rc.17
-      "@rolldown/binding-darwin-arm64": 1.0.0-rc.17
-      "@rolldown/binding-darwin-x64": 1.0.0-rc.17
-      "@rolldown/binding-freebsd-x64": 1.0.0-rc.17
-      "@rolldown/binding-linux-arm-gnueabihf": 1.0.0-rc.17
-      "@rolldown/binding-linux-arm64-gnu": 1.0.0-rc.17
-      "@rolldown/binding-linux-arm64-musl": 1.0.0-rc.17
-      "@rolldown/binding-linux-ppc64-gnu": 1.0.0-rc.17
-      "@rolldown/binding-linux-s390x-gnu": 1.0.0-rc.17
-      "@rolldown/binding-linux-x64-gnu": 1.0.0-rc.17
-      "@rolldown/binding-linux-x64-musl": 1.0.0-rc.17
-      "@rolldown/binding-openharmony-arm64": 1.0.0-rc.17
-      "@rolldown/binding-wasm32-wasi": 1.0.0-rc.17
-      "@rolldown/binding-win32-arm64-msvc": 1.0.0-rc.17
-      "@rolldown/binding-win32-x64-msvc": 1.0.0-rc.17
-    optional: true
-
   rolldown@1.1.8:
     dependencies:
       "@oxc-project/types": 0.139.0
@@ -3279,7 +3011,7 @@ snapshots:
 
   trim-lines@3.0.1: {}
 
-  tsdown@0.23.7(tsx@4.23.15)(typescript@7.0.2)(unrun@0.2.39):
+  tsdown@0.23.7(tsx@4.23.15)(typescript@7.0.2):
     dependencies:
       cac: 7.1.0
       defu: 6.1.7
@@ -3298,7 +3030,6 @@ snapshots:
     optionalDependencies:
       tsx: 4.23.15
       typescript: 7.0.2
-      unrun: 0.2.39
     transitivePeerDependencies:
       - "@volar/typescript"
       - "@vue/language-core"
@@ -3368,11 +3099,6 @@ snapshots:
       "@types/unist": 3.0.3
       unist-util-is: 6.0.1
       unist-util-visit-parents: 6.0.2
-
-  unrun@0.2.39:
-    dependencies:
-      rolldown: 1.0.0-rc.17
-    optional: true
 
   verkit@0.5.0: {}
 
