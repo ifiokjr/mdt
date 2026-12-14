@@ -368,3 +368,50 @@ void test(
 		}
 	},
 );
+
+void test(
+	"launcher detects libc via /proc/self/maps on native linux without calling process.report.getReport",
+	{
+		skip: process.platform !== "linux" || currentCandidates().length < 2,
+	},
+	() => {
+		const { root, nodeModulesDir, testLauncherPath } = setupNodePath(
+			"fast-libc",
+		);
+		try {
+			const [gnuPackage, muslPackage] = currentCandidates();
+			createPackage(
+				nodeModulesDir,
+				gnuPackage,
+				'#!/bin/sh\necho gnu-fast "$@"\n',
+			);
+			createPackage(
+				nodeModulesDir,
+				muslPackage,
+				'#!/bin/sh\necho musl-fast "$@"\n',
+			);
+
+			const result = spawnSync(
+				"node",
+				[
+					"-e",
+					`process.report.getReport = () => { throw new Error("unexpected getReport call"); }; process.argv = ["node", ${
+						JSON.stringify(testLauncherPath)
+					}, "check"]; require(${JSON.stringify(testLauncherPath)});`,
+				],
+				{
+					cwd: process.cwd(),
+					encoding: "utf8",
+					env: {
+						...process.env,
+						NODE_PATH: nodeModulesDir,
+					},
+				},
+			);
+			assert.equal(result.status, 0, String(result.stderr || ""));
+			assert.match(String(result.stdout || ""), /(gnu|musl)-fast check/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
