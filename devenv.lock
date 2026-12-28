@@ -54,6 +54,27 @@
         "type": "github"
       }
     },
+    "ifiokjr-monochange": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798480572,
+        "narHash": "sha256-8/yONrJei4NQyFKmCtoGSZ/PL1z68yqW9mgXz+dQEqM=",
+        "owner": "ifiokjr",
+        "repo": "nixpkgs",
+        "rev": "9674b3678e2123536d1635949adaf98bdd4e3c1f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ifiokjr",
+        "repo": "nixpkgs",
+        "rev": "9674b3678e2123536d1635949adaf98bdd4e3c1f",
+        "type": "github"
+      }
+    },
     "ifiokjr-nixpkgs": {
       "inputs": {
         "nixpkgs": "nixpkgs"
@@ -124,6 +145,7 @@
       "inputs": {
         "devenv": "devenv",
         "git-hooks": "git-hooks",
+        "ifiokjr-monochange": "ifiokjr-monochange",
         "ifiokjr-nixpkgs": "ifiokjr-nixpkgs",
         "nixpkgs": "nixpkgs_2",
         "rust-overlay": "rust-overlay"
