@@ -31,11 +31,25 @@ runs:
         github_access_token: ${{ inputs.github-token }}
 
     - name: setup nix environment
-      run: |
-        nix profile add --accept-flake-config nixpkgs#cachix
-        cachix use devenv
-        nix profile add nixpkgs#devenv
       shell: bash
+      run: |
+        set -euo pipefail
+        # Pin the nixpkgs revision used to install cachix and devenv. The
+        # nixpkgs-unstable channel is a moving target, and its current devenv
+        # depends on a Nix build that fails against libgit2 2.0.0.
+        nixpkgs_rev="0af3d1402dec3fc7e93635e511d1f7428c89cebf"
+        for attempt in 1 2 3; do
+          if nix profile add --accept-flake-config "github:NixOS/nixpkgs/${nixpkgs_rev}#cachix" \
+            && cachix use devenv \
+            && nix profile add --accept-flake-config "github:NixOS/nixpkgs/${nixpkgs_rev}#devenv"; then
+            exit 0
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            echo "::error::Failed to set up devenv after ${attempt} attempts"
+            exit 1
+          fi
+          sleep $((attempt * 10))
+        done
 
     - name: install dependencies
       run: install:cargo:bin
