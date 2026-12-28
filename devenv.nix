@@ -9,6 +9,7 @@
 let
   currentDir = builtins.dirOf __curPos.file;
   extra = inputs.ifiokjr-nixpkgs.packages.${pkgs.stdenv.system};
+  monochange = inputs.ifiokjr-monochange.packages.${pkgs.stdenv.system}.monochange;
 in
 
 {
@@ -24,7 +25,7 @@ in
       cargo-run-bin
       deno
       dprint
-      extra.monochange
+      monochange
       extra.pnpm
       mdbook
       nixfmt

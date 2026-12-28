@@ -5,6 +5,10 @@ inputs:
     inputs:
       nixpkgs:
         follows: nixpkgs
+  ifiokjr-monochange:
+    # Kept separate from ifiokjr-nixpkgs so monochange can advance without
+    # changing the other tools that input supplies.
+    url: github:ifiokjr/nixpkgs/9674b3678e2123536d1635949adaf98bdd4e3c1f
   ifiokjr-nixpkgs:
     url: github:ifiokjr/nixpkgs
   nixpkgs:
